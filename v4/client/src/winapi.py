@@ -78,6 +78,26 @@ if IS_WINDOWS:
     _user32.GetWindowTextLengthW.restype = ctypes.c_int
     _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetUserObjectInformationW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _user32.GetUserObjectInformationW.restype = wintypes.BOOL
+    _user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+    _user32.GetThreadDesktop.restype = wintypes.HANDLE
+    _user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _user32.OpenInputDesktop.restype = wintypes.HANDLE
+    _user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+    _user32.SetThreadDesktop.restype = wintypes.BOOL
+    _user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    _user32.CloseDesktop.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
 else:  # pragma: no cover
     _user32 = None
     _dwmapi = None
@@ -570,3 +590,138 @@ def kill_previous_instances() -> int:
         # Даём Windows отпустить горячие клавиши и уничтожить старые окна.
         time.sleep(0.25)
     return len(killed)
+
+
+# --------------------------------------------------------------------------- Desktops (SEB kiosk)
+
+DESKTOP_READOBJECTS = 0x0001
+DESKTOP_CREATEWINDOW = 0x0002
+DESKTOP_ENUMERATE = 0x0040
+DESKTOP_WRITEOBJECTS = 0x0080
+DESKTOP_SWITCHDESKTOP = 0x0100
+UOI_NAME = 2
+
+
+def _desktop_name(handle) -> str:
+    if not IS_WINDOWS or not handle or _user32 is None:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        needed = wintypes.DWORD(0)
+        if _user32.GetUserObjectInformationW(
+            handle, UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+        ):
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def current_desktop_name() -> str:
+    """Имя desktop, к которому привязан текущий поток."""
+    if not IS_WINDOWS or _user32 is None:
+        return ""
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentThreadId.restype = wintypes.DWORD
+        handle = _user32.GetThreadDesktop(k32.GetCurrentThreadId())
+        return _desktop_name(handle)
+    except Exception:
+        return ""
+
+
+def _open_input_desktop():
+    if not IS_WINDOWS or _user32 is None:
+        return None
+    # CreateNewDesktop у Safe Exam Browser создаёт новый desktop; его можно
+    # открыть как input desktop. Для SetThreadDesktop нужен DESKTOP_CREATEWINDOW.
+    for access in (
+        DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS,
+        DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP,
+        0x10000000,  # GENERIC_ALL
+    ):
+        try:
+            handle = _user32.OpenInputDesktop(0, False, access)
+        except Exception:
+            handle = None
+        if handle:
+            return handle
+    return None
+
+
+def active_input_desktop_name() -> str:
+    """Имя desktop, который сейчас видит пользователь (input desktop)."""
+    if not IS_WINDOWS or _user32 is None:
+        return ""
+    handle = _open_input_desktop()
+    if not handle:
+        return ""
+    try:
+        return _desktop_name(handle)
+    finally:
+        try:
+            _user32.CloseDesktop(handle)
+        except Exception:
+            pass
+
+
+def attach_to_active_input_desktop() -> bool:
+    """Перепривязать текущий поток к активному input desktop (до создания окон!)."""
+    if not IS_WINDOWS or _user32 is None:
+        return False
+    try:
+        active_name = active_input_desktop_name()
+        if active_name and active_name == current_desktop_name():
+            return True
+        handle = _open_input_desktop()
+        if not handle:
+            return False
+        try:
+            return bool(_user32.SetThreadDesktop(handle))
+        finally:
+            try:
+                _user32.CloseDesktop(handle)
+            except Exception:
+                pass
+    except Exception:
+        return False
+
+
+def foreign_input_desktop_active() -> tuple[bool, str]:
+    """(активен ли чужой desktop, его имя). Winlogon/secure desktop игнорируем."""
+    if not IS_WINDOWS or _user32 is None:
+        return False, ""
+    active = active_input_desktop_name()
+    current = current_desktop_name()
+    if not active or not current or active == current:
+        return False, active
+    if active.lower() in ("winlogon", "screen-saver", "screensaver"):
+        return False, active
+    return True, active
+
+
+def terminate_process(pid: int) -> bool:
+    return _terminate_pid(int(pid))
+
+
+def is_window_visible(hwnd: int) -> bool:
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return False
+    try:
+        return bool(_user32.IsWindowVisible(hwnd))
+    except Exception:
+        return False
+
+
+def show_window_no_activate(hwnd: int) -> bool:
+    """Показать окно, не забирая фокус (нужно после того, как SEB скрыл окно)."""
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return False
+    try:
+        _user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+        _user32.SetWindowPos(
+            hwnd, wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        )
+        return True
+    except Exception:
+        return False

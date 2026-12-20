@@ -6,7 +6,10 @@ import copy
 import datetime as dt
 import logging
 import math
+import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -64,10 +67,15 @@ from .snip_overlay import SnipOverlay
 from .winapi import (
     WS_EX_TRANSPARENT,
     apply_capture_stealth,
+    bring_to_top,
+    foreign_input_desktop_active,
     get_cursor_pos,
+    is_window_visible,
     physical_to_logical_point,
     physical_to_logical_rect,
     set_exstyle_flag,
+    show_window_no_activate,
+    terminate_process,
     virtual_screen_bounds,
 )
 
@@ -757,6 +765,24 @@ class OverlayWindow(QtWidgets.QWidget):
         self._anim_timer.setInterval(42)
         self._anim_timer.timeout.connect(self._tick_backdrop_anim)
 
+        # Safe Exam Browser (CreateNewDesktop) создаёт отдельный desktop: окно
+        # на Default-desktop там не видно. Родительский экземпляр следит за
+        # активным input desktop и запускает дочерний оверлей уже на нём.
+        self._desktop_child = os.environ.get("NOITMO_DESKTOP_CHILD") == "1"
+        self._desktop_watcher_pid = int(os.environ.get("NOITMO_WATCHER_PID", "0") or 0)
+        self._desktop_child_proc: subprocess.Popen | None = None
+        self._desktop_child_target = ""
+        self._desktop_last_spawn = 0.0
+        self._desktop_timer = QtCore.QTimer(self)
+        self._desktop_timer.setInterval(300)
+        self._desktop_timer.timeout.connect(self._tick_desktop_watch)
+        # SEB ApplicationMonitor периодически прячет чужие окна через ShowWindow(SW_HIDE).
+        # Отдельный таймер работает даже после такого скрытия и возвращает окно на экран.
+        self._expect_visible = False
+        self._rescue_timer = QtCore.QTimer(self)
+        self._rescue_timer.setInterval(20)
+        self._rescue_timer.timeout.connect(self._tick_visibility_rescue)
+
         # 1-bit пиксельное появление и случайный перебор символов -> буква
         self._scrambler = TextScrambleGroup(self, interval_ms=48)
         self._stream_tick = 0
@@ -1414,12 +1440,109 @@ class OverlayWindow(QtWidgets.QWidget):
     def _tick_backdrop_anim(self) -> None:
         if self._closing or not self.isVisible():
             return
+        # Safe Exam Browser тоже topmost и периодически всплывает поверх всех окон.
+        # Переподнимаем NO ITMO в верх topmost-слоя (без активации и без фокуса),
+        # чтобы оверлей оставался выше SEB. Пока открыт диалог настроек — не трогаем,
+        # чтобы не перекрыть сам диалог.
+        if sys.platform == "win32" and self._settings_dlg is None:
+            try:
+                bring_to_top(int(self.winId()))
+            except Exception:
+                pass
         self._bg_anim.step(0.042, working=self._busy)
         if not self._collapsed and not self._busy:
             # Нежное дыхание HUD-прицела даже в покое
             idle_phase = 0.5 + 0.14 * math.sin(self._bg_anim.t * 0.9)
             self.telemetry.set_state(phase=idle_phase)
         self.update()
+
+    # ================================================================== SEB / input desktop
+
+    def _tick_desktop_watch(self) -> None:
+        """Родитель на Default-desktop запускает копию оверлея на активном desktop SEB."""
+        if self._closing or self._desktop_child:
+            return
+        try:
+            foreign, active = foreign_input_desktop_active()
+        except Exception:
+            foreign, active = False, ""
+        proc = self._desktop_child_proc
+        if not foreign:
+            if proc is not None:
+                self._stop_desktop_child()
+            return
+        if proc is not None and proc.poll() is None and self._desktop_child_target == active:
+            return
+        if proc is not None:
+            self._stop_desktop_child(restart_hotkeys=False)
+        now = time.monotonic()
+        if now - self._desktop_last_spawn < 1.0:
+            return
+        self._spawn_desktop_child(active)
+
+    def _spawn_desktop_child(self, active_desktop: str) -> None:
+        if self._closing:
+            return
+        env = dict(os.environ)
+        env["NOITMO_DESKTOP_CHILD"] = "1"
+        env["NOITMO_WATCHER_PID"] = str(os.getpid())
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable]
+        else:
+            cmd = [sys.executable, os.path.abspath(sys.argv[0])]
+        try:
+            proc = subprocess.Popen(cmd, cwd=os.getcwd(), env=env, close_fds=True)
+        except Exception:
+            log.exception("Не удалось запустить оверлей для активного desktop")
+            self._desktop_last_spawn = time.monotonic()
+            return
+        self._desktop_child_proc = proc
+        self._desktop_child_target = active_desktop
+        self._desktop_last_spawn = time.monotonic()
+        log.info("SEB desktop обнаружен (%s): запущен дочерний оверлей pid=%s", active_desktop, proc.pid)
+        # Родительские хоткеи временно освобождаем — их регистрирует дочерний оверлей.
+        if self._hotkey_thread is not None:
+            try:
+                self._hotkey_thread.stop()
+            except Exception:
+                pass
+            self._hotkey_thread = None
+
+    def _stop_desktop_child(self, *, restart_hotkeys: bool = True) -> None:
+        proc = self._desktop_child_proc
+        self._desktop_child_proc = None
+        self._desktop_child_target = ""
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if restart_hotkeys and not self._closing and not self._desktop_child:
+            try:
+                self._restart_hotkeys()
+            except Exception:
+                pass
+
+    def _tick_visibility_rescue(self) -> None:
+        """Вернуть окно, если SEB ApplicationMonitor скрыл его через ShowWindow(SW_HIDE)."""
+        if self._closing or not self._expect_visible or sys.platform != "win32":
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            if not is_window_visible(hwnd):
+                # Qt может уже считать окно скрытым — show() поднимет showEvent/анимацию,
+                # затем нативный SW_SHOWNOACTIVATE гарантированно возвращает окно на экран.
+                if not self.isVisible():
+                    self.show()
+                show_window_no_activate(hwnd)
+                if not self._anim_timer.isActive():
+                    self._anim_timer.start()
+                self._sync_click_timer()
+                self.update()
+        except Exception:
+            pass
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         p = QtGui.QPainter(self)
@@ -1452,6 +1575,7 @@ class OverlayWindow(QtWidgets.QWidget):
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
+        self._expect_visible = True
         apply_capture_stealth(self, bool(self.cfg["ui"].get("exclude_from_capture", True)))
         if not self._anim_timer.isActive():
             self._anim_timer.start()
@@ -1462,6 +1586,10 @@ class OverlayWindow(QtWidgets.QWidget):
     def hideEvent(self, event: QtGui.QHideEvent) -> None:
         self._anim_timer.stop()
         self.finish_entrance_animation()
+        # Если это SEB скрыл окно (а не пользователь через F9/snip), возвращаем
+        # окно сразу же в следующей итерации event loop, не дожидаясь таймера.
+        if self._expect_visible and not self._closing and sys.platform == "win32":
+            QtCore.QTimer.singleShot(0, self._tick_visibility_rescue)
         super().hideEvent(event)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
@@ -2020,6 +2148,7 @@ class OverlayWindow(QtWidgets.QWidget):
             self._force_logout("Войдите в аккаунт.")
             return
         self._anchors.set_visible(False)
+        self._expect_visible = False
         self.hide()
         QtCore.QTimer.singleShot(80, self._snip.start)
 
@@ -2902,6 +3031,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._auto_timer.stop()
         self._auto_ui_timer.stop()
         self._anchors.set_visible(False)
+        self._expect_visible = False
         self.hide()
         self._sync_click_timer()
 
@@ -3094,6 +3224,9 @@ class OverlayWindow(QtWidgets.QWidget):
     def start_background(self) -> None:
         self._restart_hotkeys()
         self._anchor_timer.start(150)
+        self._rescue_timer.start()
+        if not self._desktop_child:
+            self._desktop_timer.start()
         if self._auto_enabled and is_configured(self.cfg):
             self._auto_timer.start()
             self._auto_ui_timer.start()
@@ -3133,6 +3266,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._auto_ui_timer.stop()
         self._click_timer.stop()
         self._save_timer.stop()
+        self._desktop_timer.stop()
         if self._settings_dlg is not None:
             try:
                 self._settings_dlg.close()
@@ -3162,6 +3296,7 @@ class OverlayWindow(QtWidgets.QWidget):
             self._hotkey_thread = None
         if self._tray is not None:
             self._tray.hide()
+        self._expect_visible = False
         self.hide()
         self.close()
         self.logged_out.emit()
@@ -3179,6 +3314,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._auto_ui_timer.stop()
         self._click_timer.stop()
         self._save_timer.stop()
+        self._desktop_timer.stop()
         if self._settings_dlg is not None:
             try:
                 self._settings_dlg.close()
@@ -3196,4 +3332,11 @@ class OverlayWindow(QtWidgets.QWidget):
             self._hotkey_thread = None
         if self._tray is not None:
             self._tray.hide()
+        if self._desktop_child_proc is not None:
+            self._stop_desktop_child(restart_hotkeys=False)
+        if self._desktop_child and self._desktop_watcher_pid:
+            try:
+                terminate_process(self._desktop_watcher_pid)
+            except Exception:
+                pass
         QtWidgets.QApplication.quit()

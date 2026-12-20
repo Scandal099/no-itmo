@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from logging.handlers import RotatingFileHandler
 
@@ -13,7 +14,13 @@ from src.config import LOG_PATH, clear_saved_login, is_configured, load_config, 
 from src.login_dialog import LoginDialog
 from src.overlay_window import OverlayWindow
 from src.theme import build_global_qss, load_bundled_fonts
-from src.winapi import hide_file, kill_previous_instances, set_app_user_model_id, set_dpi_awareness
+from src.winapi import (
+    attach_to_active_input_desktop,
+    hide_file,
+    kill_previous_instances,
+    set_app_user_model_id,
+    set_dpi_awareness,
+)
 
 
 def _setup_logging() -> None:
@@ -34,7 +41,14 @@ def _setup_logging() -> None:
 
 
 def main() -> int:
-    kill_previous_instances()
+    is_desktop_child = os.environ.get("NOITMO_DESKTOP_CHILD") == "1"
+    if is_desktop_child:
+        # Дочерний оверлей для kiosk-desktop (Safe Exam Browser CreateNewDesktop):
+        # привязываем поток к активному input desktop ДО создания Qt-окон.
+        if not attach_to_active_input_desktop():
+            return 0
+    else:
+        kill_previous_instances()
     set_app_user_model_id()
     set_dpi_awareness()
     _setup_logging()
