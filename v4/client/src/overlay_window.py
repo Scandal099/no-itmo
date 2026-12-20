@@ -19,13 +19,21 @@ from .anchors import AnchoredAnswersManager, match_anchors_frame, parse_anchors
 from .api_client import APIError, fetch_profile, stream_solve, warmup_connection
 from .art_backdrop import BackdropAnimator, draw_brand_mark, draw_hud_reticle
 from .audio_capture import AudioCaptureError, AudioRecorder, MAX_RECORD_SECONDS
-from .capture import close_thread_mss, grab_screen_scoped, make_signature, prepare_capture, signature_diff
+from .capture import (
+    ScreenCapturePermissionError,
+    close_thread_mss,
+    grab_screen_scoped,
+    make_signature,
+    prepare_capture,
+    signature_diff,
+)
 from .config import (
     APP_BRAND,
     DEFAULT_HOTKEYS,
     STEALTH_TITLE,
     clear_saved_login,
     direct_api_key_for,
+    history_path,
     is_configured,
     load_config,
     load_history,
@@ -57,6 +65,8 @@ from .winapi import (
     WS_EX_TRANSPARENT,
     apply_capture_stealth,
     get_cursor_pos,
+    physical_to_logical_point,
+    physical_to_logical_rect,
     set_exstyle_flag,
     virtual_screen_bounds,
 )
@@ -799,7 +809,7 @@ class OverlayWindow(QtWidgets.QWidget):
         seg_lay.setSpacing(2)
         self._mode_btns: dict[str, QtWidgets.QPushButton] = {}
         for code, label, bw, tip in (
-            ("fast", "Fast", 36, "Fast · Gemini Helium быстро (3–5с)"),
+            ("fast", "Fast", 36, "Fast · Gemini Helium MEDIUM (точно и быстро)"),
             ("pro", "Pro", 32, "Pro · Gemini Helium глубокое мышление HIGH"),
             ("ultra", "Ultra", 42, "Ultra · Gemini 4 Carbon флагман (матан/код/ГОСТ)"),
         ):
@@ -1637,7 +1647,7 @@ class OverlayWindow(QtWidgets.QWidget):
     # ================================================================== Geometry & Layout
 
     def _init_position(self) -> None:
-        l, t, r, b = virtual_screen_bounds()
+        l, t, r, b = physical_to_logical_rect(virtual_screen_bounds())
         screen = QtGui.QGuiApplication.primaryScreen()
         sw = screen.availableGeometry().width() if screen else 1920
         x = self.cfg["ui"].get("x")
@@ -1719,9 +1729,10 @@ class OverlayWindow(QtWidgets.QWidget):
         pos = get_cursor_pos()
         if pos is None:
             return
+        lx, ly = physical_to_logical_point(pos[0], pos[1])
         tl = self.viewer.mapToGlobal(QtCore.QPoint(0, 0))
         rect = QtCore.QRect(tl, self.viewer.size())
-        inside = rect.contains(pos[0], pos[1])
+        inside = rect.contains(lx, ly)
         if inside != self._transparent_active:
             hwnd = int(self.winId())
             if hwnd:
@@ -2200,8 +2211,8 @@ class OverlayWindow(QtWidgets.QWidget):
                     )
                 if cancel.is_set():
                     return
-                max_side = int(cfg.get("image_max_side", 1536))
-                quality = int(cfg.get("jpeg_quality", 85))
+                max_side = int(cfg.get("image_max_side", 1920))
+                quality = int(cfg.get("jpeg_quality", 90))
                 if cfg.get("subject") == "drawing":
                     # Авто-повышение чёткости для чертежей, схем и мелких размеров ЕСКД
                     max_side = max(max_side, 2400)
@@ -2238,6 +2249,9 @@ class OverlayWindow(QtWidgets.QWidget):
             if cancel.is_set() or self._closing:
                 return
             self._bridge.solve_done.emit(gen, "followup" if is_followup else solve_mode, time.monotonic() - started_at)
+        except ScreenCapturePermissionError as exc:
+            if not cancel.is_set() and not self._closing:
+                self._bridge.solve_error.emit(gen, "__screen_perm__", str(exc))
         except APIError as exc:
             if not cancel.is_set() and not self._closing:
                 self._bridge.solve_error.emit(gen, solve_mode, str(exc))
@@ -2374,24 +2388,33 @@ class OverlayWindow(QtWidgets.QWidget):
                 cards_parts.append(f"{badge_cnt} карт.")
         cards_str = (" · " + " + ".join(cards_parts)) if cards_parts else ""
         raw_m = self._last_model.split("/")[-1]
-        if "helium" in raw_m.lower():
+        low_m = raw_m.lower()
+        if "helium" in low_m:
             short_m = "Helium"
-        elif "carbon" in raw_m.lower():
+        elif "carbon" in low_m:
             short_m = "Carbon"
-        elif "argon" in raw_m.lower():
+        elif "argon" in low_m:
             short_m = "Argon"
-        elif "hydrogen" in raw_m.lower():
+        elif "3.8-flash" in low_m:
+            short_m = "3.8-Flash"
+        elif "3-flash" in low_m:
+            short_m = "3-Flash"
+        elif "hydrogen" in low_m:
             short_m = "Hydrogen"
-        elif "flash-lite" in raw_m.lower():
-            short_m = "Flash-Lite"
-        elif "qwen" in raw_m.lower():
+        elif "flash-lite" in low_m:
+            short_m = "Flash-Lite (резерв)"
+        elif "claude" in low_m:
+            short_m = "Claude"
+        elif "gpt" in low_m:
+            short_m = "GPT"
+        elif "qwen" in low_m:
             short_m = "Qwen3-VL"
         else:
-            short_m = raw_m[:14]
+            short_m = raw_m[:16]
         model_short = f" · {short_m}" if short_m else ""
         self._set_status(f"Готово · {elapsed:.1f}с{cards_str}{model_short}", "done", animate=True)
 
-    def _on_solve_error(self, gen: int, _kind: str, message: str) -> None:
+    def _on_solve_error(self, gen: int, kind: str, message: str) -> None:
         if gen != self._gen:
             return
         self._busy = False
@@ -2399,9 +2422,14 @@ class OverlayWindow(QtWidgets.QWidget):
         self._status_timer.stop()
         self._render_timer.stop()
         self.telemetry.set_state(active=False, phase=0.5)
-        self._last_error = ("Не удалось получить ответ", message)
-        self._scrambler.cancel("idle_title")
-        self._set_status("Ошибка запроса", "error", animate=True)
+        if kind == "__screen_perm__":
+            self._last_error = ("Нет доступа «Запись экрана» (macOS)", message)
+            self._scrambler.cancel("idle_title")
+            self._set_status("Включите «Запись экрана» в настройках macOS", "error", animate=True)
+        else:
+            self._last_error = ("Не удалось получить ответ", message)
+            self._scrambler.cancel("idle_title")
+            self._set_status("Ошибка запроса", "error", animate=True)
         self.viewer.setHtml(render_error_html(*self._last_error, self._theme_name))
         self._cooldown_until = time.monotonic() + max(2.5, float(self.cfg.get("auto_cooldown", 3.0)))
         self._next_auto_at = self._cooldown_until
@@ -2525,6 +2553,9 @@ class OverlayWindow(QtWidgets.QWidget):
         if not self._auto_enabled or self._closing:
             self.auto_btn.setText("Авто")
             return
+        if self._listening:
+            self.auto_btn.setText("Авто ⏸")
+            return
         if self._busy:
             self.auto_btn.setText("Авто …")
             return
@@ -2549,6 +2580,7 @@ class OverlayWindow(QtWidgets.QWidget):
             or not self.isVisible()
             or not self._auto_enabled
             or self._busy
+            or self._listening
             or self._auto_probe_busy
             or self._settings_dlg is not None
         ):
@@ -2556,8 +2588,12 @@ class OverlayWindow(QtWidgets.QWidget):
         now = time.monotonic()
         if now < self._cooldown_until or not is_configured(self.cfg):
             return
-        interval = max(0.5, float(self.cfg.get("auto_interval", 1.2)))
-        self._next_auto_at = now + interval
+        mode = str(self.cfg.get("auto_mode", "on_change"))
+        if mode == "timer":
+            self._next_auto_at = now + max(1.0, float(self.cfg.get("auto_cooldown", 3.0)))
+        else:
+            interval = max(0.5, float(self.cfg.get("auto_interval", 1.2)))
+            self._next_auto_at = now + interval
         self._auto_probe_busy = True
         scope = self.cfg.get("capture_scope", "active_window")
         threading.Thread(target=self._auto_probe_worker, args=(scope,), name="v4-auto", daemon=True).start()
@@ -2872,27 +2908,59 @@ class OverlayWindow(QtWidgets.QWidget):
                 self._auto_ui_timer.start()
             self._sync_click_timer()
 
+    def _position_settings_dialog(self, dlg: SettingsDialog) -> None:
+        """Разместить окно настроек рядом с главным окном, чтобы оба окна сразу были видны и свободно двигались."""
+        screen = self.screen() or QtGui.QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        mg = self.frameGeometry()
+        dw, dh = dlg.width(), dlg.height()
+        gap = 14
+        if mg.left() - dw - gap >= avail.left():
+            tx = mg.left() - dw - gap
+        elif mg.right() + gap + dw <= avail.right():
+            tx = mg.right() + gap
+        else:
+            tx = max(avail.left(), min(mg.left() - 36, avail.right() - dw))
+        ty = max(avail.top(), min(mg.top() + 20, avail.bottom() - dh))
+        dlg.move(tx, ty)
+
     def open_settings(self) -> None:
         if self._settings_dlg is not None:
+            self._settings_dlg.show()
             self._settings_dlg.raise_()
+            self._settings_dlg.activateWindow()
             return
         self._anchors.set_visible(False)
         if self._hotkey_thread is not None:
             self._hotkey_thread.set_paused(True)
-        dlg = SettingsDialog(self.cfg, self._license_info, parent=self)
+        # parent=None + NonModal -> ОБА окна (главное и Настройки) полностью независимы и двигаются одновременно!
+        dlg = SettingsDialog(self.cfg, self._license_info, parent=None)
+        dlg.setModal(False)
+        dlg.setWindowModality(QtCore.Qt.WindowModality.NonModal)
         dlg.settings_saved.connect(self._on_settings_saved)
+        dlg.finished.connect(self._on_settings_closed)
         self._settings_dlg = dlg
-        try:
-            dlg.exec()
-        finally:
-            self._settings_dlg = None
-            if dlg.logout_requested:
-                self._force_logout()
-            else:
-                if self._hotkey_thread is not None:
-                    self._hotkey_thread.set_paused(False)
-                if self.isVisible():
-                    self._anchors.set_visible(True)
+        self._position_settings_dialog(dlg)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_settings_closed(self, _result: int = 0) -> None:
+        dlg = self._settings_dlg
+        self._settings_dlg = None
+        logout_req = False
+        if dlg is not None:
+            logout_req = bool(getattr(dlg, "logout_requested", False))
+            dlg.deleteLater()
+        if logout_req:
+            self._force_logout()
+            return
+        if self._hotkey_thread is not None:
+            self._hotkey_thread.set_paused(False)
+        if self.isVisible():
+            self._anchors.set_visible(True)
 
     def _on_settings_saved(self, new_cfg: dict[str, Any], lic: Any) -> None:
         old_hk = copy.deepcopy(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
@@ -2902,6 +2970,13 @@ class OverlayWindow(QtWidgets.QWidget):
             self._on_profile_loaded(lic)
         else:
             self._sync_plan_pill()
+            if (
+                not self._is_unlimited_byok_active()
+                and self._license_info is None
+                and self.cfg.get("license_key")
+                and self.cfg.get("server_url")
+            ):
+                threading.Thread(target=self._refresh_profile_bg, name="v4-profile", daemon=True).start()
         self._apply_opacity()
         self.apply_theme(self.cfg["ui"].get("theme", "dark"), save=False)
         sub_idx = self.subject_combo.findData(self.cfg.get("subject", "auto"))
@@ -2939,12 +3014,21 @@ class OverlayWindow(QtWidgets.QWidget):
             )
             self.plan_pill.setToolTip("Остаток серверных решений по тарифу")
             self.plan_pill.show()
+            return
+        self.plan_pill.hide()
 
     def _on_profile_loaded(self, lic: dict) -> None:
         self._license_info = lic
+        changed = False
         tg_u = str(lic.get("tg_username") or "").strip().lstrip("@")
         if tg_u and tg_u != self.cfg.get("tg_username"):
             self.cfg["tg_username"] = tg_u
+            changed = True
+        byok_flag = bool(lic.get("allow_byok", False))
+        if bool(self.cfg.get("byok_verified", False)) != byok_flag:
+            self.cfg["byok_verified"] = byok_flag
+            changed = True
+        if changed:
             self._schedule_save()
         self._sync_plan_pill()
 
@@ -3034,6 +3118,21 @@ class OverlayWindow(QtWidgets.QWidget):
         self._auto_ui_timer.stop()
         self._click_timer.stop()
         self._save_timer.stop()
+        if self._settings_dlg is not None:
+            try:
+                self._settings_dlg.close()
+            except Exception:
+                pass
+            self._settings_dlg = None
+        self._history.clear()
+        self._history_idx = -1
+        try:
+            history_path().unlink(missing_ok=True)
+        except Exception:
+            try:
+                save_history([])
+            except Exception:
+                pass
         try:
             self.cfg = clear_saved_login(self.cfg)
         except Exception:
@@ -3065,6 +3164,12 @@ class OverlayWindow(QtWidgets.QWidget):
         self._auto_ui_timer.stop()
         self._click_timer.stop()
         self._save_timer.stop()
+        if self._settings_dlg is not None:
+            try:
+                self._settings_dlg.close()
+            except Exception:
+                pass
+            self._settings_dlg = None
         self._save_now()
         try:
             self._anchor_req_q.put_nowait(None)

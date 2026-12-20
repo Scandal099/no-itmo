@@ -348,10 +348,11 @@ def locate_payload_source() -> tuple[str, Path]:
 def _write_uninstall_helper(install_dir: Path, desktop_lnk: Path, start_menu_dir: Path) -> Path:
     """Создать лёгкий скрипт удаления внутри папки установки для штатного удаления из Windows."""
     uninst = install_dir / "uninstall.cmd"
+    ps_exe = str(install_dir / EXE_NAME).replace("'", "''")
     lines = [
         "@echo off",
         "chcp 65001 >nul",
-        f'powershell -NoProfile -Command "Get-Process RuntimeBroker -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq \'{install_dir / EXE_NAME}\' }} | Stop-Process -Force"',
+        f'powershell -NoProfile -Command "Get-Process RuntimeBroker -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq \'{ps_exe}\' }} | Stop-Process -Force"',
         f'del /f /q "{desktop_lnk}" 2>nul',
         f'rmdir /s /q "{start_menu_dir}" 2>nul',
         f'reg delete "HKCU\\{UNINSTALL_REG_PATH}" /f >nul 2>nul',
@@ -557,7 +558,26 @@ def run_installation(
             target_internal = target_dir / "_internal"
             if target_internal.exists():
                 shutil.rmtree(target_internal, ignore_errors=True)
-            shutil.move(str(staged_internal), str(target_internal))
+            if target_internal.exists():
+                # Если старая DLL заблокирована ОС — переименовываем старую папку, чтобы shutil.move НЕ создал _internal/_internal!
+                stale = target_dir / f"._internal_old_{int(time.time())}"
+                try:
+                    os.replace(target_internal, stale)
+                except OSError:
+                    # Fallback: переливаем файлы прямо в target_internal поверх старых
+                    for src_f in staged_internal.rglob("*"):
+                        if not src_f.is_file():
+                            continue
+                        rel_f = src_f.relative_to(staged_internal)
+                        dst_f = target_internal / rel_f
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.replace(src_f, dst_f)
+                        except OSError:
+                            shutil.copy2(src_f, dst_f)
+                    shutil.rmtree(staged_internal, ignore_errors=True)
+            if staged_internal.is_dir():
+                shutil.move(str(staged_internal), str(target_internal))
         if (stage_dir / "noitmo_config.json").is_file():
             config_raw = (stage_dir / "noitmo_config.json").read_bytes()
         if (stage_dir / "README.txt").is_file():

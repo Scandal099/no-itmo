@@ -6,14 +6,16 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote
 
 import aiohttp
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -82,7 +84,7 @@ class AdminCreateKeyRequest(BaseModel):
 
 class WebAppBuyRequest(BaseModel):
     plan: str = Field(..., min_length=2, max_length=32)
-    provider: Literal["sbp", "platega", "cryptobot", "stars"] = "sbp"
+    provider: Literal["sbp", "platega", "cryptobot", "stars", "ref_bonus"] = "sbp"
 
 
 class PublicSbpCheckoutRequest(BaseModel):
@@ -266,7 +268,14 @@ def create_app(
             if db is None:
                 db_inst.close()
 
-    app = FastAPI(title="NO ITMO API", version="4.0.0", lifespan=lifespan)
+    app = FastAPI(
+        title="NO ITMO API",
+        version="4.0.3",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.db = db_inst
     app.state.router = router_inst
     app.state.gateways = gw_inst
@@ -327,6 +336,7 @@ def create_app(
             "max_devices": int(lic["max_devices"]),
             "devices_used": len(lic.get("devices") or []),
             "status": lic["status"],
+            "expired": bool(lic.get("expired", False)),
             "allow_byok": bool(lic.get("allow_byok", False)),
             "pro_tier": str(lic.get("pro_tier") or "hydrogen"),
             "is_lifetime": bool(lic.get("is_lifetime", False)),
@@ -342,7 +352,7 @@ def create_app(
         return {
             "ok": True,
             "service": "NO ITMO API",
-            "version": "4.0.0",
+            "version": "4.0.3",
             "webapp": "/app",
             "tariffs": "/tariffs",
             "terms": "/terms",
@@ -416,6 +426,43 @@ def create_app(
         log.warning("Mini App getChatMember отказ (%s) — мягкий режим.", desc[:160])
         return True, ch
 
+    async def _notify_referral_reward_http(completed: dict[str, Any] | None) -> None:
+        if not completed:
+            return
+        rr = completed.get("referral_reward")
+        if not isinstance(rr, dict):
+            return
+        ref_uid = int(rr.get("referrer_tg_id") or 0)
+        bonus = int(rr.get("bonus_rub") or 0)
+        new_bal = int(rr.get("new_balance_rub") or 0)
+        plan_title = str(rr.get("plan_title") or rr.get("plan") or "тариф").replace("<", "").replace(">", "")
+        bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        if ref_uid <= 0 or bonus <= 0 or not bot_token:
+            return
+        tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+        msg_html = (
+            "🎉 <b>Вам начислена реферальная скидка!</b>\n\n"
+            f"• Друг оплатил: <b>{plan_title}</b>\n"
+            f"• Ваша награда (10%): <b>+{bonus} ₽ скидки</b>\n"
+            f"• Ваш баланс скидки: <b>{new_bal} ₽</b>\n\n"
+            "Скидка автоматически вычтется при вашей следующей покупке в Шопе (вплоть до 100%)."
+        )
+        try:
+            await router_inst.start()
+            assert router_inst._session is not None
+            async with router_inst._session.post(
+                f"{tg_base}/bot{bot_token}/sendMessage",
+                json={"chat_id": ref_uid, "text": msg_html, "parse_mode": "HTML"},
+                timeout=aiohttp.ClientTimeout(total=6),
+            ) as resp:
+                data = await resp.json(content_type=None)
+                if isinstance(data, dict) and data.get("ok"):
+                    mid = int(((data.get("result") or {}).get("message_id")) or 0)
+                    if mid > 0:
+                        db_inst.add_bot_message(ref_uid, mid)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Не удалось отправить реф-уведомление %s: %s", ref_uid, exc)
+
     @app.get("/v1/webapp/bootstrap")
     async def webapp_bootstrap(
         request: Request,
@@ -428,9 +475,22 @@ def create_app(
         db_inst.upsert_tg_user(uid, uname, fname)
         is_sub, ch_cfg = await _check_webapp_subscription(uid, force=bool(check_sub))
         lic = db_inst.get_user_license(uid)
-        active_disc = db_inst.get_user_discount(uid)
+        pctx = db_inst.get_user_pricing_context(uid)
+        active_disc = pctx["discount"]
+        bot_u = os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@")
+        ref_stats = db_inst.get_referral_stats(uid, bot_username=bot_u)
         public_plans = {
-            code: {"code": code, **spec, **apply_discount_to_plan(code, spec, active_disc)}
+            code: {
+                "code": code,
+                **spec,
+                **apply_discount_to_plan(
+                    code,
+                    spec,
+                    active_disc,
+                    ref_welcome_pct=pctx["ref_welcome_pct"],
+                    ref_bonus_rub=pctx["ref_bonus_rub"],
+                ),
+            }
             for code, spec in PLANS.items()
             if code != "trial"
         }
@@ -465,6 +525,7 @@ def create_app(
             },
             "plans": public_plans,
             "active_discount": active_disc,
+            "referral": ref_stats,
             "api_url": pub_base,
             **{
                 "download_url": (dl := resolve_download_links(db_inst))["win_setup"],
@@ -501,6 +562,9 @@ def create_app(
         uid = int(tg_user["id"])
         db_inst.upsert_tg_user(uid, str(tg_user.get("username") or ""), str(tg_user.get("first_name") or ""))
         if req.action == "approve":
+            is_sub, _ch = await _check_webapp_subscription(uid)
+            if not is_sub:
+                raise HTTPException(status_code=403, detail="Сначала подпишитесь на Telegram-канал NO ITMO.")
             ok, msg, data = db_inst.approve_tg_auth_request(req.request_id, uid)
             if not ok:
                 raise HTTPException(status_code=400, detail=msg)
@@ -547,12 +611,28 @@ def create_app(
         uid = int(tg_user["id"])
         return {"ok": True, "tickets": db_inst.list_user_tickets(uid)}
 
+    _ticket_rate: dict[int, deque[float]] = {}
+
     @app.post("/v1/webapp/ticket")
     async def webapp_create_ticket(
         req: WebAppTicketRequest,
         tg_user: dict[str, Any] = Depends(require_webapp_user),
     ) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        now_m = time.monotonic()
+        if len(_ticket_rate) > 5000:
+            stale_u = [k for k, dq in _ticket_rate.items() if not dq or now_m - dq[-1] > 3600.0]
+            for k in stale_u:
+                _ticket_rate.pop(k, None)
+        dq = _ticket_rate.setdefault(uid, deque())
+        while dq and now_m - dq[0] > 3600.0:
+            dq.popleft()
+        if dq and now_m - dq[-1] < 20.0:
+            raise HTTPException(status_code=429, detail="Подождите 20 секунд перед отправкой нового обращения.")
+        if len(dq) >= 5:
+            raise HTTPException(status_code=429, detail="Лимит обращений (5 в час). Дождитесь ответа по открытым тикетам.")
+        dq.append(now_m)
+
         uname = str(tg_user.get("username") or "").strip()
         fname = str(tg_user.get("first_name") or "").strip()
         db_inst.upsert_tg_user(uid, uname, fname)
@@ -593,15 +673,30 @@ def create_app(
         tg_user: dict[str, Any] = Depends(require_webapp_user),
     ) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        if db_inst.is_user_banned(uid):
+            raise HTTPException(status_code=403, detail="Аккаунт заблокирован. Обратитесь в поддержку.")
         code = req.plan
         p = PLANS.get(code)
         if not p or code == "trial":
             raise HTTPException(status_code=404, detail="Тариф не найден.")
-        eff = apply_discount_to_plan(code, p, db_inst.get_user_discount(uid))
+        eff = db_inst.price_plan_for_user(uid, code)
         eff_rub = int(eff["price_rub"])
         eff_usdt = float(eff["price_usdt"])
         eff_stars = int(eff["price_stars"])
+        ref_used = int(eff["ref_bonus_applied_rub"])
         title_suffix = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
+
+        if req.provider == "ref_bonus" or eff.get("free_by_ref_bonus"):
+            ok_rb, msg_rb, comp_rb = db_inst.redeem_plan_with_referral_bonus(uid, code)
+            if not ok_rb or not comp_rb:
+                raise HTTPException(status_code=400, detail=msg_rb)
+            return {
+                "ok": True,
+                "provider": "ref_bonus",
+                "paid": True,
+                "message": msg_rb,
+                "license": _public_license(comp_rb["license"]),
+            }
 
         if req.provider in ("sbp", "platega"):
             if gw_inst.platega.enabled:
@@ -616,7 +711,16 @@ def create_app(
                     raise HTTPException(status_code=502, detail=f"Ошибка СБП (Platega): {exc}") from exc
                 inv_id = str(inv["invoice_id"])
                 pay_url = str(inv["pay_url"])
-                db_inst.create_payment(inv_id, "platega", uid, code, float(eff_rub), "RUB")
+                db_inst.create_payment(
+                    inv_id,
+                    "platega",
+                    uid,
+                    code,
+                    float(eff_rub),
+                    "RUB",
+                    ref_bonus_used=ref_used,
+                    paid_rub_equiv=eff_rub,
+                )
                 return {
                     "ok": True,
                     "stub": False,
@@ -653,7 +757,16 @@ def create_app(
                 raise HTTPException(status_code=502, detail=f"Ошибка @CryptoBot: {exc}") from exc
             inv_id = str(inv["invoice_id"])
             pay_url = inv.get("bot_invoice_url") or inv.get("pay_url") or ""
-            db_inst.create_payment(inv_id, "cryptobot", uid, code, eff_usdt, "USDT")
+            db_inst.create_payment(
+                inv_id,
+                "cryptobot",
+                uid,
+                code,
+                eff_usdt,
+                "USDT",
+                ref_bonus_used=ref_used,
+                paid_rub_equiv=eff_rub,
+            )
             return {
                 "ok": True,
                 "provider": "cryptobot",
@@ -687,14 +800,17 @@ def create_app(
         body = {
             "title": f"NO ITMO — {p['title']}{title_suffix}",
             "description": desc,
-            "payload": f"stars:{uid}:{code}",
+            "payload": f"stars:{uid}:{code}:{ref_used}:{eff_rub}",
             "currency": "XTR",
             "prices": [{"label": p["title"], "amount": stars_amount}],
         }
         try:
-            async with aiohttp.ClientSession() as sess:
-                async with sess.post(tg_url, json=body, timeout=15) as resp:
-                    res = await resp.json()
+            await router_inst.start()
+            assert router_inst._session is not None
+            async with router_inst._session.post(
+                tg_url, json=body, timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                res = await resp.json(content_type=None)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Ошибка Telegram API: {exc}") from exc
         if not res.get("ok") or not res.get("result"):
@@ -708,11 +824,13 @@ def create_app(
     ) -> dict[str, Any]:
         uid = int(tg_user["id"])
         pay_row = db_inst.get_payment(req.invoice_id)
-        if pay_row and pay_row.get("status") == "paid":
+        if not pay_row or int(pay_row.get("tg_user_id") or 0) != uid:
+            raise HTTPException(status_code=403, detail="Счёт не найден или принадлежит другому пользователю.")
+        if pay_row.get("status") == "paid":
             lic = db_inst.get_user_license(uid)
             return {"ok": True, "paid": True, "license": _public_license(lic) if lic else None}
 
-        prov = str(pay_row["provider"]) if pay_row else "cryptobot"
+        prov = str(pay_row["provider"])
         try:
             if prov == "platega":
                 if not gw_inst.platega.enabled:
@@ -736,23 +854,50 @@ def create_app(
         completed = db_inst.complete_payment(req.invoice_id)
         if completed is not None:
             await treasury_inst.on_payment_completed(completed, provider=prov)
+            await _notify_referral_reward_http(completed)
         lic = completed["license"] if completed else db_inst.get_user_license(uid)
         return {"ok": True, "paid": True, "license": _public_license(lic) if lic else None}
 
+    _sbp_checkout_rate: dict[str, float] = {}
+
     @app.post("/v1/checkout/sbp")
-    async def public_checkout_sbp(req: PublicSbpCheckoutRequest) -> dict[str, Any]:
+    async def public_checkout_sbp(req: PublicSbpCheckoutRequest, request: Request) -> dict[str, Any]:
         """Публичный шаг оплаты СБП на витрине сайта (/ и /tariffs): реальная Platega или заглушка до подключения."""
+        client_ip = (
+            (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            or (request.client.host if request.client else "unknown")
+        )
+        now_m = time.monotonic()
+        if len(_sbp_checkout_rate) > 5000:
+            cutoff = now_m - 60.0
+            for ip_k in [k for k, ts in _sbp_checkout_rate.items() if ts < cutoff]:
+                _sbp_checkout_rate.pop(ip_k, None)
+        if now_m - _sbp_checkout_rate.get(client_ip, 0.0) < 1.5:
+            raise HTTPException(status_code=429, detail="Слишком частые запросы. Подождите пару секунд.")
+        _sbp_checkout_rate[client_ip] = now_m
+
         code = req.plan.strip()
         p = PLANS.get(code)
         if not p or code == "trial":
             raise HTTPException(status_code=404, detail="Тариф не найден.")
         if gw_inst.platega.enabled:
             uname = req.tg_username.strip().lstrip("@")
-            tg_uid = 0
-            if uname:
-                u_row = db_inst.find_tg_user(uname)
-                if u_row:
-                    tg_uid = int(u_row["tg_user_id"])
+            if not uname:
+                bot_u = os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@")
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Укажите ваш Telegram @username (предварительно нажмите /start в @{bot_u}), чтобы доступ привязался к вашему аккаунту.",
+                )
+            u_row = db_inst.find_tg_user(uname)
+            if not u_row or int(u_row.get("tg_user_id") or 0) <= 0:
+                bot_u = os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@")
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Пользователь @{uname} ещё не запускал @{bot_u}. Сначала нажмите /start в боте и повторите оплату.",
+                )
+            tg_uid = int(u_row["tg_user_id"])
+            if db_inst.is_user_banned(tg_uid):
+                raise HTTPException(status_code=403, detail="Аккаунт заблокирован. Обратитесь в поддержку.")
             try:
                 inv = await gw_inst.platega.create_invoice(
                     float(p["price_rub"]),
@@ -764,7 +909,7 @@ def create_app(
                 raise HTTPException(status_code=502, detail=f"Ошибка СБП (Platega): {exc}") from exc
             inv_id = str(inv["invoice_id"])
             pay_url = str(inv["pay_url"])
-            db_inst.create_payment(inv_id, "platega", tg_uid, code, float(p["price_rub"]), "RUB")
+            db_inst.create_payment(inv_id, "platega", tg_uid, code, float(p["price_rub"]), "RUB", paid_rub_equiv=int(p["price_rub"]))
             return {
                 "ok": True,
                 "stub": False,
@@ -790,7 +935,7 @@ def create_app(
 
     @app.get("/v1/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "version": "4.0.0", "ts": int(time.time())}
+        return {"ok": True, "version": "4.0.3", "ts": int(time.time())}
 
     @app.post("/v1/auth/activate")
     async def activate(req: ActivateRequest) -> dict[str, Any]:
@@ -807,8 +952,12 @@ def create_app(
         raw_user = req.username.strip().lstrip("@")
         if not raw_user:
             raise HTTPException(status_code=400, detail="Укажите свой Telegram @username или ID.")
-        rate_key = f"{raw_user.lower()}:{req.hwid.strip()}"
+        rate_key = raw_user.lower()
         now_m = time.monotonic()
+        if len(_tg_auth_rate) > 5000:
+            cutoff = now_m - 60.0
+            for k_old in [k for k, ts in _tg_auth_rate.items() if ts < cutoff]:
+                _tg_auth_rate.pop(k_old, None)
         if now_m - _tg_auth_rate.get(rate_key, 0.0) < 4.0:
             raise HTTPException(status_code=429, detail="Запрос уже отправлен. Проверьте Telegram-бота.")
         _tg_auth_rate[rate_key] = now_m
@@ -828,7 +977,7 @@ def create_app(
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         if user and bot_token:
             uid = int(user["tg_user_id"])
-            dev_label = (req.device_name or "ПК").replace("<", "").replace(">", "")[:60]
+            dev_label = html.escape((req.device_name or "ПК").strip()[:60])
             msg_text = (
                 "<b>🔐 Запрос входа в NO ITMO</b>\n\n"
                 f"💻 Устройство: <b>{dev_label}</b>\n"
@@ -955,6 +1104,24 @@ def create_app(
             raise HTTPException(status_code=code, detail=err)
         return lic_key, hwid
 
+    _MAX_PROXY_REQ_BYTES = 25 * 1024 * 1024
+    _MAX_PROXY_RESP_BYTES = 10 * 1024 * 1024
+
+    def _validate_proxy_subpath(subpath: str, raw_url_path: str, allowed_prefixes: tuple[str, ...], err_msg: str) -> str:
+        clean = subpath.lstrip("/")
+        low_sub = clean.lower()
+        low_raw = raw_url_path.lower()
+        decoded = unquote(clean)
+        bad_tokens = ("..", "?", "#", "\\", "%2e", "%2f", "%5c", "%3f", "%23", "%25")
+        if (
+            any(tok in low_sub for tok in bad_tokens)
+            or any(tok in low_raw for tok in ("%2e", "%5c", "%3f", "%23", "%25", ".."))
+            or any(tok in decoded for tok in ("..", "?", "#", "\\"))
+            or not any(clean.startswith(p) for p in allowed_prefixes)
+        ):
+            raise HTTPException(status_code=400, detail=err_msg)
+        return clean
+
     async def _proxy_stream(
         *,
         method: str,
@@ -963,6 +1130,8 @@ def create_app(
         headers: dict[str, str],
         body: bytes,
     ):
+        if len(body) > _MAX_PROXY_REQ_BYTES:
+            raise HTTPException(status_code=413, detail="Размер запроса превышает допустимый лимит (25 МБ).")
         await router_inst.start()
         assert router_inst._session is not None
         timeout = aiohttp.ClientTimeout(total=None, connect=12, sock_connect=12, sock_read=60)
@@ -975,14 +1144,24 @@ def create_app(
                 data=body if body else None,
                 timeout=timeout,
             )
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise HTTPException(status_code=504, detail=f"Таймаут РФ-хоста при обращении к апстриму: {exc}") from exc
         except aiohttp.ClientError as exc:
             raise HTTPException(status_code=502, detail=f"Ошибка соединения РФ-хоста с апстримом: {exc}") from exc
 
         ctype = resp.headers.get("Content-Type", "application/json")
         if resp.status >= 400 or "text/event-stream" not in ctype.lower():
-            raw = await resp.read()
-            status = resp.status
-            resp.release()
+            try:
+                raw = await resp.content.read(_MAX_PROXY_RESP_BYTES + 1)
+                if len(raw) > _MAX_PROXY_RESP_BYTES:
+                    raise HTTPException(status_code=502, detail="Ответ апстрима превышает лимит размера (10 МБ).")
+                status = resp.status
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise HTTPException(status_code=504, detail=f"Таймаут чтения ответа апстрима: {exc}") from exc
+            except aiohttp.ClientError as exc:
+                raise HTTPException(status_code=502, detail=f"Ошибка чтения ответа апстрима: {exc}") from exc
+            finally:
+                resp.release()
             return Response(content=raw, status_code=status, media_type=ctype.split(";")[0])
 
         async def _gen():
@@ -990,6 +1169,8 @@ def create_app(
                 async for chunk in resp.content.iter_any():
                     if chunk:
                         yield chunk
+            except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError) as exc:
+                log.warning("BYOK SSE оборван на апстриме: %s", exc)
             finally:
                 resp.release()
 
@@ -1006,9 +1187,12 @@ def create_app(
         request: Request,
         _byok: tuple[str, str] = Depends(_require_byok_headers),
     ):
-        clean = subpath.lstrip("/")
-        if ".." in clean or not (clean.startswith("v1beta/") or clean.startswith("v1/")):
-            raise HTTPException(status_code=400, detail="Допустимы только пути Google Gemini API (v1beta/ или v1/).")
+        clean = _validate_proxy_subpath(
+            subpath,
+            request.url.path,
+            ("v1beta/", "v1/"),
+            "Допустимы только пути Google Gemini API (v1beta/ или v1/).",
+        )
         target = f"https://generativelanguage.googleapis.com/{clean}"
         fwd_headers: dict[str, str] = {
             "Accept": request.headers.get("accept", "text/event-stream"),
@@ -1035,17 +1219,24 @@ def create_app(
         request: Request,
         _byok: tuple[str, str] = Depends(_require_byok_headers),
     ):
-        clean = subpath.lstrip("/")
-        if ".." in clean or not clean.startswith("v1/"):
-            raise HTTPException(status_code=400, detail="Допустимы только пути v1/...")
+        clean = _validate_proxy_subpath(
+            subpath,
+            request.url.path,
+            ("v1/",),
+            "Допустимы только пути v1/...",
+        )
         base = "https://openrouter.ai/api" if provider == "openrouter" else "https://api.openai.com"
         target = f"{base}/{clean}"
         user_key = (request.headers.get("x-user-api-key") or "").strip()
         auth_hdr = (request.headers.get("authorization") or "").strip()
         if user_key:
             auth_hdr = f"Bearer {user_key}"
+        elif auth_hdr.lower().startswith("bearer "):
+            cand_tok = auth_hdr[7:].strip().upper()
+            if cand_tok.startswith(("SL-", "NOITMO-")):
+                auth_hdr = ""
         if not auth_hdr:
-            raise HTTPException(status_code=400, detail="Передайте ваш API-ключ в заголовке Authorization или X-User-API-Key.")
+            raise HTTPException(status_code=400, detail="Передайте ваш API-ключ в заголовке X-User-API-Key или Authorization.")
         fwd_headers: dict[str, str] = {
             "Authorization": auth_hdr,
             "Accept": request.headers.get("accept", "text/event-stream"),
@@ -1082,7 +1273,13 @@ def create_app(
             raise HTTPException(status_code=503, detail="Сервер временно перегружен, повторите через 2 секунды.")
         ok, err, lic = db_inst.consume_credit(key, hwid, eff_mode)
         if not ok or lic is None:
-            code = 429 if "частые" in err.lower() else 402
+            low_e = err.lower()
+            if "частые" in low_e:
+                code = 429
+            elif any(w in low_e for w in ("не найден", "заблокирован", "истёк", "лимит устройств")):
+                code = 403
+            else:
+                code = 402
             raise HTTPException(status_code=code, detail=err)
 
         started = time.monotonic()
@@ -1090,54 +1287,63 @@ def create_app(
         async def event_stream():
             model_used = "unknown"
             got_delta = False
-            yield ": connected\n\n"
-            async with solve_sem:
-                try:
-                    async for ev_type, payload in router_inst.stream_solve(
-                        image_b64=req.image_b64,
-                        audio_b64=(req.audio_b64 or "").strip() or None,
-                        audio_mime=req.audio_mime,
-                        mode=eff_mode,
-                        subject=req.subject,
-                        anchors_enabled=req.anchors_enabled,
-                        with_explanations=req.with_explanations,
-                        followup_question=req.followup_question,
-                        previous_answer=req.previous_answer,
-                        pro_tier=str(lic.get("pro_tier") or "hydrogen"),
-                    ):
-                        if ev_type == "meta":
-                            model_used = str(payload.get("model", "unknown"))
-                            meta_out = {
-                                "type": "meta",
-                                "model": model_used,
-                                "mode": eff_mode,
-                                "pro_tier": str(lic.get("pro_tier") or "hydrogen"),
-                                "credits_left": int(lic["credits_left"]),
-                                "pro_credits_left": int(lic["pro_credits_left"]),
-                                "ultra_credits_left": int(lic.get("ultra_credits_left", 0)),
-                            }
-                            yield f"data: {json.dumps(meta_out, ensure_ascii=False)}\n\n"
-                        elif ev_type == "delta":
-                            got_delta = True
-                            yield f"data: {json.dumps({'type': 'delta', 'text': payload}, ensure_ascii=False)}\n\n"
+            refunded = False
+            try:
+                yield ": connected\n\n"
+                async with solve_sem:
+                    try:
+                        async for ev_type, payload in router_inst.stream_solve(
+                            image_b64=req.image_b64,
+                            audio_b64=(req.audio_b64 or "").strip() or None,
+                            audio_mime=req.audio_mime,
+                            mode=eff_mode,
+                            subject=req.subject,
+                            anchors_enabled=req.anchors_enabled,
+                            with_explanations=req.with_explanations,
+                            followup_question=req.followup_question,
+                            previous_answer=req.previous_answer,
+                            pro_tier=str(lic.get("pro_tier") or "hydrogen"),
+                        ):
+                            if ev_type == "meta":
+                                model_used = str(payload.get("model", "unknown"))
+                                meta_out = {
+                                    "type": "meta",
+                                    "model": model_used,
+                                    "mode": eff_mode,
+                                    "pro_tier": str(lic.get("pro_tier") or "hydrogen"),
+                                    "credits_left": int(lic["credits_left"]),
+                                    "pro_credits_left": int(lic["pro_credits_left"]),
+                                    "ultra_credits_left": int(lic.get("ultra_credits_left", 0)),
+                                }
+                                yield f"data: {json.dumps(meta_out, ensure_ascii=False)}\n\n"
+                            elif ev_type == "delta":
+                                got_delta = True
+                                yield f"data: {json.dumps({'type': 'delta', 'text': payload}, ensure_ascii=False)}\n\n"
 
-                    elapsed_ms = int((time.monotonic() - started) * 1000)
-                    db_inst.log_usage(key, hwid, eff_mode, model_used, elapsed_ms, ok=True)
-                    yield f"data: {json.dumps({'type': 'done', 'elapsed_ms': elapsed_ms}, ensure_ascii=False)}\n\n"
-                    yield "data: [DONE]\n\n"
-                except UpstreamError as exc:
-                    if not got_delta:
-                        db_inst.refund_credit(key, eff_mode)
-                    elapsed_ms = int((time.monotonic() - started) * 1000)
-                    db_inst.log_usage(key, hwid, eff_mode, model_used, elapsed_ms, ok=False)
-                    err_payload = {"type": "error", "message": str(exc)}
-                    yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
-                except Exception as exc:  # noqa: BLE001
-                    log.exception("Непредвиденная ошибка стриминга")
-                    if not got_delta:
-                        db_inst.refund_credit(key, eff_mode)
-                    err_payload = {"type": "error", "message": f"Ошибка сервера: {exc}"}
-                    yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        db_inst.log_usage(key, hwid, eff_mode, model_used, elapsed_ms, ok=True)
+                        yield f"data: {json.dumps({'type': 'done', 'elapsed_ms': elapsed_ms}, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                    except UpstreamError as exc:
+                        if not got_delta and not refunded:
+                            refunded = True
+                            db_inst.refund_credit(key, eff_mode)
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        db_inst.log_usage(key, hwid, eff_mode, model_used, elapsed_ms, ok=False)
+                        err_payload = {"type": "error", "message": str(exc)}
+                        yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                    except Exception as exc:  # noqa: BLE001
+                        log.exception("Непредвиденная ошибка стриминга")
+                        if not got_delta and not refunded:
+                            refunded = True
+                            db_inst.refund_credit(key, eff_mode)
+                        err_payload = {"type": "error", "message": f"Ошибка сервера: {exc}"}
+                        yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+            finally:
+                # Гарантированный возврат кредита при обрыве клиента (CancelledError / GeneratorExit) до первого delta
+                if not got_delta and not refunded:
+                    refunded = True
+                    db_inst.refund_credit(key, eff_mode)
 
         return StreamingResponse(
             event_stream(),
@@ -1176,6 +1382,7 @@ def create_app(
                 completed = db_inst.complete_payment(invoice_id)
                 if completed is not None:
                     tr = await treasury_inst.on_payment_completed(completed, provider="cryptobot")
+                    await _notify_referral_reward_http(completed)
                     log.info(
                         "Оплата CryptoBot %s подтверждена: tg=%s plan=%s key=%s split=%s",
                         invoice_id,
@@ -1216,6 +1423,7 @@ def create_app(
             completed = db_inst.complete_payment(invoice_id)
             if completed is not None:
                 tr = await treasury_inst.on_payment_completed(completed, provider="platega")
+                await _notify_referral_reward_http(completed)
                 log.info(
                     "Оплата Platega %s подтверждена: tg=%s plan=%s key=%s split=%s",
                     invoice_id,
@@ -1252,6 +1460,7 @@ def create_app(
             completed = db_inst.complete_payment(invoice_id)
             if completed is not None:
                 tr = await treasury_inst.on_payment_completed(completed, provider="crystalpay")
+                await _notify_referral_reward_http(completed)
                 log.info(
                     "Оплата CrystalPay %s подтверждена: tg=%s plan=%s key=%s split=%s",
                     invoice_id,

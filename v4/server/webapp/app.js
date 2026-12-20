@@ -44,19 +44,10 @@
   function toggleTheme() {
     const prevScheme = resolvedScheme();
     const target = prevScheme === "dark" ? "light" : "dark";
-    const sysLight = window.matchMedia("(prefers-color-scheme: light)").matches;
-    const sysScheme = sysLight ? "light" : "dark";
     try {
-      if (target === sysScheme) {
-        localStorage.removeItem("noitmo-color-scheme");
-        colorMeta.content = "light dark";
-      } else {
-        localStorage.setItem("noitmo-color-scheme", target);
-        colorMeta.content = target;
-      }
-    } catch (e) {
-      colorMeta.content = target;
-    }
+      localStorage.setItem("noitmo-color-scheme", target);
+    } catch (e) {}
+    if (colorMeta) colorMeta.content = target;
     haptic("selection");
     syncThemeUI();
     playPixelDissolve({ duration: 540, fillDark: prevScheme === "dark", cell: 4 });
@@ -88,11 +79,26 @@
     const el = document.getElementById("toast");
     if (!el) return;
     el.textContent = msg;
-    el.hidden = false;
+    const canPopover = typeof el.showPopover === "function";
+    if (canPopover) {
+      try {
+        if (el.matches(":popover-open")) el.hidePopover();
+        el.showPopover();
+      } catch (e) {
+        el.classList.add("is-visible");
+      }
+    } else {
+      el.classList.add("is-visible");
+    }
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
-      el.hidden = true;
-    }, 2400);
+      if (canPopover) {
+        try {
+          if (el.matches(":popover-open")) el.hidePopover();
+        } catch (e) {}
+      }
+      el.classList.remove("is-visible");
+    }, 2600);
   }
 
   async function copyText(text, label) {
@@ -361,12 +367,12 @@
       has_used_trial: !emptyPreview,
       api_url: "https://no-itmo-scandal099.waw0.amvera.tech",
       bot_username: "no_itmo_bot",
-      download_url_win: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO_v4_Setup.exe",
-      download_url_mac: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.dmg",
-      download_url_mac_arm_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.dmg",
-      download_url_mac_arm_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.pkg",
-      download_url_mac_intel_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.dmg",
-      download_url_mac_intel_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.pkg",
+      download_url_win: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO_v4_Setup.exe",
+      download_url_mac: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.dmg",
+      download_url_mac_arm_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.dmg",
+      download_url_mac_arm_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.pkg",
+      download_url_mac_intel_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.dmg",
+      download_url_mac_intel_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.pkg",
       download_win_tg_file: false,
       download_mac_tg_file: false,
       tickets: [
@@ -374,6 +380,15 @@
       ],
       cryptobot_enabled: true,
       stars_enabled: true,
+      referral: {
+        link: "https://t.me/no_itmo_bot?start=ref_6590068857",
+        invited_count: 3,
+        paid_referrals_count: 2,
+        bonus_rub: 150,
+        total_earned_rub: 150,
+        has_welcome_discount: false,
+        welcome_pct: 0,
+      },
       byok_hosts: {
         gemini: "https://no-itmo-scandal099.waw0.amvera.tech/byok/gemini",
         openrouter: "https://no-itmo-scandal099.waw0.amvera.tech/byok/openrouter/v1",
@@ -596,6 +611,36 @@
     if (hostUnlocked) hostUnlocked.hidden = !hasByok;
     document.getElementById("byok-guide-unlocked").hidden = !hasByok;
     document.getElementById("byok-guide-locked").hidden = hasByok;
+    const byokPlan = d.plans && d.plans.byok;
+    if (byokPlan) {
+      const bp = Number(byokPlan.price_rub || 2500);
+      const lockedTitle = document.getElementById("locked-byok-title");
+      const unlockBtn = document.getElementById("unlock-byok-btn");
+      if (lockedTitle) {
+        const lbl = "СВОЙ API + РФ-ХОСТ · " + bp + " ₽";
+        lockedTitle.textContent = lbl;
+        lockedTitle.setAttribute("data-scramble", lbl);
+      }
+      if (unlockBtn) {
+        unlockBtn.textContent = "ОТКРЫТЬ «СВОЙ API» + РФ-ХОСТ · " + bp + " ₽ →";
+      }
+    }
+
+    const ref = d.referral || null;
+    if (ref) {
+      const elInv = document.getElementById("ref-invited");
+      const elPaid = document.getElementById("ref-paid");
+      const elBon = document.getElementById("ref-bonus-rub");
+      const elBadge = document.getElementById("ref-bonus-badge");
+      const elLink = document.getElementById("ref-link-text");
+      const elWel = document.getElementById("ref-welcome-strip");
+      if (elInv) elInv.textContent = String(ref.invited_count || 0);
+      if (elPaid) elPaid.textContent = String(ref.paid_referrals_count || 0);
+      if (elBon) elBon.textContent = String(ref.bonus_rub || 0) + " ₽";
+      if (elBadge) elBadge.textContent = (ref.bonus_rub > 0 ? "-" + ref.bonus_rub + " ₽ СКИДКА" : ref.has_welcome_discount ? "-10% ОТ ДРУГА" : "10% + 10%");
+      if (elLink && ref.link) elLink.textContent = ref.link;
+      if (elWel) elWel.hidden = !ref.has_welcome_discount;
+    }
 
     if (!state.firstBootDone && !PREVIEW_MODE) {
       state.firstBootDone = true;
@@ -623,7 +668,7 @@
       return [
         "Навсегда открывает «Свой API» + наш РФ-хост без VPN (до 2 ПК)",
         "Свой бесплатный Google Gemini API работает в РФ без VPN (0 ₽ / запрос)",
-        "Режимы Fast (Helium LOW), Pro (Helium HIGH) и Ultra (Carbon)",
+        "Режимы Fast (Helium MEDIUM), Pro (Helium HIGH) и Ultra (Carbon)",
         "Бонус: +" + p.credits + " Fast и +" + p.pro_credits + " Pro запросов через наш сервер",
       ];
     }
@@ -722,11 +767,26 @@
     const note = document.getElementById("promo-active-note");
     if (!badge || !note) return;
     const disc = d && d.active_discount ? d.active_discount : null;
+    const ref = d && d.referral ? d.referral : null;
+    const parts = [];
+    let badgeTxt = "";
     if (disc && Number(disc.discount_pct || 0) > 0) {
-      badge.textContent = "-" + disc.discount_pct + "%";
-      badge.hidden = false;
+      badgeTxt = "-" + disc.discount_pct + "%";
       const scopePlan = disc.plan_code && d.plans && d.plans[disc.plan_code] ? " · " + d.plans[disc.plan_code].title : " · ВСЕ ТАРИФЫ";
-      note.textContent = "✓ АКТИВЕН " + disc.code + " (-" + disc.discount_pct + "%" + scopePlan + ")";
+      parts.push("ПРОМО " + disc.code + " (-" + disc.discount_pct + "%" + scopePlan + ")");
+    }
+    if (ref && ref.has_welcome_discount && Number(ref.welcome_pct || 0) > 0) {
+      if (!badgeTxt) badgeTxt = "-" + ref.welcome_pct + "%";
+      parts.push("СКИДКА ОТ ДРУГА -" + ref.welcome_pct + "%");
+    }
+    if (ref && Number(ref.bonus_rub || 0) > 0) {
+      badgeTxt = badgeTxt ? badgeTxt + " · -" + ref.bonus_rub + "₽" : "-" + ref.bonus_rub + " ₽";
+      parts.push("РЕФ. БАЛАНС -" + ref.bonus_rub + " ₽");
+    }
+    if (parts.length > 0) {
+      badge.textContent = badgeTxt;
+      badge.hidden = false;
+      note.textContent = "✓ " + parts.join(" + ");
       note.hidden = false;
     } else {
       badge.hidden = true;
@@ -827,7 +887,9 @@
     state.activeCat = cat;
     haptic("selection");
     document.querySelectorAll(".cat-btn").forEach((b) => {
-      b.classList.toggle("is-active", b.dataset.cat === cat);
+      const on = b.dataset.cat === cat;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
     });
     renderPlans();
     scrambleVisibleView(document.getElementById("view-shop"));
@@ -927,7 +989,7 @@
     if (sLight) sLight.src = "/app/assets/" + artStem + "_light.png";
 
     document.getElementById("sheet-eyebrow").textContent =
-      p.category === "byok" ? "БЕСCРОЧНЫЙ ДОСТУП" : p.is_pack ? "ПОШТУЧНЫЙ ПАКЕТ" : "ПОДПИСКА 30 ДНЕЙ";
+      p.category === "byok" ? "БЕССРОЧНЫЙ ДОСТУП" : p.is_pack ? "ПОШТУЧНЫЙ ПАКЕТ" : "ПОДПИСКА 30 ДНЕЙ";
     document.getElementById("sheet-title").textContent = p.title;
     const hasDisc = Number(p.discount_pct || 0) > 0 && Number(p.orig_price_rub || 0) > Number(p.price_rub || 0);
     document.getElementById("sheet-rub").textContent = p.price_rub + " ₽" + (hasDisc ? " (-" + p.discount_pct + "%)" : "");
@@ -946,16 +1008,24 @@
     document.getElementById("sheet-sbp-stub").hidden = true;
     document.getElementById("sheet-invoice-box").hidden = true;
 
+    const refBonusBtn = document.getElementById("pay-ref-bonus-btn");
     const sbpBtn = document.getElementById("pay-sbp-btn");
     const cryptoBtn = document.getElementById("pay-crypto-btn");
     const starsBtn = document.getElementById("pay-stars-btn");
+    const freeRef = !!p.free_by_ref_bonus;
+    if (refBonusBtn) {
+      refBonusBtn.hidden = !freeRef;
+      if (freeRef) {
+        refBonusBtn.textContent = "ЗАБРАТЬ ЗА 0 ₽ (СПИСАТЬ -" + (p.ref_bonus_applied_rub || p.orig_price_rub) + " ₽)";
+      }
+    }
     if (sbpBtn) {
-      sbpBtn.hidden = false;
+      sbpBtn.hidden = freeRef;
       sbpBtn.textContent = "ОПЛАТИТЬ " + p.price_rub + " ₽ (СБП)";
     }
-    cryptoBtn.hidden = state.data.cryptobot_enabled === false;
+    cryptoBtn.hidden = freeRef || state.data.cryptobot_enabled === false;
     cryptoBtn.className = "btn btn-outline btn-block";
-    starsBtn.hidden = state.data.stars_enabled === false || !p.price_stars;
+    starsBtn.hidden = freeRef || state.data.stars_enabled === false || !p.price_stars;
     cryptoBtn.textContent = "ОПЛАТИТЬ $" + p.price_usdt + " (USDT / TON)";
     starsBtn.textContent = "ОПЛАТИТЬ " + p.price_stars + " TELEGRAM STARS ★";
 
@@ -994,7 +1064,9 @@
       return;
     }
     const btn =
-      provider === "sbp"
+      provider === "ref_bonus"
+        ? document.getElementById("pay-ref-bonus-btn")
+        : provider === "sbp"
         ? document.getElementById("pay-sbp-btn")
         : provider === "stars"
         ? document.getElementById("pay-stars-btn")
@@ -1005,7 +1077,13 @@
         method: "POST",
         body: JSON.stringify({ plan: code, provider: provider }),
       });
-      if (provider === "sbp" && res.stub) {
+      if (res.provider === "ref_bonus" && res.paid) {
+        haptic("success");
+        showToast(res.message || "Тариф оплачен реферальной скидкой!");
+        checkoutDialog.close();
+        await loadBootstrap();
+        switchTab("cabinet");
+      } else if (provider === "sbp" && res.stub) {
         haptic("impact");
         showSbpStubMessage(planObj, res.message);
       } else if ((provider === "sbp" || provider === "platega") && res.pay_url) {
@@ -1095,8 +1173,11 @@
       showToast("Превью: триал активирован");
       return;
     }
-    const btn = document.getElementById("activate-trial-btn");
-    btn.disabled = true;
+    const btns = [
+      document.getElementById("activate-trial-btn"),
+      document.getElementById("shop-trial-btn"),
+    ].filter(Boolean);
+    btns.forEach((b) => { b.disabled = true; });
     try {
       await apiFetch("/v1/webapp/trial", { method: "POST", body: "{}" });
       haptic("success");
@@ -1106,7 +1187,7 @@
       haptic("error");
       showToast(err.message);
     } finally {
-      btn.disabled = false;
+      btns.forEach((b) => { b.disabled = false; });
     }
   }
 
@@ -1136,6 +1217,8 @@
       document.getElementById("no-tg-notice").hidden = false;
       const subGateEl = document.getElementById("sub-gate-notice");
       if (subGateEl) subGateEl.hidden = true;
+      const tabBarEl = document.querySelector(".tab-bar");
+      if (tabBarEl) tabBarEl.hidden = true;
       document.getElementById("app-main").hidden = true;
       document.getElementById("live-chip").textContent = "LOCKED";
       return;
@@ -1189,6 +1272,26 @@
     if (key) copyText(key, "Ключ скопирован");
   });
 
+  const copyRefBtn = document.getElementById("copy-ref-btn");
+  if (copyRefBtn) {
+    copyRefBtn.addEventListener("click", () => {
+      const link = (document.getElementById("ref-link-text") || {}).textContent;
+      if (link) copyText(link.trim(), "Реферальная ссылка скопирована");
+    });
+  }
+  const shareRefBtn = document.getElementById("share-ref-btn");
+  if (shareRefBtn) {
+    shareRefBtn.addEventListener("click", () => {
+      const link = ((state.data && state.data.referral && state.data.referral.link) || (document.getElementById("ref-link-text") || {}).textContent || "").trim();
+      if (!link) return;
+      const txt = "Лови скидку -10% на первую покупку в NO ITMO — AI-ассистент для тестов с ответами возле заданий (без VPN):";
+      const shareUrl = "https://t.me/share/url?url=" + encodeURIComponent(link) + "&text=" + encodeURIComponent(txt);
+      openPayLink(shareUrl);
+    });
+  }
+  const payRefBonusBtn = document.getElementById("pay-ref-bonus-btn");
+  if (payRefBonusBtn) payRefBonusBtn.addEventListener("click", () => startPayment("ref_bonus"));
+
   document.getElementById("copy-tg-btn").addEventListener("click", () => {
     const h = document.getElementById("tg-handle-text").textContent.trim();
     if (h) copyText(h, "Скопировано: " + h);
@@ -1233,15 +1336,15 @@
     const botUser = d.bot_username || "no_itmo_bot";
     let url = "";
     if (osKey === "win") {
-      url = d.download_url_win || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO_v4_Setup.exe";
+      url = d.download_url_win || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO_v4_Setup.exe";
     } else if (osKey === "mac_arm_pkg") {
-      url = d.download_url_mac_arm_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.pkg";
+      url = d.download_url_mac_arm_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.pkg";
     } else if (osKey === "mac_intel") {
-      url = d.download_url_mac_intel_dmg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.dmg";
+      url = d.download_url_mac_intel_dmg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.dmg";
     } else if (osKey === "mac_intel_pkg") {
-      url = d.download_url_mac_intel_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.pkg";
+      url = d.download_url_mac_intel_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.pkg";
     } else {
-      url = d.download_url_mac_arm_dmg || d.download_url_mac || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.dmg";
+      url = d.download_url_mac_arm_dmg || d.download_url_mac || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.dmg";
     }
     const hasFile = osKey === "win" ? d.download_win_tg_file : d.download_mac_tg_file;
     if (url && /^https?:\/\//i.test(url) && !/t\.me\/no_itmo_bot\/?$/i.test(url)) {

@@ -6,7 +6,12 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import theme
 from .config import STEALTH_TITLE
-from .winapi import apply_capture_stealth, virtual_screen_bounds
+from .winapi import (
+    apply_capture_stealth,
+    logical_to_physical_rect,
+    physical_to_logical_rect,
+    virtual_screen_bounds,
+)
 
 
 class SnipOverlay(QtWidgets.QWidget):
@@ -27,7 +32,7 @@ class SnipOverlay(QtWidgets.QWidget):
         self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
         self._origin: QtCore.QPoint | None = None
         self._current: QtCore.QPoint | None = None
-        self._bounds = virtual_screen_bounds()
+        self._bounds = physical_to_logical_rect(virtual_screen_bounds())
         self._theme_name = "light" if str(theme_name).lower() == "light" else "dark"
         self._exclude_from_capture = bool(exclude_from_capture)
 
@@ -46,7 +51,7 @@ class SnipOverlay(QtWidgets.QWidget):
         apply_capture_stealth(self, self._exclude_from_capture)
 
     def start(self) -> None:
-        self._bounds = virtual_screen_bounds()
+        self._bounds = physical_to_logical_rect(virtual_screen_bounds())
         l, t, r, b = self._bounds
         self._origin = None
         self._current = None
@@ -82,7 +87,10 @@ class SnipOverlay(QtWidgets.QWidget):
         self.hide()
         if rect.width() >= 24 and rect.height() >= 24:
             l, t, _r, _b = self._bounds
-            self.region_selected.emit(l + rect.left(), t + rect.top(), l + rect.right(), t + rect.bottom())
+            pl, pt, pr, pb = logical_to_physical_rect(
+                (l + rect.left(), t + rect.top(), l + rect.right(), t + rect.bottom())
+            )
+            self.region_selected.emit(pl, pt, pr, pb)
         else:
             self.cancelled.emit()
 

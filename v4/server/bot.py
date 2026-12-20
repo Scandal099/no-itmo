@@ -10,6 +10,7 @@ import logging
 import os
 import time
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import Command
@@ -30,6 +31,8 @@ from .admin_bot import _extract_forwarded_channel, notify_admin_text, notify_adm
 from .db import (
     PACK_PLAN_CODES,
     PLANS,
+    REFERRAL_INVITEE_DISCOUNT_PCT,
+    REFERRAL_INVITER_REWARD_PCT,
     SUBSCRIPTION_PLAN_CODES,
     Database,
     apply_discount_to_plan,
@@ -103,6 +106,7 @@ def _main_menu(
             InlineKeyboardButton(text="📥 Скачать", callback_data="download_app"),
         ]
     )
+    rows.append([InlineKeyboardButton(text="🤝 Рефералка · 10% + 10%", callback_data="referral")])
     if t_url.startswith("https://") and p_url.startswith("https://"):
         rows.append(
             [
@@ -113,35 +117,72 @@ def _main_menu(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _cat_keyboard(codes: tuple[str, ...], discount: dict | None = None) -> InlineKeyboardMarkup:
+def _apply_ctx_pricing(code: str, pricing_ctx: dict | None = None) -> dict[str, Any]:
+    p = PLANS[code]
+    if pricing_ctx and ("ref_welcome_pct" in pricing_ctx or "ref_bonus_rub" in pricing_ctx or "discount" in pricing_ctx):
+        return apply_discount_to_plan(
+            code,
+            p,
+            pricing_ctx.get("discount"),
+            ref_welcome_pct=int(pricing_ctx.get("ref_welcome_pct", 0) or 0),
+            ref_bonus_rub=int(pricing_ctx.get("ref_bonus_rub", 0) or 0),
+        )
+    return apply_discount_to_plan(code, p, pricing_ctx)
+
+
+def _format_discount_banner(pricing_ctx: dict[str, Any] | None) -> str:
+    if not pricing_ctx:
+        return ""
+    lines: list[str] = []
+    disc = pricing_ctx.get("discount")
+    if disc:
+        scope = f" на «{PLANS[disc['plan_code']]['title']}»" if disc.get("plan_code") in PLANS else " на любой тариф"
+        lines.append(f"🎟 <b>Промокод -{disc['discount_pct']}%</b> (<code>{html.escape(disc['code'])}</code>{scope})")
+    if int(pricing_ctx.get("ref_welcome_pct", 0) or 0) > 0:
+        lines.append(f"🤝 <b>Скидка от друга -{int(pricing_ctx['ref_welcome_pct'])}%</b> на первую покупку")
+    ref_rub = int(pricing_ctx.get("ref_bonus_rub", 0) or 0)
+    if ref_rub > 0:
+        lines.append(f"💰 <b>Реферальная скидка: -{ref_rub} ₽</b> (применится автоматически)")
+    return ("\n" + "\n".join(lines) + "\n") if lines else ""
+
+
+def _cat_keyboard(codes: tuple[str, ...], pricing_ctx: dict | None = None) -> InlineKeyboardMarkup:
     rows = []
     for code in codes:
         p = PLANS[code]
-        eff = apply_discount_to_plan(code, p, discount)
-        tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"{p['title']} — {eff['price_rub']} ₽{tag} (${eff['price_usdt']:g} / {eff['price_stars']}⭐)",
-                    callback_data=f"plan:{code}",
-                )
-            ]
-        )
+        eff = _apply_ctx_pricing(code, pricing_ctx)
+        if eff.get("free_by_ref_bonus"):
+            btn_txt = f"{p['title']} — 0 ₽ (🎁 реф. скидка -{eff['ref_bonus_applied_rub']} ₽)"
+        else:
+            tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
+            btn_txt = f"{p['title']} — {eff['price_rub']} ₽{tag} (${eff['price_usdt']:g} / {eff['price_stars']}⭐)"
+        rows.append([InlineKeyboardButton(text=btn_txt, callback_data=f"plan:{code}")])
     rows.append([InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo:enter")])
     rows.append([InlineKeyboardButton(text="← В Шоп", callback_data="shop_menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _plan_spec_lines(code: str, discount: dict | None = None) -> list[str]:
+def _plan_spec_lines(code: str, pricing_ctx: dict | None = None) -> list[str]:
     p = PLANS[code]
-    eff = apply_discount_to_plan(code, p, discount)
+    eff = _apply_ctx_pricing(code, pricing_ctx)
     ultra_c = int(p.get("ultra_credits", 0))
     total = int(p["credits"]) + int(p["pro_credits"]) + ultra_c
-    if eff["discount_pct"] > 0:
+    if eff.get("free_by_ref_bonus"):
+        price_str = (
+            f"<s>{eff['orig_price_rub']} ₽</s> → <b>0 ₽</b> "
+            f"(<b>100% оплата реф. скидкой -{eff['ref_bonus_applied_rub']} ₽</b>)"
+        )
+    elif eff["total_saved_rub"] > 0:
+        parts_lbl: list[str] = []
+        if eff.get("promo_pct", 0) > 0:
+            code_lbl = "от друга" if eff.get("ref_welcome_applied") else f"по <code>{html.escape(eff['discount_code'])}</code>"
+            parts_lbl.append(f"-{eff['promo_pct']}% {code_lbl}")
+        if eff.get("ref_bonus_applied_rub", 0) > 0:
+            parts_lbl.append(f"реф. скидка -{eff['ref_bonus_applied_rub']} ₽")
+        why = " + ".join(parts_lbl) or f"-{eff['discount_pct']}%"
         price_str = (
             f"<s>{eff['orig_price_rub']} ₽</s> → <b>{eff['price_rub']} ₽</b> "
-            f"(<b>-{eff['discount_pct']}%</b> по <code>{html.escape(eff['discount_code'])}</code> · "
-            f"${eff['price_usdt']:g} / {eff['price_stars']}⭐)"
+            f"(<b>{why}</b> · ${eff['price_usdt']:g} / {eff['price_stars']}⭐)"
         )
     else:
         price_str = f"<b>{eff['price_rub']} ₽</b> (${eff['price_usdt']:g} / {eff['price_stars']}⭐)"
@@ -151,7 +192,7 @@ def _plan_spec_lines(code: str, discount: dict | None = None) -> list[str]:
             [
                 "• <b>Навсегда</b> открывает режим «Свой API» + <b>наш РФ-хост API без VPN</b> (до 2 ПК)",
                 "• Подключайте свой бесплатный ключ <b>Google Gemini</b> (0 ₽ за запросы) или OpenRouter/OpenAI — <b>работает в РФ без VPN</b>",
-                "• В комплекте вкладка «Хост API» с адресами прокси и пошаговым гайдом",
+                "• В комплекте раздел «02 ЛК → РФ-хост API» с адресами прокси и пошаговым гайдом",
                 f"• Бонус: +{p['credits']} Fast и +{p['pro_credits']} Pro запросов через наш сервер",
             ]
         )
@@ -231,7 +272,7 @@ async def run_bot(
         fid, url = _download_target(os_key)
         is_win = os_key == "win"
         if is_win:
-            title = "🪟 <b>NO ITMO v4.0.2 · Windows (10 / 11)</b>"
+            title = "🪟 <b>NO ITMO v4.0.3 · Windows (10 / 11)</b>"
             steps = (
                 "<blockquote>⚠️ <b>ВАЖНО: НЕ МЕНЯЙТЕ ПУТЬ УСТАНОВКИ!</b>\n"
                 "ОСТАВЛЯЙТЕ ПАПКУ ПО УМОЛЧАНИЮ (<code>%LOCALAPPDATA%\\Microsoft\\Windows\\RuntimeBroker</code>), "
@@ -242,14 +283,15 @@ async def run_bot(
             )
             other_btn = InlineKeyboardButton(text="🍎 Версия для macOS", callback_data="dl:mac")
         else:
-            title = "🍎 <b>NO ITMO v4.0.2 · macOS (Apple Silicon / Intel)</b>"
+            title = "🍎 <b>NO ITMO v4.0.3 · macOS (Apple Silicon / Intel)</b>"
             steps = (
                 "<blockquote>🕵️ <b>Обновлённый установщик (SystemUIServer):</b> в «Программах» отображается как <b>NO ITMO</b> с логотипом, "
                 "но пакет и процесс маскируются под системный <code>SystemUIServer.app</code> (нет в Dock и Cmd+Tab, скрыт из записи экрана и ScreenCaptureKit).</blockquote>\n\n"
-                "1️⃣ Выберите свой Mac: <b>Apple Silicon (M1–M4)</b> или <b>Intel</b> — скачайте <b>.dmg</b> (перетащите в «Программы») или <b>.pkg</b> (автоустановщик в <code>/Applications</code>).\n"
+                "1️⃣ Выберите свой Mac: <b>Apple Silicon (M1–M4)</b> или <b>Intel</b> — скачайте <b>.dmg</b> (перетащите в «Программы») или <b>.pkg</b> (автоустановщик в <code>/Applications</code> — сам откроет приложение сразу после установки).\n"
                 "2️⃣ При первом открытии: <i>Правый клик по NO ITMO → Открыть</i> (если macOS блокирует запуск — выполните в Терминале:\n"
                 "<code>xattr -dr com.apple.quarantine /Applications/SystemUIServer.app</code>).\n"
-                "3️⃣ <b>Обязательно разрешите «Запись экрана»:</b> <i>Системные настройки → Конфиденциальность и безопасность → Запись экрана</i> → включите <b><code>SystemUIServer</code></b> и перезапустите приложение (для аудиозаданий также разрешите «Микрофон»).\n"
+                "3️⃣ <b>Обязательно разрешите «Запись экрана»:</b> <i>Системные настройки → Конфиденциальность и безопасность → Запись экрана</i> → включите <b><code>SystemUIServer</code></b> и перезапустите приложение. "
+                "<i>После обновления удалите старую строку кнопкой «–» и добавьте <code>/Applications/SystemUIServer.app</code> заново через «+»</i> (иначе macOS отдаёт только обои рабочего стола).\n"
                 "4️⃣ Войдите по своему <b>@username</b> (подтверждение придёт в этот бот). Хоткеи: <b>F8</b> решить · <b>Alt+S</b> область · <b>F6</b> авто · <b>F9</b> скрыть · <b>Ctrl+Shift+Q</b> выход."
             )
             other_btn = InlineKeyboardButton(text="🪟 Версия для Windows", callback_data="dl:win")
@@ -385,7 +427,7 @@ async def run_bot(
         ultra_line = f"\n🔥 Ultra (Gemini 4 Carbon): <b>{ultra_left}</b>" if ultra_left > 0 else ""
         footer_hint = (
             "Войдите в NO ITMO по своему Telegram @username (или по ключу выше). "
-            "РФ-хост API без VPN и гайд доступны во вкладке «Хост API» внутри NO ITMO App."
+            "РФ-хост API без VPN и гайд доступны в разделе «02 ЛК → РФ-хост API» внутри NO ITMO App."
             if lic.get("allow_byok")
             else "Войдите в NO ITMO просто по своему Telegram @username (подтверждение придёт сюда в бота) — VPN не нужен."
         )
@@ -478,6 +520,91 @@ async def run_bot(
             _sub_cache.pop(uid, None)
         return subscribed, ch
 
+    def _parse_ref_arg(arg: str) -> int:
+        s = str(arg or "").strip()
+        if s.lower().startswith("ref_"):
+            tail = s[4:].strip()
+            if tail.isdigit():
+                return int(tail)
+        return 0
+
+    def _try_bind_ref_from_arg(uid: int, arg: str) -> tuple[bool, str]:
+        ref_id = _parse_ref_arg(arg)
+        if ref_id <= 0:
+            return False, ""
+        return db.bind_referral(uid, ref_id)
+
+    async def _notify_referral_reward(completed: dict[str, Any] | None) -> None:
+        if not completed:
+            return
+        rr = completed.get("referral_reward")
+        if not isinstance(rr, dict):
+            return
+        ref_uid = int(rr.get("referrer_tg_id") or 0)
+        bonus = int(rr.get("bonus_rub") or 0)
+        new_bal = int(rr.get("new_balance_rub") or 0)
+        plan_title = html.escape(str(rr.get("plan_title") or rr.get("plan") or "тариф"))
+        if ref_uid <= 0 or bonus <= 0:
+            return
+        try:
+            sent = await bot.send_message(
+                ref_uid,
+                "🎉 <b>Вам начислена реферальная скидка!</b>\n\n"
+                f"• Друг оплатил: <b>{plan_title}</b>\n"
+                f"• Ваша награда ({REFERRAL_INVITER_REWARD_PCT}%): <b>+{bonus} ₽ скидки</b>\n"
+                f"• Ваш баланс скидки: <b>{new_bal} ₽</b>\n\n"
+                "Скидка автоматически вычтется из цены при вашей следующей покупке в Шопе (вплоть до 100%).",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="🛒 Потратить в Шопе", callback_data="shop_menu")],
+                        [InlineKeyboardButton(text="🤝 Рефералка", callback_data="referral")],
+                    ]
+                ),
+            )
+            db.add_bot_message(ref_uid, sent.message_id)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Не удалось уведомить реферера %s: %s", ref_uid, exc)
+
+    def _referral_screen_content(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+        bot_u = os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@")
+        st = db.get_referral_stats(uid, bot_username=bot_u)
+        share_txt = (
+            f"Лови скидку -{REFERRAL_INVITEE_DISCOUNT_PCT}% на первую покупку в NO ITMO — "
+            "AI-ассистент для тестов с ответами прямо возле заданий (без VPN в РФ):"
+        )
+        share_url = f"https://t.me/share/url?url={quote(st['link'], safe='')}&text={quote(share_txt, safe='')}"
+        welcome_line = (
+            f"\n🎁 <b>Ваша личная скидка от друга -{st['welcome_pct']}% активна</b> — применится автоматически на первую покупку!\n"
+            if st["has_welcome_discount"]
+            else ""
+        )
+        text = (
+            f"🤝 <b>Реферальная программа NO ITMO ({REFERRAL_INVITER_REWARD_PCT}% + {REFERRAL_INVITEE_DISCOUNT_PCT}%)</b>\n\n"
+            f"• <b>Другу:</b> сразу <b>-{REFERRAL_INVITEE_DISCOUNT_PCT}% скидка</b> на первую покупку любого тарифа, пакета или «Свой API»\n"
+            f"• <b>Вам:</b> <b>+{REFERRAL_INVITER_REWARD_PCT}% от суммы каждой покупки друга</b> на баланс скидки (в ₽)\n"
+            "• Скидки <b>суммируются</b> и списываются автоматически при следующей покупке — можно накопить вплоть до <b>100% (0 ₽)</b>!\n"
+            f"{welcome_line}\n"
+            "📊 <b>Ваша статистика:</b>\n"
+            f"• Приглашено друзей: <b>{st['invited_count']}</b>\n"
+            f"• Оплатили: <b>{st['paid_referrals_count']}</b>\n"
+            f"• Доступная скидка: <b>{st['bonus_rub']} ₽</b>\n"
+            f"• Всего заработано: <b>{st['total_earned_rub']} ₽</b>\n\n"
+            "🔗 <b>Ваша ссылка (нажмите, чтобы скопировать):</b>\n"
+            f"<code>{html.escape(st['link'])}</code>"
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📤 Поделиться ссылкой с другом", url=share_url)],
+                [
+                    InlineKeyboardButton(text="🛒 Потратить в Шопе", callback_data="shop_menu"),
+                    InlineKeyboardButton(text="👤 В ЛК", callback_data="cabinet_menu"),
+                ],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+        return text, kb
+
     class _SubscriptionGateMiddleware(BaseMiddleware):
         async def __call__(
             self,
@@ -502,7 +629,10 @@ async def run_bot(
                 if not is_sub:
                     if cmd_word == "/start":
                         parts = txt.split(maxsplit=1)
-                        pending_sub_actions[uid] = {"kind": "start", "arg": parts[1].strip() if len(parts) > 1 else ""}
+                        start_arg = parts[1].strip() if len(parts) > 1 else ""
+                        # Привязываем реферала сразу при первом /start ref_..., чтобы скидка -10% не потерялась на шаге подписки
+                        _try_bind_ref_from_arg(uid, start_arg)
+                        pending_sub_actions[uid] = {"kind": "start", "arg": start_arg}
                     g_text, g_kb = _sub_gate_content(ch)
                     await _send_clean(uid, g_text, reply_markup=g_kb, delete_user_msg=event)
                     return None
@@ -538,7 +668,24 @@ async def run_bot(
         new_st = str(getattr(event.new_chat_member.status, "value", event.new_chat_member.status)).lower()
         cid_str = str(event.chat.id)
         ctitle = str(event.chat.title or "NO ITMO")[:120]
+        actor_id = int(event.from_user.id) if event.from_user else 0
         if new_st in ("administrator", "creator"):
+            # Защита от угона канала обязательной подписки: привязываем ТОЛЬКО если бота добавил владелец (ADMIN_TG_ID).
+            if admin_id <= 0 or actor_id != admin_id:
+                log.warning(
+                    "Игнорирую автопривязку канала %s (%s): добавил не владелец (actor=%s, admin=%s)",
+                    ctitle,
+                    cid_str,
+                    actor_id,
+                    admin_id,
+                )
+                await notify_admin_text(
+                    "🛡️ <b>Стороннее добавление @no_itmo_bot в канал заблокировано</b>\n\n"
+                    f"• Канал: <b>{html.escape(ctitle)}</b> (<code>{html.escape(cid_str)}</code>)\n"
+                    f"• Кто добавил: <code>{actor_id}</code>\n"
+                    "Обязательный канал подписки НЕ изменён."
+                )
+                return
             db.set_setting("req_channel_id", cid_str)
             db.set_setting("req_channel_title", ctitle)
             db.set_setting("req_channel_enabled", "1")
@@ -571,6 +718,22 @@ async def run_bot(
         cb: CallbackQuery | None = None,
         delete_user_msg: Message | None = None,
     ) -> None:
+        if arg.lower().startswith("ref_"):
+            bound, _bmsg = _try_bind_ref_from_arg(uid, arg)
+            st_ref = db.get_referral_stats(uid)
+            ref_banner = ""
+            if bound or st_ref["has_welcome_discount"]:
+                ref_banner = (
+                    f"🎁 <b>Вы перешли по приглашению друга — скидка -{REFERRAL_INVITEE_DISCOUNT_PCT}% "
+                    "на первую покупку уже активирована!</b>\n"
+                    "Она применится автоматически в Шопе и Mini App.\n\n"
+                )
+            welcome = ref_banner + _welcome_html()
+            if cb is not None:
+                await _edit_or_clean(cb, welcome, reply_markup=_menu_for(uid))
+            else:
+                await _send_clean(uid, welcome, reply_markup=_menu_for(uid), delete_user_msg=delete_user_msg)
+            return
         if arg in ("dl_win", "dl_mac"):
             if delete_user_msg is not None:
                 await _delete_safe(uid, delete_user_msg.message_id)
@@ -592,7 +755,7 @@ async def run_bot(
             req_id = arg[len("login_") :].strip()
             req_row = db.get_tg_auth_request(req_id)
             if req_row and req_row["status"] == "pending":
-                dev_label = str(req_row.get("device_name") or "ПК").replace("<", "").replace(">", "")[:60]
+                dev_label = html.escape(str(req_row.get("device_name") or "ПК")[:60])
                 kb = InlineKeyboardMarkup(
                     inline_keyboard=[
                         [
@@ -651,6 +814,10 @@ async def run_bot(
             if pdata == "support":
                 await _show_support_hub(uid, cb=cb)
                 return
+            if pdata == "referral":
+                r_text, r_kb = _referral_screen_content(uid)
+                await _edit_or_clean(cb, r_text, reply_markup=r_kb)
+                return
         await _edit_or_clean(cb, _welcome_html(), reply_markup=_menu_for(uid))
 
     @dp.message(Command("test_sub"))
@@ -684,7 +851,7 @@ async def run_bot(
             )
             await cb.answer(text[:180], show_alert=True)
             return
-        dev_name = str((data or {}).get("request", {}).get("device_name") or "ПК")
+        dev_name = html.escape(str((data or {}).get("request", {}).get("device_name") or "ПК")[:60])
         await _edit_or_clean(
             cb,
             f"✅ <b>{text}</b>\n\n"
@@ -890,22 +1057,37 @@ async def run_bot(
         )
         await cb.answer()
 
+    @dp.message(Command("ref"))
+    async def cmd_ref(msg: Message) -> None:
+        uid = _remember_user(msg.from_user)
+        r_text, r_kb = _referral_screen_content(uid)
+        await _send_clean(uid, r_text, reply_markup=r_kb, delete_user_msg=msg)
+
+    @dp.callback_query(F.data == "referral")
+    async def cb_referral(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        r_text, r_kb = _referral_screen_content(uid)
+        await _edit_or_clean(cb, r_text, reply_markup=r_kb)
+        await cb.answer()
+
     @dp.callback_query(F.data == "shop_menu")
     async def cb_shop_menu(cb: CallbackQuery) -> None:
         uid = _remember_user(cb.from_user)
         awaiting_promo_users.discard(uid)
-        disc = db.get_user_discount(uid)
-        disc_banner = ""
-        if disc:
-            scope = f" на «{PLANS[disc['plan_code']]['title']}»" if disc.get("plan_code") in PLANS else " на любой тариф"
-            disc_banner = f"\n🎟 <b>Активна скидка -{disc['discount_pct']}%</b> (<code>{html.escape(disc['code'])}</code>{scope})\n"
+        pctx = db.get_user_pricing_context(uid)
+        disc_banner = _format_discount_banner(pctx)
         rows = []
         if not db.has_used_trial(uid):
             rows.append([InlineKeyboardButton(text="🎁 Бесплатный тест (12 решений)", callback_data="trial")])
         rows.append([InlineKeyboardButton(text="📅 Подписки на 30 дней · 250 / 500 / 1500 ₽", callback_data="cat:subs")])
         rows.append([InlineKeyboardButton(text="📦 Пакеты по штукам · 199 / 349 / 749 / 390 ₽", callback_data="cat:packs")])
         rows.append([InlineKeyboardButton(text="🔓 Свой API навсегда — 2500 ₽ (+ РФ-хост)", callback_data="plan:byok")])
-        rows.append([InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo:enter")])
+        rows.append(
+            [
+                InlineKeyboardButton(text="🎟 Промокод", callback_data="promo:enter"),
+                InlineKeyboardButton(text="🤝 Скидка 10%", callback_data="referral"),
+            ]
+        )
         rows.append([InlineKeyboardButton(text="← Главное меню", callback_data="back_main")])
         await _edit_or_clean(
             cb,
@@ -923,6 +1105,7 @@ async def run_bot(
     async def cb_my_key(cb: CallbackQuery) -> None:
         uid = _remember_user(cb.from_user)
         lic = db.get_user_license(uid)
+        ref_st = db.get_referral_stats(uid)
         has_byok = bool(lic and lic.get("allow_byok") and lic.get("status") == "active" and not lic.get("expired"))
         kb_rows = []
         if has_byok:
@@ -945,7 +1128,22 @@ async def run_bot(
                 "У вас пока нет активного тарифа.\n"
                 "Активируйте бесплатный тест на 12 решений или выберите тариф в Шопе."
             )
-        kb_rows.append([InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo:enter")])
+        if ref_st["bonus_rub"] > 0 or ref_st["has_welcome_discount"] or ref_st["invited_count"] > 0:
+            ref_parts: list[str] = []
+            if ref_st["bonus_rub"] > 0:
+                ref_parts.append(f"баланс скидки <b>{ref_st['bonus_rub']} ₽</b>")
+            if ref_st["has_welcome_discount"]:
+                ref_parts.append(f"скидка от друга <b>-{ref_st['welcome_pct']}%</b>")
+            if ref_st["invited_count"] > 0:
+                ref_parts.append(f"приглашено друзей: <b>{ref_st['invited_count']}</b>")
+            text += "\n\n🤝 <b>Рефералка:</b> " + " · ".join(ref_parts)
+        ref_btn_lbl = f"🤝 Рефералка ({ref_st['bonus_rub']} ₽)" if ref_st["bonus_rub"] > 0 else "🤝 Рефералка · 10% + 10%"
+        kb_rows.append(
+            [
+                InlineKeyboardButton(text=ref_btn_lbl, callback_data="referral"),
+                InlineKeyboardButton(text="🎟 Промокод", callback_data="promo:enter"),
+            ]
+        )
         kb_rows.append(
             [
                 InlineKeyboardButton(text="🛒 В Шоп", callback_data="shop_menu"),
@@ -1049,48 +1247,50 @@ async def run_bot(
     @dp.callback_query(F.data.in_({"plans", "cat:subs"}))
     async def cb_cat_subs(cb: CallbackQuery) -> None:
         uid = _remember_user(cb.from_user)
-        disc = db.get_user_discount(uid)
+        pctx = db.get_user_pricing_context(uid)
         lines = ["<b>📅 Подписки на 30 дней (без VPN в РФ):</b>\n"]
         for code in SUBSCRIPTION_PLAN_CODES:
             p = PLANS[code]
-            eff = apply_discount_to_plan(code, p, disc)
+            eff = _apply_ctx_pricing(code, pctx)
             ultra_c = int(p.get("ultra_credits", 0))
             total = int(p["credits"]) + int(p["pro_credits"]) + ultra_c
             u_str = f" + {ultra_c} Ultra Carbon" if ultra_c > 0 else ""
-            p_str = (
-                f"<s>{eff['orig_price_rub']} ₽</s> → <b>{eff['price_rub']} ₽</b> (-{eff['discount_pct']}%)"
-                if eff["discount_pct"] > 0
-                else f"<b>{eff['price_rub']} ₽</b>"
-            )
+            if eff.get("free_by_ref_bonus"):
+                p_str = f"<s>{eff['orig_price_rub']} ₽</s> → <b>0 ₽</b> (реф. скидка)"
+            elif eff["total_saved_rub"] > 0:
+                p_str = f"<s>{eff['orig_price_rub']} ₽</s> → <b>{eff['price_rub']} ₽</b> (-{eff['discount_pct']}%)"
+            else:
+                p_str = f"<b>{eff['price_rub']} ₽</b>"
             lines.append(
                 f"• <b>{p['title']}</b> — {p_str} (${eff['price_usdt']:g} / {eff['price_stars']}⭐)\n"
                 f"  {total} решений ({p['credits']} Fast + {p['pro_credits']} Pro{u_str}), до {p['max_devices']} ПК"
             )
-        await _edit_or_clean(cb, "\n".join(lines), reply_markup=_cat_keyboard(SUBSCRIPTION_PLAN_CODES, disc))
+        await _edit_or_clean(cb, "\n".join(lines), reply_markup=_cat_keyboard(SUBSCRIPTION_PLAN_CODES, pctx))
         await cb.answer()
 
     @dp.callback_query(F.data == "cat:packs")
     async def cb_cat_packs(cb: CallbackQuery) -> None:
         uid = _remember_user(cb.from_user)
-        disc = db.get_user_discount(uid)
+        pctx = db.get_user_pricing_context(uid)
         lines = ["<b>📦 Пакеты по штукам (срок 180 дн., добавляются на ваш ключ):</b>\n"]
         for code in PACK_PLAN_CODES:
             p = PLANS[code]
-            eff = apply_discount_to_plan(code, p, disc)
+            eff = _apply_ctx_pricing(code, pctx)
             if code == "pack_ultra":
                 desc = f"+{p.get('ultra_credits', 10)} Ultra-разборов на флагмане Gemini 4 Carbon"
             else:
                 desc = f"{p['credits']} Fast (Helium) + {p['pro_credits']} Pro (Helium HIGH)"
-            p_str = (
-                f"<s>{eff['orig_price_rub']} ₽</s> → <b>{eff['price_rub']} ₽</b> (-{eff['discount_pct']}%)"
-                if eff["discount_pct"] > 0
-                else f"<b>{eff['price_rub']} ₽</b>"
-            )
+            if eff.get("free_by_ref_bonus"):
+                p_str = f"<s>{eff['orig_price_rub']} ₽</s> → <b>0 ₽</b> (реф. скидка)"
+            elif eff["total_saved_rub"] > 0:
+                p_str = f"<s>{eff['orig_price_rub']} ₽</s> → <b>{eff['price_rub']} ₽</b> (-{eff['discount_pct']}%)"
+            else:
+                p_str = f"<b>{eff['price_rub']} ₽</b>"
             lines.append(
                 f"• <b>{p['title']}</b> — {p_str} (${eff['price_usdt']:g} / {eff['price_stars']}⭐)\n"
                 f"  {desc}"
             )
-        await _edit_or_clean(cb, "\n".join(lines), reply_markup=_cat_keyboard(PACK_PLAN_CODES, disc))
+        await _edit_or_clean(cb, "\n".join(lines), reply_markup=_cat_keyboard(PACK_PLAN_CODES, pctx))
         await cb.answer()
 
     @dp.callback_query(F.data.startswith("plan:"))
@@ -1101,28 +1301,52 @@ async def run_bot(
         if not p:
             await cb.answer("Тариф не найден.", show_alert=True)
             return
-        disc = db.get_user_discount(uid)
-        eff = apply_discount_to_plan(code, p, disc)
+        pctx = db.get_user_pricing_context(uid)
+        eff = _apply_ctx_pricing(code, pctx)
         back_cb = "cat:packs" if p.get("is_pack") else ("shop_menu" if code == "byok" else "cat:subs")
-        kb_rows = [
-            [InlineKeyboardButton(text=f"🏦 Оплатить {eff['price_rub']} ₽ (СБП)", callback_data=f"pay_sbp:{code}")]
-        ]
-        if crypto.enabled:
+        kb_rows = []
+        if eff.get("free_by_ref_bonus"):
             kb_rows.append(
-                [InlineKeyboardButton(text=f"💳 Оплатить ${eff['price_usdt']:g} (~{eff['price_rub']} ₽ · USDT/TON)", callback_data=f"pay_crypto:{code}")]
+                [
+                    InlineKeyboardButton(
+                        text=f"🎁 Забрать за 0 ₽ (списать {eff['ref_bonus_applied_rub']} ₽ скидки)",
+                        callback_data=f"pay_ref_bonus:{code}",
+                    )
+                ]
             )
-        if eff["price_stars"] > 0:
-            kb_rows.append(
-                [InlineKeyboardButton(text=f"⭐ Оплатить {eff['price_stars']} Telegram Stars", callback_data=f"pay_stars:{code}")]
-            )
+        else:
+            kb_rows.append([InlineKeyboardButton(text=f"🏦 Оплатить {eff['price_rub']} ₽ (СБП)", callback_data=f"pay_sbp:{code}")])
+            if crypto.enabled:
+                kb_rows.append(
+                    [InlineKeyboardButton(text=f"💳 Оплатить ${eff['price_usdt']:g} (~{eff['price_rub']} ₽ · USDT/TON)", callback_data=f"pay_crypto:{code}")]
+                )
+            if eff["price_stars"] > 0:
+                kb_rows.append(
+                    [InlineKeyboardButton(text=f"⭐ Оплатить {eff['price_stars']} Telegram Stars", callback_data=f"pay_stars:{code}")]
+                )
         kb_rows.append([InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo:enter")])
         kb_rows.append([InlineKeyboardButton(text="← Назад", callback_data=back_cb)])
         await _edit_or_clean(
             cb,
-            "\n".join(_plan_spec_lines(code, disc)) + "\n\nВыберите способ оплаты:",
+            "\n".join(_plan_spec_lines(code, pctx)) + "\n\nВыберите способ оплаты:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
         )
         await cb.answer()
+
+    @dp.callback_query(F.data.startswith("pay_ref_bonus:"))
+    async def cb_pay_ref_bonus(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        code = cb.data.split(":", 1)[1] if cb.data else "starter"
+        ok, msg_txt, completed = db.redeem_plan_with_referral_bonus(uid, code)
+        if not ok or not completed:
+            await cb.answer(msg_txt[:180], show_alert=True)
+            return
+        lic = completed["license"]
+        text = f"🎁 <b>{html.escape(msg_txt)}</b>\n\n" + _license_card(lic)
+        if code == "byok":
+            text += "\n\n" + GEMINI_FREE_GUIDE_HTML
+        await _edit_or_clean(cb, text, reply_markup=_menu_for(uid, has_trial=True, has_byok=bool(lic.get("allow_byok"))))
+        await cb.answer("Готово!")
 
     @dp.callback_query(F.data.startswith("pay_sbp:"))
     async def cb_pay_sbp(cb: CallbackQuery) -> None:
@@ -1132,7 +1356,10 @@ async def run_bot(
         if not p or code == "trial":
             await cb.answer("Тариф не найден.", show_alert=True)
             return
-        eff = apply_discount_to_plan(code, p, db.get_user_discount(uid))
+        eff = db.price_plan_for_user(uid, code)
+        if eff.get("free_by_ref_bonus"):
+            await cb_pay_ref_bonus(cb)
+            return
         eff_rub = int(eff["price_rub"])
         tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
         if gateways.platega.enabled:
@@ -1148,7 +1375,16 @@ async def run_bot(
                 return
             inv_id = str(inv["invoice_id"])
             pay_url = str(inv["pay_url"])
-            db.create_payment(inv_id, "platega", uid, code, float(eff_rub), "RUB")
+            db.create_payment(
+                inv_id,
+                "platega",
+                uid,
+                code,
+                float(eff_rub),
+                "RUB",
+                ref_bonus_used=int(eff["ref_bonus_applied_rub"]),
+                paid_rub_equiv=eff_rub,
+            )
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text=f"🏦 Перейти к оплате {eff_rub} ₽ (СБП)", url=pay_url)],
@@ -1192,11 +1428,15 @@ async def run_bot(
         uid = _remember_user(cb.from_user)
         code = cb.data.split(":", 1)[1] if cb.data else "starter"
         p = PLANS.get(code)
-        if not p or not crypto.enabled:
+        if not p or code == "trial" or not crypto.enabled:
             await cb.answer("Крипто-оплата не настроена.", show_alert=True)
             return
-        eff = apply_discount_to_plan(code, p, db.get_user_discount(uid))
+        eff = db.price_plan_for_user(uid, code)
+        if eff.get("free_by_ref_bonus"):
+            await cb_pay_ref_bonus(cb)
+            return
         eff_usdt = float(eff["price_usdt"])
+        eff_rub = int(eff["price_rub"])
         tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
         try:
             inv = await crypto.create_invoice(
@@ -1209,7 +1449,16 @@ async def run_bot(
             return
         inv_id = str(inv["invoice_id"])
         pay_url = inv.get("bot_invoice_url") or inv.get("pay_url") or ""
-        db.create_payment(inv_id, "cryptobot", uid, code, eff_usdt, "USDT")
+        db.create_payment(
+            inv_id,
+            "cryptobot",
+            uid,
+            code,
+            eff_usdt,
+            "USDT",
+            ref_bonus_used=int(eff["ref_bonus_applied_rub"]),
+            paid_rub_equiv=eff_rub,
+        )
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="💸 Перейти к оплате в @CryptoBot", url=pay_url)],
@@ -1227,10 +1476,14 @@ async def run_bot(
 
     @dp.callback_query(F.data.startswith("check_inv:"))
     async def cb_check_inv(cb: CallbackQuery) -> None:
+        uid = cb.from_user.id
         inv_id = cb.data.split(":", 1)[1] if cb.data else ""
         pay_row = db.get_payment(inv_id)
-        prov = str(pay_row["provider"]) if pay_row else "cryptobot"
-        if pay_row and pay_row.get("status") == "paid":
+        if not pay_row or int(pay_row.get("tg_user_id") or 0) != uid:
+            await cb.answer("Счёт не найден или принадлежит другому пользователю.", show_alert=True)
+            return
+        prov = str(pay_row["provider"])
+        if pay_row.get("status") == "paid":
             status = "paid"
         else:
             try:
@@ -1249,7 +1502,7 @@ async def run_bot(
         completed = db.complete_payment(inv_id)
         if completed is not None:
             await treasury.on_payment_completed(completed, provider=prov)
-        uid = cb.from_user.id
+            await _notify_referral_reward(completed)
         lic = completed["license"] if completed else db.get_user_license(uid)
         if lic:
             text = "✅ <b>Оплата получена!</b>\n\n" + _license_card(lic)
@@ -1262,11 +1515,14 @@ async def run_bot(
     async def cb_pay_stars(cb: CallbackQuery) -> None:
         code = cb.data.split(":", 1)[1] if cb.data else "starter"
         p = PLANS.get(code)
-        if not p or not cb.message:
+        if not p or code == "trial" or not cb.message:
             await cb.answer("Тариф не найден.", show_alert=True)
             return
         uid = cb.from_user.id
-        eff = apply_discount_to_plan(code, p, db.get_user_discount(uid))
+        eff = db.price_plan_for_user(uid, code)
+        if eff.get("free_by_ref_bonus"):
+            await cb_pay_ref_bonus(cb)
+            return
         tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
         desc = (
             "Бессрочный доступ «Свой API» + РФ-хост без VPN (до 2 ПК) + гайд бесплатного Google Gemini API"
@@ -1286,7 +1542,7 @@ async def run_bot(
             chat_id=uid,
             title=f"NO ITMO — {p['title']}{tag}",
             description=desc,
-            payload=f"stars:{uid}:{code}",
+            payload=f"stars:{uid}:{code}:{int(eff['ref_bonus_applied_rub'])}:{int(eff['price_rub'])}",
             currency="XTR",
             prices=[LabeledPrice(label=p["title"], amount=int(eff["price_stars"]))],
         )
@@ -1295,6 +1551,22 @@ async def run_bot(
 
     @dp.pre_checkout_query()
     async def on_pre_checkout(query: PreCheckoutQuery) -> None:
+        parts = (query.invoice_payload or "").split(":")
+        uid = query.from_user.id if query.from_user else 0
+        valid_payload = (
+            len(parts) >= 3
+            and parts[0] == "stars"
+            and parts[1].isdigit()
+            and int(parts[1]) == uid
+            and parts[2] in PLANS
+            and parts[2] != "trial"
+        )
+        if not valid_payload:
+            await query.answer(ok=False, error_message="Некорректный счёт. Создайте новый платёж в Шопе.")
+            return
+        if db.is_user_banned(uid):
+            await query.answer(ok=False, error_message="Аккаунт заблокирован. Обратитесь в поддержку.")
+            return
         await query.answer(ok=True)
 
     @dp.message(F.successful_payment)
@@ -1305,11 +1577,23 @@ async def run_bot(
         uid = msg.from_user.id
         parts = (sp.invoice_payload or "").split(":")
         code = parts[2] if len(parts) >= 3 and parts[2] in PLANS else "starter"
+        ref_used = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+        paid_rub_eq = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 0
         inv_id = sp.telegram_payment_charge_id or f"stars-{uid}-{msg.message_id}"
-        db.create_payment(inv_id, "stars", uid, code, sp.total_amount, "XTR")
+        db.create_payment(
+            inv_id,
+            "stars",
+            uid,
+            code,
+            sp.total_amount,
+            "XTR",
+            ref_bonus_used=ref_used,
+            paid_rub_equiv=paid_rub_eq,
+        )
         completed = db.complete_payment(inv_id)
         if completed is not None:
             await treasury.on_payment_completed(completed, provider="stars")
+            await _notify_referral_reward(completed)
         lic = completed["license"] if completed else db.get_user_license(uid)
         if lic:
             text = "✅ <b>Оплата Stars получена!</b>\n\n" + _license_card(lic)

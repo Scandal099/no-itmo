@@ -1,11 +1,12 @@
 {
   "connection_mode": "server",
   "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
-  "license_key": "NOITMO-TEST-0001",
-  "tg_username": "scandal099",
+  "license_key": "",
+  "tg_username": "",
   "telegram_bot_url": "https://t.me/no_itmo_bot",
   "direct_provider": "gemini",
   "direct_api_key": "",
+  "byok_verified": false,
   "use_rf_host": true,
   "direct_base_url": "https://generativelanguage.googleapis.com/v1beta",
   "direct_model_fast": "gemini-helium",
@@ -16,8 +17,8 @@
   "subject": "auto",
   "audio_source": "system",
   "capture_scope": "active_window",
-  "image_max_side": 1536,
-  "jpeg_quality": 85,
+  "image_max_side": 1920,
+  "jpeg_quality": 90,
   "anchors_enabled": true,
   "with_explanations": true,
   "auto_enabled": false,
@@ -38,15 +39,15 @@
     "quit": "Ctrl+Shift+Q"
   },
   "ui": {
-    "x": 1120,
-    "y": 541,
+    "x": null,
+    "y": null,
     "w": 708,
     "h": 556,
     "opacity": 0.95,
-    "collapsed": false,
+    "collapsed": true,
     "click_through": false,
     "exclude_from_capture": true,
     "tray_icon": false,
-    "theme": "light"
+    "theme": "dark"
   }
 }

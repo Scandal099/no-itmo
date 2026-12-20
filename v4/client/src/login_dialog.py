@@ -58,6 +58,7 @@ class LoginDialog(QtWidgets.QDialog):
         self._tg_req_id = ""
         self._tg_deep_link = ""
         self._tg_poll_busy = False
+        self._tg_poll_errors = 0
         self._tg_poll_timer = QtCore.QTimer(self)
         self._tg_poll_timer.setInterval(1600)
         self._tg_poll_timer.timeout.connect(self._poll_tg)
@@ -287,6 +288,8 @@ class LoginDialog(QtWidgets.QDialog):
                 )
 
     def _switch_mode(self, idx: int) -> None:
+        if idx != 0 and self._tg_req_id:
+            self._cancel_tg()
         self.stack.setCurrentIndex(idx)
         self.error_lbl.setText("")
         self._style_mode_tabs()
@@ -350,6 +353,7 @@ class LoginDialog(QtWidgets.QDialog):
         self._tg_poll_timer.stop()
         self._tg_req_id = ""
         self._tg_poll_busy = False
+        self._tg_poll_errors = 0
         self.tg_status_lbl.setVisible(False)
         self.tg_open_bot_btn.setVisible(False)
         self.tg_cancel_btn.setVisible(False)
@@ -364,10 +368,17 @@ class LoginDialog(QtWidgets.QDialog):
         self._active_worker = w
         threading.Thread(target=w.run, name="v4-login-tg-poll", daemon=True).start()
 
-    def _on_tg_polled(self, ok: bool, _msg: str, res: Any) -> None:
+    def _on_tg_polled(self, ok: bool, msg: str, res: Any) -> None:
         self._tg_poll_busy = False
-        if not ok or not isinstance(res, dict) or not self._tg_req_id:
+        if not self._tg_req_id:
             return
+        if not ok or not isinstance(res, dict):
+            self._tg_poll_errors += 1
+            if self._tg_poll_errors >= 3:
+                self.error_lbl.setText(msg or "Нет связи с сервером — проверьте интернет.")
+            return
+        self._tg_poll_errors = 0
+        self.error_lbl.setText("")
         status = str(res.get("status") or "pending")
         if status == "pending":
             return

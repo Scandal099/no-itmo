@@ -686,6 +686,12 @@ class AudioRecorder:
                 self._streams.append(s_sys)
             except AudioCaptureError as exc:
                 errors.append(str(exc))
+                # На macOS без BlackHole автоматически переключаемся на встроенный микрофон,
+                # чтобы «Слушать» работало сразу из коробки!
+                if IS_MACOS and not want_mic:
+                    log.info("macOS loopback недоступен (%s) — переключаюсь на микрофон", exc)
+                    want_mic = True
+                    self.source = "mic"
 
         if want_mic:
             s_mic = stream_cls(loopback=False, stop_event=self._stop_event, max_seconds=self.max_seconds)

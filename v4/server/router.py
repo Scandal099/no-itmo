@@ -14,7 +14,12 @@ from typing import Any
 
 import aiohttp
 
-from .prompts import build_followup_prompt, build_system_prompt, build_user_prompt
+from .prompts import (
+    build_followup_prompt,
+    build_followup_system_prompt,
+    build_system_prompt,
+    build_user_prompt,
+)
 
 log = logging.getLogger("v4.router")
 
@@ -48,7 +53,7 @@ class LLMRouter:
         app_name: str | None = None,
     ):
         self.api_key = (api_key if api_key is not None else os.getenv("OPENROUTER_API_KEY", "")).strip()
-        self.gemini_api_key = (
+        raw_single = (
             gemini_api_key if gemini_api_key is not None else os.getenv("GEMINI_API_KEY", "")
         ).strip()
         raw_pool = (
@@ -56,13 +61,18 @@ class LLMRouter:
             if gemini_api_key is not None
             else (os.getenv("GEMINI_API_KEYS", "") or os.getenv("GEMINI_API_KEY", ""))
         )
-        self.gemini_api_keys: list[str] = [
+        parsed_pool = [
             k.strip() for k in re.split(r"[,;\s]+", str(raw_pool or "").strip()) if k.strip()
         ]
-        if self.gemini_api_key and self.gemini_api_key not in self.gemini_api_keys and "," not in self.gemini_api_key:
-            self.gemini_api_keys.insert(0, self.gemini_api_key)
-        if self.gemini_api_keys and not self.gemini_api_key:
-            self.gemini_api_key = self.gemini_api_keys[0]
+        # Если в GEMINI_API_KEY передано несколько ключей через пробел/точку с запятой/запятую — разбиваем чисто.
+        single_parts = [k.strip() for k in re.split(r"[,;\s]+", raw_single) if k.strip()]
+        seen_keys: set[str] = set()
+        self.gemini_api_keys: list[str] = []
+        for cand in (*single_parts, *parsed_pool):
+            if cand and cand not in seen_keys:
+                seen_keys.add(cand)
+                self.gemini_api_keys.append(cand)
+        self.gemini_api_key = self.gemini_api_keys[0] if self.gemini_api_keys else ""
         self._gemini_key_rr = 0
         self.base_url = (
             (base_url if base_url is not None else os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"))
@@ -73,22 +83,22 @@ class LLMRouter:
         self.app_name = (app_name or os.getenv("OPENROUTER_APP_NAME", "StudyLens AI")).strip()
 
         self.models: dict[str, list[ModelRoute]] = {
-            # Fast: Gemini Helium (thinking=LOW) — быстро (3–5с) и точно для 95% заданий
+            # Fast: Gemini Helium (thinking=MEDIUM) — быстрый (4–7с) и точный на сложных тестах/ГОСТах/расчётах
             "fast": [
                 ModelRoute(
                     os.getenv("MODEL_FAST", "google/gemini-helium").strip(),
-                    reasoning_effort="low",
+                    reasoning_effort="medium",
                     use_scratchpad=False,
                 ),
                 ModelRoute(
-                    os.getenv("MODEL_FAST_FALLBACK", "google/gemini-3.5-flash-lite").strip(),
-                    reasoning_effort="low",
+                    os.getenv("MODEL_FAST_FALLBACK", "google/gemini-3.8-flash").strip(),
+                    reasoning_effort="medium",
                     use_scratchpad=False,
                 ),
                 ModelRoute(
-                    os.getenv("MODEL_FAST_FALLBACK_2", "qwen/qwen3.8-flash").strip(),
-                    reasoning_effort="",
-                    use_scratchpad=True,
+                    os.getenv("MODEL_FAST_FALLBACK_2", "google/gemini-3.5-flash-lite").strip(),
+                    reasoning_effort="high",
+                    use_scratchpad=False,
                 ),
             ],
             # Pro: Gemini Helium (thinking=HIGH) — глубокое мышление для сложных задач, кода и ГОСТов
@@ -100,12 +110,12 @@ class LLMRouter:
                 ),
                 ModelRoute(
                     os.getenv("MODEL_PRO_FALLBACK", "google/gemini-3.8-flash").strip(),
-                    reasoning_effort="medium",
+                    reasoning_effort="high",
                     use_scratchpad=False,
                 ),
                 ModelRoute(
                     "google/gemini-3.5-flash-lite",
-                    reasoning_effort="low",
+                    reasoning_effort="high",
                     use_scratchpad=False,
                 ),
             ],
@@ -123,7 +133,7 @@ class LLMRouter:
                 ),
                 ModelRoute(
                     os.getenv("MODEL_PRO_FALLBACK", "google/gemini-3.8-flash").strip(),
-                    reasoning_effort="medium",
+                    reasoning_effort="high",
                     use_scratchpad=False,
                 ),
             ],
@@ -136,17 +146,18 @@ class LLMRouter:
             m.strip()
             for m in os.getenv(
                 "GEMINI_DIRECT_FALLBACKS",
-                "gemini-helium,gemini-3.5-flash-lite,gemini-3.8-flash",
+                "gemini-helium,gemini-3.8-flash,gemini-3-flash-preview,gemini-4-hydrogen,gemini-3.5-flash-lite",
             ).split(",")
             if m.strip()
         ]
-        # Прямой канал Google AI Studio: Fast = Helium (LOW), Pro = Helium (HIGH), Ultra = Gemini 4 Carbon (MEDIUM)
+        # Прямой канал Google AI Studio: сначала только полноценные Flash/4 модели (с отдельными RPD-квотами),
+        # а Lite — только последний резерв и строго с thinking=HIGH!
         self.gemini_direct_by_mode: dict[str, list[str]] = {
-            "fast": ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
-            "balanced": ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
-            "pro": ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
-            "ultra": ["gemini-4-carbon", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
-            "pro_argon": ["gemini-4-carbon", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+            "fast": ["gemini-helium", "gemini-3.8-flash", "gemini-3-flash-preview", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
+            "balanced": ["gemini-helium", "gemini-3.8-flash", "gemini-3-flash-preview", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
+            "pro": ["gemini-helium", "gemini-3.8-flash", "gemini-3-flash-preview", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
+            "ultra": ["gemini-4-carbon", "gemini-helium", "gemini-3.8-flash", "gemini-3-flash-preview", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
+            "pro_argon": ["gemini-4-carbon", "gemini-helium", "gemini-3.8-flash", "gemini-3-flash-preview", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
         }
         self._openrouter_no_credits_until: float = 0.0
         self._direct_slow_until: dict[str, float] = {}
@@ -231,13 +242,18 @@ class LLMRouter:
         gen_cfg: dict[str, Any] = {"temperature": 0.1}
         ml = model.lower()
         if any(g in ml for g in ("gemini-3", "gemini-4", "gemini-helium", "gemini-hydrogen", "helium", "argon", "carbon", "neon")):
-            # Для актуальной линейки Gemini 3.x / Helium / Carbon используется thinkingLevel (MINIMAL/LOW/MEDIUM/HIGH).
-            lvl = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}.get(reasoning_effort, "LOW")
+            # Высокое разрешение vision критично для мелких индексов, формул, чертежей и кода.
+            gen_cfg["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
+            # На Lite всегда форсируем HIGH thinking, иначе модель угадывает поверхностно.
+            if "lite" in ml:
+                lvl = "HIGH"
+            else:
+                lvl = {"low": "MEDIUM", "medium": "MEDIUM", "high": "HIGH"}.get(reasoning_effort, "MEDIUM")
             gen_cfg["thinkingConfig"] = {"thinkingLevel": lvl}
         elif reasoning_effort == "low":
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 512}
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 1024}
         elif reasoning_effort in ("medium", "high"):
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 1536}
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 2048}
         user_parts: list[dict[str, Any]] = [
             {"inlineData": {"mimeType": "image/jpeg", "data": image_b64}},
         ]
@@ -268,11 +284,32 @@ class LLMRouter:
                 if resp.status >= 400:
                     raw_err = (await resp.text())[:500]
                     log.warning("Direct Gemini %s HTTP %d: %s", model, resp.status, raw_err[:240])
-                    retryable = resp.status in (400, 404, 408, 429, 500, 502, 503, 504)
+                    retryable = resp.status in (400, 401, 403, 404, 408, 429, 500, 502, 503, 504)
                     raise UpstreamError(f"Gemini {model} HTTP {resp.status}: {raw_err}", resp.status, retryable)
                 got_any = False
                 buf = bytearray()
                 data_lines: list[str] = []
+
+                def _extract_gemini_texts(raw_lines: list[str]) -> tuple[bool, list[str]]:
+                    joined = "\n".join(raw_lines).strip()
+                    if not joined:
+                        return False, []
+                    if joined == "[DONE]":
+                        return True, []
+                    try:
+                        parsed = json.loads(joined)
+                    except ValueError:
+                        return False, []
+                    out_texts: list[str] = []
+                    for cand in (parsed.get("candidates") or []) if isinstance(parsed, dict) else []:
+                        for part in (cand.get("content") or {}).get("parts") or []:
+                            if part.get("thought"):
+                                continue
+                            t = part.get("text")
+                            if isinstance(t, str) and t:
+                                out_texts.append(t)
+                    return False, out_texts
+
                 async for chunk in resp.content.iter_any():
                     if not chunk:
                         continue
@@ -285,28 +322,30 @@ class LLMRouter:
                         del buf[: nl + 1]
                         if line == "":
                             if data_lines:
-                                joined = "\n".join(data_lines).strip()
+                                is_done, texts = _extract_gemini_texts(data_lines)
                                 data_lines.clear()
-                                if joined == "[DONE]":
+                                if is_done:
                                     return
-                                try:
-                                    parsed = json.loads(joined)
-                                except ValueError:
-                                    continue
-                                for cand in (parsed.get("candidates") or []) if isinstance(parsed, dict) else []:
-                                    for part in (cand.get("content") or {}).get("parts") or []:
-                                        if part.get("thought"):
-                                            continue
-                                        text = part.get("text")
-                                        if isinstance(text, str) and text:
-                                            got_any = True
-                                            yield text
+                                for text in texts:
+                                    got_any = True
+                                    yield text
                             continue
                         if line.startswith("data:"):
                             data_lines.append(line[5:].lstrip(" "))
+                # Дочитываем хвост SSE, если поток закрылся без финальной пустой строки
+                if buf:
+                    tail_line = bytes(buf).decode("utf-8", errors="replace").rstrip("\r")
+                    if tail_line.startswith("data:"):
+                        data_lines.append(tail_line[5:].lstrip(" "))
+                if data_lines:
+                    _is_done, texts = _extract_gemini_texts(data_lines)
+                    data_lines.clear()
+                    for text in texts:
+                        got_any = True
+                        yield text
                 if not got_any:
                     raise UpstreamError("Gemini вернул пустой поток.", 502, retryable=True)
-        except (aiohttp.ClientError, TimeoutError) as exc:
+        except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError) as exc:
             # Никогда не баним gemini-helium на 10 минут из-за единичного таймаута/сетевого сбоя.
             raise UpstreamError(f"Сетевая ошибка/таймаут Gemini {model}: {exc}", 502, retryable=True) from exc
 
@@ -372,6 +411,11 @@ class LLMRouter:
                     )
                     if got or not exc.retryable:
                         raise
+                    # При 401/403 на одном ключе из пула мгновенно пробуем следующий ключ
+                    if exc.status_code in (401, 403):
+                        if len(keys) > 1 and (att + 1) < len(keys):
+                            continue
+                        break
                     if is_transient and (att + 1) < max_attempts:
                         delay = 0.0 if (att + 1) < len(keys) else retry_delays[min(att, len(retry_delays) - 1)]
                         if delay > 0:
@@ -505,7 +549,7 @@ class LLMRouter:
                             continue
                         # Если OpenRouter на gemini-helium словил 429/502/503/504 — пробуем ту же модель Helium
                         # напрямую через Google AI Studio (если задан GEMINI_API_KEY), не слетая на слабую модель!
-                        if resp.status in (429, 502, 503, 504) and can_use_gemini_direct:
+                        if resp.status in (429, 500, 502, 503, 504) and can_use_gemini_direct:
                             log.warning(
                                 "OpenRouter %s HTTP %d — переключаюсь на прямой Google AI Studio (Helium).",
                                 route.model,
@@ -546,6 +590,27 @@ class LLMRouter:
 
                     buf = bytearray()
                     data_lines: list[str] = []
+
+                    def _extract_or_texts(raw_lines: list[str]) -> tuple[bool, list[str]]:
+                        joined = "\n".join(raw_lines).strip()
+                        if not joined:
+                            return False, []
+                        if joined == "[DONE]":
+                            return True, []
+                        try:
+                            parsed = json.loads(joined)
+                        except ValueError:
+                            return False, []
+                        if isinstance(parsed, dict) and parsed.get("error"):
+                            raise UpstreamError(str(parsed["error"]), 502, retryable=not got_any)
+                        out_texts: list[str] = []
+                        for choice in (parsed.get("choices") or []) if isinstance(parsed, dict) else []:
+                            delta = choice.get("delta") or {}
+                            c_txt = delta.get("content")
+                            if isinstance(c_txt, str) and c_txt:
+                                out_texts.append(c_txt)
+                        return False, out_texts
+
                     async for chunk in resp.content.iter_any():
                         if not chunk:
                             continue
@@ -559,33 +624,35 @@ class LLMRouter:
                             line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
                             if line == "":
                                 if data_lines:
-                                    joined = "\n".join(data_lines).strip()
+                                    is_done, texts = _extract_or_texts(data_lines)
                                     data_lines.clear()
-                                    if joined == "[DONE]":
+                                    if is_done:
                                         if not got_any:
                                             raise UpstreamError("Модель завершила поток без текста.", 502, retryable=True)
                                         return
-                                    try:
-                                        parsed = json.loads(joined)
-                                    except ValueError:
-                                        continue
-                                    if isinstance(parsed, dict) and parsed.get("error"):
-                                        raise UpstreamError(str(parsed["error"]), 502, retryable=not got_any)
-                                    for choice in (parsed.get("choices") or []) if isinstance(parsed, dict) else []:
-                                        delta = choice.get("delta") or {}
-                                        content = delta.get("content")
-                                        if isinstance(content, str) and content:
-                                            got_any = True
-                                            yield content
+                                    for content in texts:
+                                        got_any = True
+                                        yield content
                                 continue
                             if line.startswith(":"):
                                 continue
                             if line.startswith("data:"):
                                 data_lines.append(line[5:].lstrip(" "))
+                    # Дочитываем хвост SSE, если поток закрылся без пустой строки
+                    if buf:
+                        tail_line = bytes(buf).decode("utf-8", errors="replace").rstrip("\r")
+                        if tail_line.startswith("data:"):
+                            data_lines.append(tail_line[5:].lstrip(" "))
+                    if data_lines:
+                        _is_done, texts = _extract_or_texts(data_lines)
+                        data_lines.clear()
+                        for content in texts:
+                            got_any = True
+                            yield content
                     if not got_any:
                         raise UpstreamError("Пустой поток от модели.", status_code=502, retryable=True)
                     return
-            except aiohttp.ClientError as exc:
+            except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError) as exc:
                 if not got_any and (or_att + 1) < or_max_attempts:
                     await asyncio.sleep(or_retry_delays[min(or_att, len(or_retry_delays) - 1)])
                     continue
@@ -624,14 +691,15 @@ class LLMRouter:
         routes = self.routes_for(route_key, has_audio=has_audio)
         last_error: UpstreamError | None = None
         for idx, route in enumerate(routes):
-            sys_prompt = build_system_prompt(
-                subject,
-                use_scratchpad=route.use_scratchpad and not followup_question,
-                has_audio=has_audio,
-            )
             if followup_question:
+                sys_prompt = build_followup_system_prompt(subject, has_audio=has_audio)
                 user_prompt = build_followup_prompt(followup_question, previous_answer)
             else:
+                sys_prompt = build_system_prompt(
+                    subject,
+                    use_scratchpad=route.use_scratchpad,
+                    has_audio=has_audio,
+                )
                 user_prompt = build_user_prompt(
                     mode=mode,
                     anchors_enabled=anchors_enabled,

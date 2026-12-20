@@ -11,7 +11,7 @@ from typing import Any
 
 APP_BRAND = "NO ITMO"
 STEALTH_TITLE = "RuntimeBroker"
-APP_VERSION = "4.0.2"
+APP_VERSION = "4.0.3"
 
 from .winapi import hide_file  # noqa: E402
 
@@ -67,8 +67,8 @@ DIRECT_PROVIDERS: dict[str, dict[str, str]] = {
         "base_url": "https://api.anthropic.com/v1",
         "model_fast": "claude-haiku-4-5",
         "model_balanced": "claude-haiku-4-5",
-        "model_pro": "claude-sonnet-5-5",
-        "model_ultra": "claude-sonnet-5-5",
+        "model_pro": "claude-sonnet-4-5",
+        "model_ultra": "claude-sonnet-4-5",
         "env": "ANTHROPIC_API_KEY",
     },
 }
@@ -86,12 +86,12 @@ GEMINI_FREE_GUIDE_HTML = (
     "<b>2.</b> Нажмите <b>Create API key</b> → скопируйте ключ и <b>выключите VPN навсегда</b>.<br>"
     "<b>3.</b> В настройках NO ITMO оставьте галочку <b>«Через наш РФ-хост NO ITMO (без VPN)»</b>, нажмите <b>«Пресет: Gemini»</b> и вставьте ключ.<br><br>"
     "<b>3 режима работы (настраиваются автоматически):</b><br>"
-    "• <b>Fast:</b> <code>gemini-helium</code> (thinking=LOW) — <b>бесплатно на Free Tier Google (0 ₽)</b>, быстрый отклик 3–5с.<br>"
-    "• <b>Pro:</b> <code>gemini-helium</code> (thinking=HIGH) — <b>бесплатно на Free Tier Google (0 ₽)</b>, глубокое мышление для сложного кода, матана и ГОСТов.<br>"
+    "• <b>Fast:</b> <code>gemini-helium</code> (thinking=MEDIUM, HD-vision) — <b>бесплатно на Free Tier Google (0 ₽)</b>, быстрый и точный.<br>"
+    "• <b>Pro:</b> <code>gemini-helium</code> (thinking=HIGH, HD-vision) — <b>бесплатно на Free Tier Google (0 ₽)</b>, глубокое мышление для сложного кода, матана и ГОСТов.<br>"
     "• <b>Ultra:</b> <code>gemini-4-carbon</code> — старший флагман Google (<b>только с платным ключом</b> Google Cloud Billing или OpenRouter — не входит в Free Tier).<br><br>"
     "<b>Совет:</b> ваш ключ нигде не сохраняется на сервере — РФ-хост просто прокидывает трафик без блокировок. "
-    "Можно вставить сразу 2–3 бесплатных ключа Gemini через запятую — NO ITMO будет автоматически ротировать их "
-    "на <code>gemini-helium</code> без пауз при нагрузке Google (503/429)."
+    "При исчерпании дневного лимита <code>gemini-helium</code> клиент мгновенно переходит на полноценные <code>gemini-3.8-flash</code> / <code>gemini-3-flash-preview</code> (отдельные лимиты). "
+    "Вставьте 2–3 бесплатных ключа Gemini через запятую — NO ITMO будет чередовать их без минутных пауз (RPM)."
 )
 
 DEFAULT_HOTKEYS: dict[str, str] = {
@@ -117,6 +117,7 @@ DEFAULTS: dict[str, Any] = {
     # Прямой режим (Direct API — открывается лицензией «Свой API навсегда» + РФ-хост без VPN)
     "direct_provider": "gemini",
     "direct_api_key": "",
+    "byok_verified": False,
     "use_rf_host": True,
     "direct_base_url": DIRECT_PROVIDERS["gemini"]["base_url"],
     "direct_model_fast": DIRECT_PROVIDERS["gemini"]["model_fast"],
@@ -128,8 +129,8 @@ DEFAULTS: dict[str, Any] = {
     "subject": "auto",         # "auto" | "drawing" | "math" | "code" | "english" | "humanities"
     "audio_source": "system",  # "system" (ПК loopback) | "mic" (микрофон) | "both" (ПК + микрофон)
     "capture_scope": "active_window",  # "active_window" | "active_monitor" | "all_monitors"
-    "image_max_side": 1536,
-    "jpeg_quality": 85,
+    "image_max_side": 1920,
+    "jpeg_quality": 90,
     "anchors_enabled": True,
     "with_explanations": True,
     "auto_enabled": False,
@@ -188,19 +189,20 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     cfg["license_key"] = str(cfg.get("license_key", "") or "").strip().upper()
     cfg["tg_username"] = str(cfg.get("tg_username", "") or "").strip().lstrip("@")
     cfg["direct_api_key"] = str(cfg.get("direct_api_key", "") or "").strip()
+    cfg["byok_verified"] = bool(cfg.get("byok_verified", False))
     cfg["use_rf_host"] = bool(cfg.get("use_rf_host", True))
     prov = DIRECT_PROVIDERS[cfg["direct_provider"]]
     cfg["direct_base_url"] = str(cfg.get("direct_base_url", "") or "").strip() or prov["base_url"]
     for mk in ("fast", "balanced", "pro", "ultra"):
         key = f"direct_model_{mk}"
         raw_m = str(cfg.get(key, "") or "").strip()
-        # Автомиграция устаревших имён Hydrogen -> актуальный Helium
-        if raw_m.lower() in ("gemini-hydrogen", "google/gemini-hydrogen"):
+        # Автомиграция устаревших имён Hydrogen / битого claude-sonnet-5-5 -> актуальные модели
+        if raw_m.lower() in ("gemini-hydrogen", "google/gemini-hydrogen", "claude-sonnet-5-5"):
             raw_m = prov[f"model_{mk}"]
         cfg[key] = raw_m or prov[f"model_{mk}"]
 
-    cfg["image_max_side"] = int(max(640, min(2560, int(cfg.get("image_max_side", 1536)))))
-    cfg["jpeg_quality"] = int(max(50, min(95, int(cfg.get("jpeg_quality", 85)))))
+    cfg["image_max_side"] = int(max(640, min(2560, int(cfg.get("image_max_side", 1920)))))
+    cfg["jpeg_quality"] = int(max(50, min(95, int(cfg.get("jpeg_quality", 90)))))
     cfg["anchors_enabled"] = bool(cfg.get("anchors_enabled", True))
     cfg["with_explanations"] = bool(cfg.get("with_explanations", True))
     cfg["auto_enabled"] = bool(cfg.get("auto_enabled", False))
@@ -300,6 +302,7 @@ def clear_saved_login(cfg: dict[str, Any], path: Path | None = None) -> dict[str
     out["license_key"] = ""
     out["tg_username"] = ""
     out["direct_api_key"] = ""
+    out["byok_verified"] = False
     out["auto_enabled"] = False
     out["connection_mode"] = "server"
     save_config(out, path=path)

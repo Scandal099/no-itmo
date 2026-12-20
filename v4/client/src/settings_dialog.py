@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import html
+import sys
 import threading
 import webbrowser
 from typing import Any
@@ -77,7 +78,18 @@ _QT_KEY_TO_VK: dict[int, int] = {
     int(QtCore.Qt.Key.Key_Comma): 0xBC,
     int(QtCore.Qt.Key.Key_Period): 0xBE,
     int(QtCore.Qt.Key.Key_Slash): 0xBF,
+    int(QtCore.Qt.Key.Key_Plus): 0x6B,
+    int(QtCore.Qt.Key.Key_Asterisk): 0x6A,
 }
+_QT_KEYPAD_TO_VK: dict[int, int] = {
+    int(QtCore.Qt.Key.Key_Plus): 0x6B,
+    int(QtCore.Qt.Key.Key_Minus): 0x6D,
+    int(QtCore.Qt.Key.Key_Asterisk): 0x6A,
+    int(QtCore.Qt.Key.Key_Slash): 0x6F,
+    int(QtCore.Qt.Key.Key_Period): 0x6E,
+}
+for _nd in range(10):
+    _QT_KEYPAD_TO_VK[int(getattr(QtCore.Qt.Key, f"Key_{_nd}"))] = 0x60 + _nd
 for _fi in range(1, 25):
     _QT_KEY_TO_VK[int(getattr(QtCore.Qt.Key, f"Key_F{_fi}"))] = 0x70 + _fi - 1
 for _ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
@@ -197,7 +209,8 @@ class _FramelessGuideDialog(QtWidgets.QDialog):
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setModal(True)
+        self.setModal(False)
+        self.setWindowModality(QtCore.Qt.WindowModality.NonModal)
         self.resize(664, 652)
 
         p = theme.get_palette(self._theme_name)
@@ -303,10 +316,15 @@ class _FramelessGuideDialog(QtWidgets.QDialog):
         p.drawRect(self.rect().adjusted(1, 1, -1, -1))
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
-        if event.button() == QtCore.Qt.MouseButton.LeftButton and event.position().y() <= 46:
-            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
-            return
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            selectable = isinstance(child, QtWidgets.QLabel) and bool(
+                child.textInteractionFlags() & QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            if event.position().y() <= 54 or (not selectable and (child is None or isinstance(child, (QtWidgets.QLabel, QtWidgets.QFrame)))):
+                self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                event.accept()
+                return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -334,9 +352,11 @@ class SettingsDialog(QtWidgets.QDialog):
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.Dialog
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setModal(True)
+        self.setModal(False)
+        self.setWindowModality(QtCore.Qt.WindowModality.NonModal)
         self.resize(668, 624)
 
         self._cfg = copy.deepcopy(cfg)
@@ -344,6 +364,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._lic = copy.deepcopy(license_info) if isinstance(license_info, dict) else None
         self.logout_requested: bool = False
         self._drag_pos: QtCore.QPoint | None = None
+        self._guide_dlg: QtWidgets.QDialog | None = None
         self._refresh_worker: _RefreshProfileWorker | None = None
         self._recording_action: str | None = None
         self._hk_action_btns: dict[str, QtWidgets.QPushButton] = {}
@@ -421,12 +442,18 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def hideEvent(self, event: QtGui.QHideEvent) -> None:
         self._stop_hotkey_record()
+        if self._guide_dlg is not None:
+            self._guide_dlg.close()
+            self._guide_dlg = None
         self._anim_timer.stop()
         self.finish_entrance_animation()
         super().hideEvent(event)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._stop_hotkey_record()
+        if self._guide_dlg is not None:
+            self._guide_dlg.close()
+            self._guide_dlg = None
         self._anim_timer.stop()
         self.finish_entrance_animation()
         super().closeEvent(event)
@@ -446,16 +473,36 @@ class SettingsDialog(QtWidgets.QDialog):
         p.drawRoundedRect(rect, 2, 2)
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
-        if event.button() == QtCore.Qt.MouseButton.LeftButton and event.position().y() <= 46:
-            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            selectable = isinstance(child, QtWidgets.QLabel) and bool(
+                child.textInteractionFlags() & QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            in_header = event.position().y() <= 54
+            on_empty_bg = (
+                not selectable
+                and (
+                    child is None
+                    or isinstance(child, (QtWidgets.QLabel, QtWidgets.QFrame))
+                    or type(child) is QtWidgets.QWidget
+                )
+            )
+            if in_header or on_empty_bg:
+                self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
-        if self._drag_pos is not None:
+        if self._drag_pos is not None and (event.buttons() & QtCore.Qt.MouseButton.LeftButton):
             self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, _event: QtGui.QMouseEvent) -> None:
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
         self._drag_pos = None
+        super().mouseReleaseEvent(event)
 
     # ------------------------------------------------------------------ UI
 
@@ -653,7 +700,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.direct_url_edit = QtWidgets.QLineEdit()
         dl.addWidget(self.direct_url_edit, 2, 1)
 
-        dl.addWidget(self._muted("Модель Fast (LOW)"), 3, 0)
+        dl.addWidget(self._muted("Модель Fast (MEDIUM)"), 3, 0)
         self.model_fast_edit = QtWidgets.QLineEdit()
         dl.addWidget(self.model_fast_edit, 3, 1)
 
@@ -1025,9 +1072,17 @@ class SettingsDialog(QtWidgets.QDialog):
                 self._hk_edits[self._recording_action].set_recording(True, "+".join(preview_parts) + "+…")
                 return True
 
-            vk = int(event.nativeVirtualKey())
-            if vk not in VK_TO_CANONICAL:
-                vk = _QT_KEY_TO_VK.get(key, 0)
+            is_keypad = bool(event.modifiers() & QtCore.Qt.KeyboardModifier.KeypadModifier)
+            if sys.platform == "darwin":
+                # На macOS nativeVirtualKey() возвращает Carbon-коды (F8=0x64 != Win32 0x77),
+                # поэтому сначала берём точный Qt.Key!
+                vk = _QT_KEYPAD_TO_VK.get(key, 0) if is_keypad else 0
+                if vk not in VK_TO_CANONICAL:
+                    vk = _QT_KEY_TO_VK.get(key, 0)
+            else:
+                vk = int(event.nativeVirtualKey())
+                if vk not in VK_TO_CANONICAL:
+                    vk = (_QT_KEYPAD_TO_VK.get(key, 0) if is_keypad else 0) or _QT_KEY_TO_VK.get(key, 0)
             if vk in VK_TO_CANONICAL:
                 self._commit_recorded_combo(mods, vk)
             else:
@@ -1102,8 +1157,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.scope_combo.setCurrentIndex(max(0, sidx))
         sub_idx = self.subject_combo.findData(c.get("subject", "auto"))
         self.subject_combo.setCurrentIndex(max(0, sub_idx))
-        self.max_side_spin.setValue(int(c.get("image_max_side", 1536)))
-        self.quality_spin.setValue(int(c.get("jpeg_quality", 85)))
+        self.max_side_spin.setValue(int(c.get("image_max_side", 1920)))
+        self.quality_spin.setValue(int(c.get("jpeg_quality", 90)))
         as_idx = self.audio_source_combo.findData(c.get("audio_source", "system"))
         self.audio_source_combo.setCurrentIndex(max(0, as_idx))
         self.chk_anchors.setChecked(bool(c.get("anchors_enabled", True)))
@@ -1135,6 +1190,8 @@ class SettingsDialog(QtWidgets.QDialog):
                 detected = "anthropic"
             elif key.startswith(("AIza", "AQ.")):
                 detected = "gemini"
+            elif key.startswith("sk-"):
+                detected = "openai"
             if detected and self.prov_combo.currentData() != detected:
                 idx = self.prov_combo.findData(detected)
                 if idx >= 0:
@@ -1186,13 +1243,19 @@ class SettingsDialog(QtWidgets.QDialog):
             self.show_key_btn.setText("Показать")
 
     def _has_byok(self) -> bool:
-        if not isinstance(self._lic, dict) or not bool(self._lic.get("allow_byok", False)):
-            return False
-        lic_key = str(self._lic.get("license_key", "") or "").strip().upper()
         cur_key = str(self._cfg.get("license_key", "") or "").strip().upper()
-        if lic_key and cur_key and lic_key != cur_key:
-            return False
-        return True
+        if isinstance(self._lic, dict):
+            if not bool(self._lic.get("allow_byok", False)):
+                return False
+            lic_key = str(self._lic.get("license_key", "") or "").strip().upper()
+            if lic_key and cur_key and lic_key != cur_key:
+                return False
+            return True
+        # Офлайн / пока профиль ещё грузится: сохраняем доступ для уже подтверждённой BYOK-сессии
+        return bool(cur_key) and (
+            bool(self._cfg.get("byok_verified", False))
+            or self._cfg.get("connection_mode") == "direct"
+        )
 
     def _sync_byok_ui(self) -> None:
         unlocked = self._has_byok()
@@ -1219,8 +1282,16 @@ class SettingsDialog(QtWidgets.QDialog):
     def _open_gemini_guide(self) -> None:
         if not self._has_byok():
             return
+        if self._guide_dlg is not None and self._guide_dlg.isVisible():
+            self._guide_dlg.raise_()
+            self._guide_dlg.activateWindow()
+            return
         dlg = self._build_gemini_guide_dialog()
-        dlg.exec()
+        dlg.finished.connect(lambda _r=0: setattr(self, "_guide_dlg", None))
+        self._guide_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _copy_license_key(self) -> None:
         key = str((self._lic or {}).get("license_key") or self._cfg.get("license_key") or "").strip()
@@ -1358,6 +1429,7 @@ class SettingsDialog(QtWidgets.QDialog):
         new_cfg = copy.deepcopy(self._cfg)
         new_cfg["connection_mode"] = "server" if self.rb_server.isChecked() else "direct"
         if isinstance(self._lic, dict):
+            new_cfg["byok_verified"] = bool(self._lic.get("allow_byok", False))
             tg_u = str(self._lic.get("tg_username") or "").strip().lstrip("@")
             if tg_u:
                 new_cfg["tg_username"] = tg_u

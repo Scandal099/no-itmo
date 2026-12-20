@@ -551,11 +551,11 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(r_root_json.status_code, 200)
                 self.assertTrue(r_root_json.json()["ok"])
 
-                # Кнопки главного меню бота: компактно — App, Шоп/ЛК, Поддержка/Скачать, Соглашение/Политика
+                # Кнопки главного меню бота: компактно — App, Шоп/ЛК, Поддержка/Скачать, Рефералка, Соглашение/Политика
                 all_btns = [btn for row in kb.inline_keyboard for btn in row]
                 cbs = [b.callback_data for b in all_btns if b.callback_data]
-                self.assertEqual(len(kb.inline_keyboard), 4)
-                for expected_cb in ("shop_menu", "cabinet_menu", "support", "download_app"):
+                self.assertEqual(len(kb.inline_keyboard), 5)
+                for expected_cb in ("shop_menu", "cabinet_menu", "support", "download_app", "referral"):
                     self.assertIn(expected_cb, cbs)
                 btn_urls = [b.url for b in all_btns if b.url]
                 self.assertTrue(any(u.endswith("/terms") for u in btn_urls))
@@ -828,6 +828,122 @@ class ServerTests(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_referral_10_plus_10_anti_abuse_and_bonus_redemption(self):
+        """Реферальная программа 10% другу + 10% пригласившему от покупки, защита от абуза и 100% оплата бонусами."""
+        import time as _time
+        from urllib.parse import urlencode
+
+        inviter = 801001
+        friend = 802002
+        other = 803003
+        existing_buyer = 804004
+
+        # 1. Антиабуз: сам себя, повторная привязка, взаимная привязка, существующий покупатель
+        ok_self, _ = self.db.bind_referral(inviter, inviter)
+        self.assertFalse(ok_self)
+
+        ok_bind, _ = self.db.bind_referral(friend, inviter)
+        self.assertTrue(ok_bind)
+
+        ok_dup, _ = self.db.bind_referral(friend, other)
+        self.assertFalse(ok_dup)
+
+        ok_circ, _ = self.db.bind_referral(inviter, friend)
+        self.assertFalse(ok_circ)
+
+        self.db.create_payment("inv-old-buyer", "platega", existing_buyer, "starter", 250.0, "RUB")
+        self.db.complete_payment("inv-old-buyer")
+        ok_retro, _ = self.db.bind_referral(existing_buyer, inviter)
+        self.assertFalse(ok_retro)
+
+        # 2. Друг сразу видит -10% на первую покупку (Pro: 1500 -> 1350 ₽, BYOK: 2500 -> 2250 ₽)
+        st_friend = self.db.get_referral_stats(friend)
+        self.assertTrue(st_friend["has_welcome_discount"])
+        self.assertEqual(st_friend["welcome_pct"], 10)
+        eff_f_pro = self.db.price_plan_for_user(friend, "pro")
+        self.assertEqual(eff_f_pro["price_rub"], 1350)
+        self.assertTrue(eff_f_pro["ref_welcome_applied"])
+        self.assertEqual(self.db.price_plan_for_user(friend, "byok")["price_rub"], 2250)
+
+        # 3. Друг оплачивает Pro за 1350 ₽ -> приветственная -10% сгорает, а пригласившему начисляется +135 ₽ (10%)!
+        self.db.create_payment("inv-ref-1", "platega", friend, "pro", 1350.0, "RUB", paid_rub_equiv=1350)
+        comp1 = self.db.complete_payment("inv-ref-1")
+        self.assertIsNotNone(comp1)
+        self.assertIsNotNone(comp1["referral_reward"])
+        self.assertEqual(comp1["referral_reward"]["referrer_tg_id"], inviter)
+        self.assertEqual(comp1["referral_reward"]["bonus_rub"], 135)
+        self.assertEqual(comp1["referral_reward"]["new_balance_rub"], 135)
+        # Повторный complete_payment идемпотентен — двойного начисления нет
+        self.assertIsNone(self.db.complete_payment("inv-ref-1"))
+
+        st_friend_after = self.db.get_referral_stats(friend)
+        self.assertFalse(st_friend_after["has_welcome_discount"])
+        self.assertEqual(self.db.price_plan_for_user(friend, "starter")["price_rub"], 250)
+
+        st_inv = self.db.get_referral_stats(inviter)
+        self.assertEqual(st_inv["invited_count"], 1)
+        self.assertEqual(st_inv["paid_referrals_count"], 1)
+        self.assertEqual(st_inv["bonus_rub"], 135)
+        self.assertEqual(st_inv["total_earned_rub"], 135)
+
+        # 4. Пригласивший покупает Оптимум (500 ₽) -> автоматически вычитается 135 ₽ -> к оплате 365 ₽!
+        eff_inv_std = self.db.price_plan_for_user(inviter, "standard")
+        self.assertEqual(eff_inv_std["price_rub"], 365)
+        self.assertEqual(eff_inv_std["ref_bonus_applied_rub"], 135)
+        self.assertFalse(eff_inv_std["free_by_ref_bonus"])
+        self.db.create_payment(
+            "inv-inviter-std",
+            "platega",
+            inviter,
+            "standard",
+            365.0,
+            "RUB",
+            ref_bonus_used=135,
+            paid_rub_equiv=365,
+        )
+        self.db.complete_payment("inv-inviter-std")
+        self.assertEqual(self.db.get_referral_stats(inviter)["bonus_rub"], 0)
+        self.assertEqual(self.db.get_referral_stats(inviter)["total_spent_rub"], 135)
+
+        # 5. Друг делает 2-ю покупку (BYOK за 2500 ₽) -> пригласивший получает +250 ₽ -> хватает на Starter (250 ₽) за 0 ₽!
+        self.db.create_payment("inv-ref-2", "cryptobot", friend, "byok", 30.0, "USDT", paid_rub_equiv=2500)
+        comp2 = self.db.complete_payment("inv-ref-2")
+        self.assertEqual(comp2["referral_reward"]["bonus_rub"], 250)
+        eff_free = self.db.price_plan_for_user(inviter, "starter")
+        self.assertTrue(eff_free["free_by_ref_bonus"])
+        self.assertEqual(eff_free["price_rub"], 0)
+
+        # 6. Проверяем Mini App /v1/webapp/bootstrap и /v1/webapp/buy (provider="ref_bonus")
+        prev_tok = os.environ.get("TELEGRAM_BOT_TOKEN")
+        os.environ["TELEGRAM_BOT_TOKEN"] = "987654:TEST_REF_TOKEN"
+        try:
+            app = create_app(db=self.db, router=LLMRouter(api_key="sk-or-test"))
+            u_json = json.dumps({"id": inviter, "username": "inviter_u", "first_name": "Inv"}, separators=(",", ":"))
+            flds = {"auth_date": str(int(_time.time())), "query_id": "REF1", "user": u_json}
+            dcs = "\n".join(f"{k}={v}" for k, v in sorted(flds.items()))
+            sec = hmac.new(b"WebAppData", os.environ["TELEGRAM_BOT_TOKEN"].encode(), hashlib.sha256).digest()
+            flds["hash"] = hmac.new(sec, dcs.encode(), hashlib.sha256).hexdigest()
+            hdrs = {"X-Telegram-Init-Data": urlencode(flds)}
+            with TestClient(app) as client:
+                rb = client.get("/v1/webapp/bootstrap", headers=hdrs)
+                self.assertEqual(rb.status_code, 200)
+                body = rb.json()
+                self.assertEqual(body["referral"]["bonus_rub"], 250)
+                self.assertEqual(body["referral"]["invited_count"], 1)
+                self.assertEqual(body["plans"]["starter"]["price_rub"], 0)
+                self.assertTrue(body["plans"]["starter"]["free_by_ref_bonus"])
+
+                r_buy = client.post("/v1/webapp/buy", headers=hdrs, json={"plan": "starter", "provider": "ref_bonus"})
+                self.assertEqual(r_buy.status_code, 200)
+                self.assertTrue(r_buy.json()["paid"])
+                self.assertEqual(r_buy.json()["provider"], "ref_bonus")
+                self.assertEqual(self.db.get_referral_stats(inviter)["bonus_rub"], 0)
+        finally:
+            if prev_tok is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = prev_tok
 
 
 if __name__ == "__main__":

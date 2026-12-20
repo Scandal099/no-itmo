@@ -25,6 +25,7 @@ from .winapi import (
     WS_EX_NOACTIVATE,
     WS_EX_TRANSPARENT,
     bring_to_top,
+    physical_to_logical_rect,
     set_exstyle_flag,
     set_window_capture_exclusion,
 )
@@ -121,7 +122,9 @@ def _decode_json_block(block: str) -> Any:
         try:
             obj, end = decoder.raw_decode(block, brace)
         except ValueError:
-            break
+            # Не прерываемся на одном битом объекте — восстанавливаем остальные валидные якоря
+            pos = brace + 1
+            continue
         if isinstance(obj, dict):
             objs.append(obj)
         pos = max(brace + 1, end)
@@ -165,7 +168,7 @@ def _raw_box(item: dict[str, Any]) -> tuple[float, float, float, float] | None:
         w = x2 - x
     if h is None and y2 is not None:
         h = y2 - y
-    if w is None or h is None:
+    if w is None or h is None or w <= 0 or h <= 0:
         return None
     return float(x), float(y), float(w), float(h)
 
@@ -195,20 +198,23 @@ def parse_anchors(text: str, image_dims: tuple[int, int] | None = None) -> tuple
     if not text:
         return "", []
     clean_text = strip_service_blocks(text)
-    m = _MARKER_RE.search(text)
-    if m is None:
+    matches = list(_MARKER_RE.finditer(text))
+    if not matches:
         return clean_text, []
-    data = _decode_json_block(m.group(1))
-    if isinstance(data, list):
-        items = data
-    elif isinstance(data, dict):
-        items = []
-        for k in ("items", "anchors", "questions", "boxes", "data"):
-            if isinstance(data.get(k), list):
-                items = data[k]
-                break
-    else:
-        items = []
+    items: list[Any] = []
+    for m in matches:
+        data = _decode_json_block(m.group(1))
+        if isinstance(data, list):
+            items.extend(data)
+        elif isinstance(data, dict):
+            found_nested = False
+            for k in ("items", "anchors", "questions", "boxes", "data"):
+                if isinstance(data.get(k), list):
+                    items.extend(data[k])
+                    found_nested = True
+                    break
+            if not found_nested:
+                items.append(data)
 
     quick = _extract_quick_answers(clean_text)
     raw_specs: list[tuple[str, str, str, tuple[float, float, float, float], str]] = []
@@ -217,6 +223,7 @@ def parse_anchors(text: str, image_dims: tuple[int, int] | None = None) -> tuple
             continue
         num = str(item.get("n", item.get("number", item.get("id", "")))).strip()
         ans = str(item.get("answer", item.get("a", item.get("label", item.get("text", ""))))).strip()
+        opt_explicitly_set = any(k in item for k in ("opt", "option", "answer_num"))
         raw_opt = str(item.get("opt", item.get("option", item.get("answer_num", ""))) or "").strip()
         if not ans and num in quick:
             ans = quick[num]
@@ -245,7 +252,7 @@ def parse_anchors(text: str, image_dims: tuple[int, int] | None = None) -> tuple
                 elif parsed_opt:
                     opt = parsed_opt
                     clean_ans = parsed_rest
-                elif num in quick:
+                elif not opt_explicitly_set and num in quick:
                     q_opt, q_rest = split_option_and_text(quick[num])
                     if q_opt:
                         opt = q_opt
@@ -259,8 +266,6 @@ def parse_anchors(text: str, image_dims: tuple[int, int] | None = None) -> tuple
     sx = sy = 1.0
     if 0 < max_v <= 1.0:
         sx = sy = 1000.0
-    elif 0 < max_v <= 100.0:
-        sx = sy = 10.0
     elif max_v > 1005.0 and image_dims and image_dims[0] > 0 and image_dims[1] > 0:
         sx = 1000.0 / float(image_dims[0])
         sy = 1000.0 / float(image_dims[1])
@@ -346,9 +351,11 @@ def build_template(raw_image: Image.Image, frame_box: tuple[int, int, int, int],
     # Для узких однострочных боксов вопроса добавляем вертикальный контекст, чтобы шаблон
     # гарантированно не отбрасывался при даунскейле (th < 3) и не путался с похожими строками.
     if h < 56:
-        # Сверху отступ минимальный, чтобы не захватывать нижний вариант ответа предыдущего вопроса (Q1)
+        # Сверху отступ минимальный, чтобы не захватывать нижний вариант ответа предыдущего вопроса (Q1);
+        # у нижнего края экрана (fh) не раздуваем шаблон ниже кадра, чтобы 70%-видимый 1-строчный вопрос трекался!
         pad_top = min(6, max(2, (48 - h) // 6))
-        pad_bot = min(44, max(20, 58 - h))
+        avail_bot = max(0, fh - y2)
+        pad_bot = min(avail_bot, min(44, max(20, 58 - h)))
         pad_x = min(20, max(0, (140 - w) // 2))
         cx1 = max(0, x1 - pad_x)
         cy1 = max(0, y1 - pad_top)
@@ -729,7 +736,8 @@ def match_anchors_frame(
     same_page_alive = (not hard_change) and (bool(in_place) or shift_locked)
     results: list[tuple[int, int | None, bool, int]] = []
     for idx, tpl, by, bh, was_vis, misses in snapshot:
-        if idx in in_place and dy_small == 0:
+        # Если вопрос уже точно совпал на месте (in_place), сохраняем его даже когда соседний блок сдвинулся (reflow)!
+        if idx in in_place:
             results.append((idx, in_place[idx], True, 0))
             continue
         pred = by + (dy_frame if shift_known else 0)
@@ -770,11 +778,10 @@ def match_anchors_frame(
             or (shift_known and on_screen)
             or misses % HIDDEN_SEARCH_EVERY == 0
         )
-        # Если страница реально сильно проскроллилась (abs(dy_frame) > 40) и скролл зафиксирован,
-        # ограничиваем поиск разумным окном ±180px (чтобы ушедший за экран вопрос не прыгнул на чужой,
-        # но при локальном сдвиге DOM — например, после ответа на Q1 открылся блок и сдвинул Q2 вниз —
-        # Q2 всегда спокойно находился!). При малом сдвиге/клике ищем по всему экрану.
-        if shift_locked and abs(dy_frame) > 40:
+        # Если страница реально проскроллилась (abs(dy_frame) > 40) ИЛИ карточка вышла за границы экрана
+        # при плавном скролле (not on_screen), ограничиваем поиск окном ±180px — так ушедший наверх Q1
+        # не перепрыгнет вниз на похожий Q2! При локальном DOM-сдвиге видимого Q2 ищем свободно.
+        if shift_locked and (abs(dy_frame) > 40 or not on_screen):
             jump_cap: int | None = 180
         else:
             jump_cap = None
@@ -1556,7 +1563,8 @@ class AnchoredAnswersManager:
     def _relayout(self) -> None:
         if not self.visible or not self.enabled:
             return
-        mons = get_monitors()
+        # Переводим физические координаты (mss/Win32) в логические DIP-координаты Qt (High-DPI 125–200% Windows)
+        mons = [physical_to_logical_rect(m) for m in get_monitors()]
         occupied: list[tuple[int, int, int, int]] = []
         if self._avoid_rect is not None:
             occupied.append(self._avoid_rect)
@@ -1568,14 +1576,16 @@ class AnchoredAnswersManager:
             dx = c.template.last_dx if c.template else 0
             bx1, by1, bx2, by2 = c.box_frame
             l, t, _r, _b = c.bounds
-            sbox = (bx1 + dx + l, by1 + t, bx2 + dx + l, by2 + t)
+            sbox_phys = (bx1 + dx + l, by1 + t, bx2 + dx + l, by2 + t)
+            sbox = physical_to_logical_rect(sbox_phys)
+            bounds_log = physical_to_logical_rect(c.bounds)
             if isinstance(c.widget, TargetMarkerWidget):
-                x, y, tag_screen = c.widget.position_for_box(sbox, c.bounds)
+                x, y, tag_screen = c.widget.position_for_box(sbox, bounds_log)
                 occupied.append(tag_screen)
             else:
                 sh = c.widget.sizeHint()
                 cw, ch = max(1, c.widget.width(), sh.width()), max(1, c.widget.height(), sh.height())
-                x, y = place_card(sbox, (cw, ch), c.bounds, occupied=occupied, monitors=mons)
+                x, y = place_card(sbox, (cw, ch), bounds_log, occupied=occupied, monitors=mons)
                 occupied.append((x, y, x + cw, y + ch))
             if not c.widget.isVisible():
                 c.widget.move(x, y)

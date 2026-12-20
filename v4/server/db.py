@@ -12,20 +12,20 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Актуальные релизные установщики NO ITMO v4.0.2 (GitHub Releases — прямые HTTPS-ссылки, без лимита 50 МБ Telegram)
+# Актуальные релизные установщики NO ITMO v4.0.3 (GitHub Releases — прямые HTTPS-ссылки, без лимита 50 МБ Telegram)
 DEFAULT_DOWNLOADS: dict[str, str] = {
-    "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO_v4_Setup.exe",
-    "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO_v4_RuntimeBroker_by_Scandal099.zip",
-    "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.dmg",
-    "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.pkg",
-    "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.dmg",
-    "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.pkg",
-    "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v4.0.2",
+    "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO_v4_Setup.exe",
+    "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO_v4_RuntimeBroker_by_Scandal099.zip",
+    "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.dmg",
+    "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.pkg",
+    "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.dmg",
+    "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.pkg",
+    "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v4.0.3",
 }
 
 
 def resolve_download_links(db: "Database") -> dict[str, str]:
-    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v4.0.2)."""
+    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v4.0.3)."""
 
     def _clean(u: str) -> str:
         s = str(u or "").strip()
@@ -244,31 +244,66 @@ SUBSCRIPTION_PLAN_CODES = ("starter", "standard", "pro")
 PACK_PLAN_CODES = ("pack50", "pack100", "pack250", "pack_ultra")
 _PLAN_RANK = {"trial": 0, "starter": 1, "standard": 2, "pro": 3, "byok": 4}
 
+REFERRAL_INVITEE_DISCOUNT_PCT = 10  # Скидка -10% приглашённому другу на первую покупку
+REFERRAL_INVITER_REWARD_PCT = 10    # Бонус +10% от суммы каждой покупки друга на баланс скидок пригласившему
+
 
 def apply_discount_to_plan(
     plan_code: str,
     spec: dict[str, Any],
     discount: dict[str, Any] | None,
+    *,
+    ref_welcome_pct: int = 0,
+    ref_bonus_rub: int = 0,
 ) -> dict[str, Any]:
-    """Посчитать итоговую цену тарифа с учётом активного промокода на скидку (если подходит)."""
+    """Посчитать итоговую цену тарифа с учётом промокода, реф.-скидки -10% другу и накопленной реф.-скидки в ₽."""
     base_rub = int(spec["price_rub"])
     base_usdt = float(spec["price_usdt"])
     base_stars = int(spec["price_stars"])
     pct = 0
     d_code = ""
+    ref_welcome_applied = False
     if discount and base_rub > 0:
         target = str(discount.get("plan_code") or "").strip()
         cand_pct = int(discount.get("discount_pct") or 0)
         if 1 <= cand_pct <= 99 and (not target or target == plan_code):
             pct = cand_pct
             d_code = str(discount.get("code") or "").strip().upper()
+
+    # Реферальная приветственная скидка -10% применяется, если не перекрыта более крупным промокодом
+    rw_pct = max(0, min(99, int(ref_welcome_pct or 0)))
+    if base_rub > 0 and rw_pct > pct:
+        pct = rw_pct
+        d_code = "REF10"
+        ref_welcome_applied = True
+
     if pct > 0:
         factor = (100 - pct) / 100.0
-        final_rub = max(1, int(round(base_rub * factor)))
-        final_usdt = max(0.1, round(base_usdt * factor, 2))
-        final_stars = max(1, int(round(base_stars * factor)))
+        after_pct_rub = max(1, int(round(base_rub * factor)))
     else:
-        final_rub, final_usdt, final_stars = base_rub, base_usdt, base_stars
+        after_pct_rub = base_rub
+
+    bonus_avail = max(0, int(ref_bonus_rub or 0))
+    bonus_applied = min(bonus_avail, after_pct_rub) if base_rub > 0 else 0
+    final_rub = max(0, after_pct_rub - bonus_applied)
+    free_by_ref_bonus = bool(base_rub > 0 and bonus_applied > 0 and final_rub == 0)
+
+    if base_rub <= 0:
+        final_usdt, final_stars = base_usdt, base_stars
+    elif free_by_ref_bonus:
+        final_usdt, final_stars = 0.0, 0
+    elif final_rub < base_rub:
+        ratio = final_rub / float(base_rub)
+        final_usdt = max(0.1, round(base_usdt * ratio, 2))
+        final_stars = max(1, int(round(base_stars * ratio)))
+    else:
+        final_usdt, final_stars = base_usdt, base_stars
+
+    total_saved_rub = max(0, base_rub - final_rub)
+    effective_pct = int(round((total_saved_rub / float(base_rub)) * 100)) if (base_rub > 0 and total_saved_rub > 0) else 0
+    if not d_code and bonus_applied > 0:
+        d_code = f"РЕФ -{bonus_applied}₽"
+
     return {
         "price_rub": final_rub,
         "price_usdt": final_usdt,
@@ -276,8 +311,13 @@ def apply_discount_to_plan(
         "orig_price_rub": base_rub,
         "orig_price_usdt": base_usdt,
         "orig_price_stars": base_stars,
-        "discount_pct": pct,
+        "discount_pct": effective_pct,
+        "promo_pct": pct,
         "discount_code": d_code,
+        "ref_welcome_applied": ref_welcome_applied,
+        "ref_bonus_applied_rub": bonus_applied,
+        "free_by_ref_bonus": free_by_ref_bonus,
+        "total_saved_rub": total_saved_rub,
     }
 
 _KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # без 0/O/1/I чтобы не путать при вводе
@@ -463,6 +503,34 @@ class Database:
                     plan_code TEXT NOT NULL DEFAULT '',
                     applied_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS referrals (
+                    referred_tg_id INTEGER PRIMARY KEY,
+                    referrer_tg_id INTEGER NOT NULL,
+                    welcome_used INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_tg_id);
+
+                CREATE TABLE IF NOT EXISTS referral_balances (
+                    tg_user_id INTEGER PRIMARY KEY,
+                    bonus_rub INTEGER NOT NULL DEFAULT 0,
+                    total_earned_rub INTEGER NOT NULL DEFAULT 0,
+                    total_spent_rub INTEGER NOT NULL DEFAULT 0,
+                    paid_referrals_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS referral_rewards (
+                    invoice_id TEXT PRIMARY KEY,
+                    referrer_tg_id INTEGER NOT NULL,
+                    referred_tg_id INTEGER NOT NULL,
+                    plan TEXT NOT NULL,
+                    purchase_rub INTEGER NOT NULL,
+                    bonus_rub INTEGER NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ref_rewards_referrer ON referral_rewards(referrer_tg_id);
                 """
             )
             # Безопасная миграция уже существующей БД (добавляем новые колонки, если их ещё нет).
@@ -479,6 +547,14 @@ class Database:
                 self._conn.execute(
                     "UPDATE licenses SET ultra_credits_left = pro_credits_left WHERE pro_tier = 'argon' AND ultra_credits_left = 0 AND pro_credits_left > 0"
                 )
+            p_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(payments)").fetchall()
+            }
+            if "ref_bonus_used" not in p_cols:
+                self._conn.execute("ALTER TABLE payments ADD COLUMN ref_bonus_used INTEGER NOT NULL DEFAULT 0")
+            if "paid_rub_equiv" not in p_cols:
+                self._conn.execute("ALTER TABLE payments ADD COLUMN paid_rub_equiv INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def _row_to_license(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -494,7 +570,7 @@ class Database:
 
     # ------------------------------------------------------------------ licenses
 
-    def create_license(
+    def _create_license_unlocked(
         self,
         plan: str = "pro",
         *,
@@ -519,39 +595,66 @@ class Database:
         use_tier = str(pro_tier if pro_tier is not None else spec.get("pro_tier", "hydrogen"))
         expires_at = now + use_days * 86400
 
-        with self._lock, self._conn:
-            for _ in range(10):
-                key = generate_license_key()
-                try:
-                    self._conn.execute(
-                        """
-                        INSERT INTO licenses
-                        (license_key, tg_user_id, plan, credits_left, pro_credits_left, ultra_credits_left,
-                         expires_at, max_devices, status, created_at, note, allow_byok, pro_tier)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
-                        """,
-                        (
-                            key,
-                            tg_user_id,
-                            plan,
-                            use_credits,
-                            use_pro,
-                            use_ultra,
-                            expires_at,
-                            use_devs,
-                            now,
-                            note,
-                            use_byok,
-                            use_tier,
-                        ),
-                    )
-                    row = self._conn.execute(
-                        "SELECT * FROM licenses WHERE license_key = ?", (key,)
-                    ).fetchone()
-                    return self._row_to_license(row)  # type: ignore[return-value]
-                except sqlite3.IntegrityError:
-                    continue
+        for _ in range(10):
+            key = generate_license_key()
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO licenses
+                    (license_key, tg_user_id, plan, credits_left, pro_credits_left, ultra_credits_left,
+                     expires_at, max_devices, status, created_at, note, allow_byok, pro_tier)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                    """,
+                    (
+                        key,
+                        tg_user_id,
+                        plan,
+                        use_credits,
+                        use_pro,
+                        use_ultra,
+                        expires_at,
+                        use_devs,
+                        now,
+                        note,
+                        use_byok,
+                        use_tier,
+                    ),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM licenses WHERE license_key = ?", (key,)
+                ).fetchone()
+                return self._row_to_license(row)  # type: ignore[return-value]
+            except sqlite3.IntegrityError:
+                continue
         raise RuntimeError("Не удалось сгенерировать уникальный ключ")
+
+    def create_license(
+        self,
+        plan: str = "pro",
+        *,
+        tg_user_id: int | None = None,
+        days: int | None = None,
+        credits: int | None = None,
+        pro_credits: int | None = None,
+        ultra_credits: int | None = None,
+        max_devices: int | None = None,
+        allow_byok: bool | None = None,
+        pro_tier: str | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        with self._lock, self._conn:
+            return self._create_license_unlocked(
+                plan,
+                tg_user_id=tg_user_id,
+                days=days,
+                credits=credits,
+                pro_credits=pro_credits,
+                ultra_credits=ultra_credits,
+                max_devices=max_devices,
+                allow_byok=allow_byok,
+                pro_tier=pro_tier,
+                note=note,
+            )
 
     def get_license(self, license_key: str) -> dict[str, Any] | None:
         key = license_key.strip().upper()
@@ -794,22 +897,28 @@ class Database:
             return True, "Запрос на вход отклонён."
 
     def check_byok_proxy_access(
-        self, license_key: str, hwid: str, *, min_interval_sec: float = 0.15
+        self, license_key: str, hwid: str, *, max_per_window: int = 20, window_sec: float = 10.0
     ) -> tuple[bool, str, dict[str, Any] | None]:
         """Проверить право на РФ-хост API (allow_byok=1) + HWID без списания кредитов."""
         key = license_key.strip().upper()
         hwid = hwid.strip()[:128]
         now_mono = time.monotonic()
         with self._lock, self._conn:
-            last_req = self._byok_buckets.get(key, 0.0)
-            if min_interval_sec > 0 and now_mono - last_req < min_interval_sec:
-                return False, "Слишком частые запросы к BYOK-хосту. Подождите секунду.", None
-            ok, err, lic = self.activate_device(key, hwid)
+            hits = self._byok_buckets.get(key)
+            if not isinstance(hits, list):
+                hits = []
+            cutoff = now_mono - window_sec
+            hits = [t for t in hits if t >= cutoff]
+            if len(hits) >= max_per_window:
+                self._byok_buckets[key] = hits
+                return False, "Слишком частые запросы к BYOK-хосту. Подождите пару секунд.", None
+            ok, err, lic = self._activate_device_unlocked(key, hwid)
             if not ok or lic is None:
                 return False, err, None
             if not lic.get("allow_byok"):
                 return False, "РФ-хост API доступен только на тарифе «Свой API · Навсегда» (2500 ₽).", lic
-            self._byok_buckets[key] = now_mono
+            hits.append(now_mono)
+            self._byok_buckets[key] = hits
             return True, "OK", lic
 
     def has_used_trial(self, tg_user_id: int) -> bool:
@@ -820,53 +929,74 @@ class Database:
             ).fetchone()
             return row is not None
 
-    def grant_plan_to_tg_user(self, tg_user_id: int, plan: str) -> dict[str, Any]:
-        """Создать новый ключ или продлить/пополнить существующий ключ пользователя Telegram."""
+    def _is_user_banned_unlocked(self, tg_user_id: int) -> bool:
+        uid = int(tg_user_id or 0)
+        if uid <= 0:
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM licenses WHERE tg_user_id = ? AND status != 'active' LIMIT 1",
+            (uid,),
+        ).fetchone()
+        return row is not None
+
+    def is_user_banned(self, tg_user_id: int) -> bool:
+        with self._lock:
+            return self._is_user_banned_unlocked(tg_user_id)
+
+    def _grant_plan_unlocked(self, tg_user_id: int, plan: str) -> dict[str, Any]:
+        """Внутренняя выдача/продление тарифа внутри уже открытой транзакции."""
         spec = PLANS[plan]
         now = time.time()
+        uid = int(tg_user_id)
+        if uid > 0 and self._is_user_banned_unlocked(uid):
+            raise PermissionError("Аккаунт заблокирован. Обратитесь в поддержку.")
+        existing = self._conn.execute(
+            "SELECT * FROM licenses WHERE tg_user_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+            (uid,),
+        ).fetchone()
+        if existing is None:
+            return self._create_license_unlocked(plan, tg_user_id=uid if uid > 0 else None)
+        key = existing["license_key"]
+        cur_exp = float(existing["expires_at"])
+        if spec.get("is_lifetime"):
+            new_exp = max(cur_exp, now + int(spec["days"]) * 86400)
+        elif spec.get("is_pack"):
+            # Докуп пакета не режет существующий срок и гарантирует минимум срок пакета (180 дн.)
+            new_exp = max(cur_exp, now + int(spec["days"]) * 86400)
+        else:
+            new_exp = max(now, cur_exp) + int(spec["days"]) * 86400
+        new_credits = int(existing["credits_left"]) + int(spec["credits"])
+        new_pro = int(existing["pro_credits_left"]) + int(spec["pro_credits"])
+        new_ultra = int(existing["ultra_credits_left"] or 0) + int(spec.get("ultra_credits", 0))
+        new_devs = max(int(existing["max_devices"]), int(spec["max_devices"]))
+        new_byok = 1 if (bool(existing["allow_byok"]) or bool(spec.get("allow_byok"))) else 0
+        cur_tier = str(existing["pro_tier"] or "hydrogen")
+        new_tier = "argon" if (cur_tier == "argon" or spec.get("pro_tier") == "argon") else "hydrogen"
+        cur_plan = str(existing["plan"])
+        if spec.get("is_pack"):
+            new_plan = cur_plan if cur_plan != "trial" else plan
+        elif _PLAN_RANK.get(plan, 0) >= _PLAN_RANK.get(cur_plan, 0):
+            new_plan = plan
+        else:
+            new_plan = cur_plan
+        self._conn.execute(
+            """
+            UPDATE licenses
+            SET plan = ?, credits_left = ?, pro_credits_left = ?, ultra_credits_left = ?,
+                expires_at = ?, max_devices = ?, allow_byok = ?, pro_tier = ?
+            WHERE license_key = ?
+            """,
+            (new_plan, new_credits, new_pro, new_ultra, new_exp, new_devs, new_byok, new_tier, key),
+        )
+        row = self._conn.execute(
+            "SELECT * FROM licenses WHERE license_key = ?", (key,)
+        ).fetchone()
+        return self._row_to_license(row)  # type: ignore[return-value]
+
+    def grant_plan_to_tg_user(self, tg_user_id: int, plan: str) -> dict[str, Any]:
+        """Создать новый ключ или продлить/пополнить существующий ключ пользователя Telegram."""
         with self._lock, self._conn:
-            existing = self._conn.execute(
-                "SELECT * FROM licenses WHERE tg_user_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
-                (int(tg_user_id),),
-            ).fetchone()
-            if existing is None:
-                return self.create_license(plan, tg_user_id=tg_user_id)
-            key = existing["license_key"]
-            cur_exp = float(existing["expires_at"])
-            if spec.get("is_lifetime"):
-                new_exp = max(cur_exp, now + int(spec["days"]) * 86400)
-            elif spec.get("is_pack"):
-                # Докуп пакета не режет существующий срок и гарантирует минимум срок пакета (180 дн.)
-                new_exp = max(cur_exp, now + int(spec["days"]) * 86400)
-            else:
-                new_exp = max(now, cur_exp) + int(spec["days"]) * 86400
-            new_credits = int(existing["credits_left"]) + int(spec["credits"])
-            new_pro = int(existing["pro_credits_left"]) + int(spec["pro_credits"])
-            new_ultra = int(existing["ultra_credits_left"] or 0) + int(spec.get("ultra_credits", 0))
-            new_devs = max(int(existing["max_devices"]), int(spec["max_devices"]))
-            new_byok = 1 if (bool(existing["allow_byok"]) or bool(spec.get("allow_byok"))) else 0
-            cur_tier = str(existing["pro_tier"] or "hydrogen")
-            new_tier = "argon" if (cur_tier == "argon" or spec.get("pro_tier") == "argon") else "hydrogen"
-            cur_plan = str(existing["plan"])
-            if spec.get("is_pack"):
-                new_plan = cur_plan if cur_plan != "trial" else plan
-            elif _PLAN_RANK.get(plan, 0) >= _PLAN_RANK.get(cur_plan, 0):
-                new_plan = plan
-            else:
-                new_plan = cur_plan
-            self._conn.execute(
-                """
-                UPDATE licenses
-                SET plan = ?, credits_left = ?, pro_credits_left = ?, ultra_credits_left = ?,
-                    expires_at = ?, max_devices = ?, allow_byok = ?, pro_tier = ?
-                WHERE license_key = ?
-                """,
-                (new_plan, new_credits, new_pro, new_ultra, new_exp, new_devs, new_byok, new_tier, key),
-            )
-            row = self._conn.execute(
-                "SELECT * FROM licenses WHERE license_key = ?", (key,)
-            ).fetchone()
-            return self._row_to_license(row)  # type: ignore[return-value]
+            return self._grant_plan_unlocked(tg_user_id, plan)
 
     def set_status(self, license_key: str, status: str) -> bool:
         key = license_key.strip().upper()
@@ -878,51 +1008,63 @@ class Database:
 
     # ------------------------------------------------------------------ devices / HWID
 
-    def activate_device(
+    def _activate_device_unlocked(
         self, license_key: str, hwid: str, device_name: str = ""
     ) -> tuple[bool, str, dict[str, Any] | None]:
         key = license_key.strip().upper()
         hwid = hwid.strip()[:128]
+        dev_name_clean = (device_name or "").strip()[:80]
         if not key or not hwid:
             return False, "Не указан ключ или идентификатор устройства.", None
         now = time.time()
-        with self._lock, self._conn:
-            row = self._conn.execute(
-                "SELECT * FROM licenses WHERE license_key = ?", (key,)
-            ).fetchone()
-            if row is None:
-                return False, "Ключ не найден. Проверьте правильность ввода.", None
-            if row["status"] != "active":
-                return False, "Ключ заблокирован. Обратитесь в поддержку.", None
-            if now > float(row["expires_at"]):
-                return False, "Срок действия подписки истёк. Продлите доступ в боте.", None
+        row = self._conn.execute(
+            "SELECT * FROM licenses WHERE license_key = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return False, "Ключ не найден. Проверьте правильность ввода.", None
+        if row["status"] != "active":
+            return False, "Ключ заблокирован. Обратитесь в поддержку.", None
+        if now > float(row["expires_at"]):
+            return False, "Срок действия подписки истёк. Продлите доступ в боте.", None
 
-            dev = self._conn.execute(
-                "SELECT 1 FROM devices WHERE license_key = ? AND hwid = ?", (key, hwid)
-            ).fetchone()
-            if dev is not None:
+        dev = self._conn.execute(
+            "SELECT 1 FROM devices WHERE license_key = ? AND hwid = ?", (key, hwid)
+        ).fetchone()
+        if dev is not None:
+            if dev_name_clean:
                 self._conn.execute(
                     "UPDATE devices SET last_seen = ?, device_name = ? WHERE license_key = ? AND hwid = ?",
-                    (now, device_name[:80], key, hwid),
+                    (now, dev_name_clean, key, hwid),
                 )
             else:
-                count = int(
-                    self._conn.execute(
-                        "SELECT COUNT(*) FROM devices WHERE license_key = ?", (key,)
-                    ).fetchone()[0]
-                )
-                max_devs = int(row["max_devices"])
-                if count >= max_devs:
-                    return (
-                        False,
-                        f"Достигнут лимит устройств ({max_devs}). Сбросьте привязку ПК в Telegram-боте.",
-                        None,
-                    )
                 self._conn.execute(
-                    "INSERT INTO devices (license_key, hwid, device_name, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)",
-                    (key, hwid, device_name[:80], now, now),
+                    "UPDATE devices SET last_seen = ? WHERE license_key = ? AND hwid = ?",
+                    (now, key, hwid),
                 )
-            return True, "OK", self.get_license(key)
+        else:
+            count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM devices WHERE license_key = ?", (key,)
+                ).fetchone()[0]
+            )
+            max_devs = int(row["max_devices"])
+            if count >= max_devs:
+                return (
+                    False,
+                    f"Достигнут лимит устройств ({max_devs}). Сбросьте привязку ПК в Telegram-боте.",
+                    None,
+                )
+            self._conn.execute(
+                "INSERT INTO devices (license_key, hwid, device_name, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)",
+                (key, hwid, dev_name_clean, now, now),
+            )
+        return True, "OK", self.get_license(key)
+
+    def activate_device(
+        self, license_key: str, hwid: str, device_name: str = ""
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        with self._lock, self._conn:
+            return self._activate_device_unlocked(license_key, hwid, device_name)
 
     def reset_devices(self, license_key: str, *, cooldown_sec: float = 0.0) -> tuple[bool, str]:
         key = license_key.strip().upper()
@@ -958,7 +1100,7 @@ class Database:
             if min_interval_sec > 0 and now_mono - last_req < min_interval_sec:
                 return False, "Слишком частые запросы. Подождите секунду.", None
 
-            ok, err, lic = self.activate_device(key, hwid)
+            ok, err, lic = self._activate_device_unlocked(key, hwid)
             if not ok or lic is None:
                 return False, err, None
 
@@ -969,10 +1111,16 @@ class Database:
                         "Закончились Ultra-запросы (Gemini 4 Carbon). Докупите пакет «10 Ultra» (390 ₽) или тариф Pro Ultra в @no_itmo_bot.",
                         lic,
                     )
-                self._conn.execute(
+                cur = self._conn.execute(
                     "UPDATE licenses SET ultra_credits_left = ultra_credits_left - 1 WHERE license_key = ? AND ultra_credits_left > 0",
                     (key,),
                 )
+                if cur.rowcount != 1:
+                    return (
+                        False,
+                        "Закончились Ultra-запросы (Gemini 4 Carbon). Докупите пакет «10 Ultra» (390 ₽) или тариф Pro Ultra в @no_itmo_bot.",
+                        lic,
+                    )
             elif mode == "pro":
                 if int(lic["pro_credits_left"]) <= 0:
                     return (
@@ -980,17 +1128,25 @@ class Database:
                         "Закончились Pro-запросы (Helium HIGH). Переключитесь на Fast или пополните тариф в @no_itmo_bot.",
                         lic,
                     )
-                self._conn.execute(
+                cur = self._conn.execute(
                     "UPDATE licenses SET pro_credits_left = pro_credits_left - 1 WHERE license_key = ? AND pro_credits_left > 0",
                     (key,),
                 )
+                if cur.rowcount != 1:
+                    return (
+                        False,
+                        "Закончились Pro-запросы (Helium HIGH). Переключитесь на Fast или пополните тариф в @no_itmo_bot.",
+                        lic,
+                    )
             else:
                 if int(lic["credits_left"]) <= 0:
                     return False, "Закончились Fast-запросы по тарифу. Пополните баланс в @no_itmo_bot.", lic
-                self._conn.execute(
+                cur = self._conn.execute(
                     "UPDATE licenses SET credits_left = credits_left - 1 WHERE license_key = ? AND credits_left > 0",
                     (key,),
                 )
+                if cur.rowcount != 1:
+                    return False, "Закончились Fast-запросы по тарифу. Пополните баланс в @no_itmo_bot.", lic
             self._rate_buckets[key] = now_mono
             return True, "OK", self.get_license(key)
 
@@ -1018,16 +1174,35 @@ class Database:
     # ------------------------------------------------------------------ payments
 
     def create_payment(
-        self, invoice_id: str, provider: str, tg_user_id: int, plan: str, amount: float, currency: str
+        self,
+        invoice_id: str,
+        provider: str,
+        tg_user_id: int,
+        plan: str,
+        amount: float,
+        currency: str,
+        *,
+        ref_bonus_used: int = 0,
+        paid_rub_equiv: int = 0,
     ) -> None:
         with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT OR IGNORE INTO payments
-                (invoice_id, provider, tg_user_id, plan, amount, currency, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                (invoice_id, provider, tg_user_id, plan, amount, currency, status, created_at, ref_bonus_used, paid_rub_equiv)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                 """,
-                (str(invoice_id), provider, int(tg_user_id), plan, float(amount), currency, time.time()),
+                (
+                    str(invoice_id),
+                    provider,
+                    int(tg_user_id),
+                    plan,
+                    float(amount),
+                    currency,
+                    time.time(),
+                    max(0, int(ref_bonus_used or 0)),
+                    max(0, int(paid_rub_equiv or 0)),
+                ),
             )
 
     def get_payment(self, invoice_id: str) -> dict[str, Any] | None:
@@ -1037,42 +1212,151 @@ class Database:
             ).fetchone()
             return dict(row) if row is not None else None
 
-    def complete_payment(self, invoice_id: str) -> dict[str, Any] | None:
-        """Идемпотентно подтвердить оплату и выдать/продлить ключ. Возвращает данные или None если уже обработано."""
+    @staticmethod
+    def _estimate_paid_rub(plan: str, amount: float, currency: str, stored_rub: int) -> int:
+        if stored_rub > 0:
+            return int(stored_rub)
+        cur = str(currency or "").strip().upper()
+        if cur == "RUB":
+            return max(0, int(round(float(amount))))
+        spec = PLANS.get(plan) or {}
+        base_rub = int(spec.get("price_rub", 0) or 0)
+        if base_rub <= 0:
+            return 0
+        if cur == "USDT" and float(spec.get("price_usdt", 0) or 0) > 0:
+            ratio = float(amount) / float(spec["price_usdt"])
+            return max(0, int(round(base_rub * ratio)))
+        if cur == "XTR" and int(spec.get("price_stars", 0) or 0) > 0:
+            ratio = float(amount) / float(spec["price_stars"])
+            return max(0, int(round(base_rub * ratio)))
+        return base_rub
+
+    def _complete_payment_unlocked(self, invoice_id: str) -> dict[str, Any] | None:
         inv = str(invoice_id)
-        with self._lock, self._conn:
-            row = self._conn.execute(
-                "SELECT * FROM payments WHERE invoice_id = ?", (inv,)
-            ).fetchone()
-            if row is None or row["status"] == "paid":
-                return None
-            lic = self.grant_plan_to_tg_user(int(row["tg_user_id"]), str(row["plan"]))
+        now = time.time()
+        row = self._conn.execute(
+            "SELECT * FROM payments WHERE invoice_id = ?", (inv,)
+        ).fetchone()
+        if row is None or row["status"] == "paid":
+            return None
+        uid_int = int(row["tg_user_id"])
+        plan_str = str(row["plan"])
+        prov_str = str(row["provider"])
+        amt_val = float(row["amount"])
+        cur_str = str(row["currency"])
+        ref_bonus_used = max(0, int(row["ref_bonus_used"] or 0))
+        paid_rub = self._estimate_paid_rub(plan_str, amt_val, cur_str, int(row["paid_rub_equiv"] or 0))
+
+        # Атомарно переводим платёж в 'paid' (защита от двойного зачисления при многопроцессном доступе)
+        cur_upd = self._conn.execute(
+            "UPDATE payments SET status = 'paid', paid_at = ?, paid_rub_equiv = ? WHERE invoice_id = ? AND status != 'paid'",
+            (now, paid_rub, inv),
+        )
+        if cur_upd.rowcount != 1:
+            return None
+
+        lic = self._grant_plan_unlocked(uid_int, plan_str)
+        self._conn.execute(
+            "UPDATE payments SET license_key = ? WHERE invoice_id = ?",
+            (lic["license_key"], inv),
+        )
+        # Если на аккаунте была активная промо-скидка для этого тарифа — помечаем использованной
+        disc = self._conn.execute(
+            "SELECT code, plan_code FROM user_discounts WHERE tg_user_id = ?",
+            (uid_int,),
+        ).fetchone()
+        if disc is not None and (not disc["plan_code"] or disc["plan_code"] == plan_str):
+            self._conn.execute("DELETE FROM user_discounts WHERE tg_user_id = ?", (uid_int,))
             self._conn.execute(
-                "UPDATE payments SET status = 'paid', license_key = ?, paid_at = ? WHERE invoice_id = ?",
-                (lic["license_key"], time.time(), inv),
+                "UPDATE promo_redemptions SET status = 'used' WHERE code = ? AND tg_user_id = ?",
+                (disc["code"], uid_int),
             )
-            # Если на аккаунте была активная промо-скидка для этого тарифа — помечаем использованной
-            uid_int = int(row["tg_user_id"])
-            plan_str = str(row["plan"])
-            disc = self._conn.execute(
-                "SELECT code, plan_code FROM user_discounts WHERE tg_user_id = ?",
+
+        # Списываем применённую бонусную реф.-скидку (если была использована в этом счёте)
+        if ref_bonus_used > 0 and prov_str != "ref_bonus" and uid_int > 0:
+            bal_row = self._conn.execute(
+                "SELECT bonus_rub FROM referral_balances WHERE tg_user_id = ?", (uid_int,)
+            ).fetchone()
+            avail = int(bal_row["bonus_rub"]) if bal_row is not None else 0
+            actual_deduct = min(avail, ref_bonus_used)
+            if actual_deduct > 0:
+                self._conn.execute(
+                    """
+                    UPDATE referral_balances
+                    SET bonus_rub = bonus_rub - ?, total_spent_rub = total_spent_rub + ?, updated_at = ?
+                    WHERE tg_user_id = ?
+                    """,
+                    (actual_deduct, actual_deduct, now, uid_int),
+                )
+
+        # Рефералка: гасим приветственную -10% другу на 1-й оплате и начисляем +10% от покупки пригласившему!
+        referral_reward: dict[str, Any] | None = None
+        if uid_int > 0 and plan_str != "trial":
+            ref_row = self._conn.execute(
+                "SELECT referrer_tg_id, welcome_used FROM referrals WHERE referred_tg_id = ?",
                 (uid_int,),
             ).fetchone()
-            if disc is not None and (not disc["plan_code"] or disc["plan_code"] == plan_str):
-                self._conn.execute("DELETE FROM user_discounts WHERE tg_user_id = ?", (uid_int,))
-                self._conn.execute(
-                    "UPDATE promo_redemptions SET status = 'used' WHERE code = ? AND tg_user_id = ?",
-                    (disc["code"], uid_int),
-                )
-            return {
-                "invoice_id": inv,
-                "provider": str(row["provider"]),
-                "tg_user_id": int(row["tg_user_id"]),
-                "plan": str(row["plan"]),
-                "amount": float(row["amount"]),
-                "currency": str(row["currency"]),
-                "license": lic,
-            }
+            if ref_row is not None:
+                referrer_id = int(ref_row["referrer_tg_id"])
+                if int(ref_row["welcome_used"] or 0) == 0:
+                    self._conn.execute(
+                        "UPDATE referrals SET welcome_used = 1 WHERE referred_tg_id = ?",
+                        (uid_int,),
+                    )
+                if referrer_id > 0 and referrer_id != uid_int and prov_str != "ref_bonus" and paid_rub > 0:
+                    reward_rub = max(1, int(round(paid_rub * (REFERRAL_INVITER_REWARD_PCT / 100.0))))
+                    cur_ins = self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO referral_rewards
+                        (invoice_id, referrer_tg_id, referred_tg_id, plan, purchase_rub, bonus_rub, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (inv, referrer_id, uid_int, plan_str, paid_rub, reward_rub, now),
+                    )
+                    if cur_ins.rowcount == 1:
+                        self._conn.execute(
+                            """
+                            INSERT INTO referral_balances
+                            (tg_user_id, bonus_rub, total_earned_rub, total_spent_rub, paid_referrals_count, updated_at)
+                            VALUES (?, ?, ?, 0, 1, ?)
+                            ON CONFLICT(tg_user_id) DO UPDATE SET
+                                bonus_rub = bonus_rub + excluded.bonus_rub,
+                                total_earned_rub = total_earned_rub + excluded.total_earned_rub,
+                                paid_referrals_count = paid_referrals_count + 1,
+                                updated_at = excluded.updated_at
+                            """,
+                            (referrer_id, reward_rub, reward_rub, now),
+                        )
+                        new_bal_row = self._conn.execute(
+                            "SELECT bonus_rub FROM referral_balances WHERE tg_user_id = ?",
+                            (referrer_id,),
+                        ).fetchone()
+                        referral_reward = {
+                            "referrer_tg_id": referrer_id,
+                            "referred_tg_id": uid_int,
+                            "plan": plan_str,
+                            "plan_title": PLANS.get(plan_str, {}).get("title", plan_str),
+                            "purchase_rub": paid_rub,
+                            "bonus_rub": reward_rub,
+                            "new_balance_rub": int(new_bal_row["bonus_rub"]) if new_bal_row else reward_rub,
+                        }
+
+        return {
+            "invoice_id": inv,
+            "provider": prov_str,
+            "tg_user_id": uid_int,
+            "plan": plan_str,
+            "amount": amt_val,
+            "currency": cur_str,
+            "paid_rub_equiv": paid_rub,
+            "license": lic,
+            "referral_reward": referral_reward,
+        }
+
+    def complete_payment(self, invoice_id: str) -> dict[str, Any] | None:
+        """Идемпотентно подтвердить оплату, выдать ключ, списать скидки и начислить реф. 10% пригласившему."""
+        with self._lock, self._conn:
+            return self._complete_payment_unlocked(invoice_id)
 
     # ------------------------------------------------------------------ key-value app settings
 
@@ -1213,10 +1497,15 @@ class Database:
                 spec = PLANS.get(p_code)
                 if not spec:
                     return False, "Тариф промокода больше не доступен.", None
-                lic = self.grant_plan_to_tg_user(uid, p_code)
-                self._conn.execute(
-                    "UPDATE promo_codes SET uses_count = uses_count + 1 WHERE code = ?", (c,)
+                if self._is_user_banned_unlocked(uid):
+                    return False, "Аккаунт заблокирован. Обратитесь в поддержку.", None
+                cur_u = self._conn.execute(
+                    "UPDATE promo_codes SET uses_count = uses_count + 1 WHERE code = ? AND active = 1 AND (max_uses <= 0 OR uses_count < max_uses)",
+                    (c,),
                 )
+                if cur_u.rowcount != 1:
+                    return False, "Лимит активаций этого промокода исчерпан.", None
+                lic = self._grant_plan_unlocked(uid, p_code)
                 self._conn.execute(
                     "INSERT INTO promo_redemptions (code, tg_user_id, status, applied_at) VALUES (?, ?, 'applied', ?)",
                     (c, uid, now),
@@ -1228,9 +1517,12 @@ class Database:
                 )
 
             if kind == "discount":
-                self._conn.execute(
-                    "UPDATE promo_codes SET uses_count = uses_count + 1 WHERE code = ?", (c,)
+                cur_u = self._conn.execute(
+                    "UPDATE promo_codes SET uses_count = uses_count + 1 WHERE code = ? AND active = 1 AND (max_uses <= 0 OR uses_count < max_uses)",
+                    (c,),
                 )
+                if cur_u.rowcount != 1:
+                    return False, "Лимит активаций этого промокода исчерпан.", None
                 self._conn.execute(
                     "INSERT INTO promo_redemptions (code, tg_user_id, status, applied_at) VALUES (?, ?, 'pending', ?)",
                     (c, uid, now),
@@ -1259,6 +1551,155 @@ class Database:
                 )
 
             return False, "Неизвестный тип промокода.", None
+
+    # ------------------------------------------------------------------ referral system (10% invitee + 10% inviter)
+
+    def bind_referral(self, referred_tg_id: int, referrer_tg_id: int) -> tuple[bool, str]:
+        """Привязать приглашённого пользователя к пригласившему и выдать скидку -10% на первую покупку."""
+        uid = int(referred_tg_id or 0)
+        ref = int(referrer_tg_id or 0)
+        if uid <= 0 or ref <= 0:
+            return False, "Некорректная реферальная ссылка."
+        if uid == ref:
+            return False, "Нельзя пригласить самого себя."
+        now = time.time()
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT referrer_tg_id FROM referrals WHERE referred_tg_id = ?", (uid,)
+            ).fetchone()
+            if existing is not None:
+                return False, "Реферальная привязка уже выполнена ранее."
+            # Защита от цикличной рефералки (A пригласил B, а B пытается пригласить A)
+            reverse = self._conn.execute(
+                "SELECT referrer_tg_id FROM referrals WHERE referred_tg_id = ? AND referrer_tg_id = ?",
+                (ref, uid),
+            ).fetchone()
+            if reverse is not None:
+                return False, "Взаимное приглашение недоступно."
+            # Существующие покупатели не могут привязаться задним числом
+            already_paid = self._conn.execute(
+                "SELECT 1 FROM payments WHERE tg_user_id = ? AND status = 'paid' LIMIT 1",
+                (uid,),
+            ).fetchone()
+            if already_paid is not None:
+                return False, "Реферальная скидка -10% действует только для новых покупателей."
+            self._conn.execute(
+                "INSERT INTO referrals (referred_tg_id, referrer_tg_id, welcome_used, created_at) VALUES (?, ?, 0, ?)",
+                (uid, ref, now),
+            )
+            return True, f"Скидка -{REFERRAL_INVITEE_DISCOUNT_PCT}% от друга активирована на первую покупку!"
+
+    def get_referral_stats(self, tg_user_id: int, *, bot_username: str = "no_itmo_bot") -> dict[str, Any]:
+        """Статистика реферальной программы и персональная ссылка пользователя."""
+        uid = int(tg_user_id or 0)
+        bot_u = str(bot_username or "no_itmo_bot").strip().lstrip("@")
+        with self._lock:
+            invited_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM referrals WHERE referrer_tg_id = ?", (uid,)
+                ).fetchone()[0]
+            )
+            bal = self._conn.execute(
+                "SELECT bonus_rub, total_earned_rub, total_spent_rub, paid_referrals_count FROM referral_balances WHERE tg_user_id = ?",
+                (uid,),
+            ).fetchone()
+            me_ref = self._conn.execute(
+                "SELECT referrer_tg_id, welcome_used FROM referrals WHERE referred_tg_id = ?",
+                (uid,),
+            ).fetchone()
+        has_welcome = bool(me_ref is not None and int(me_ref["welcome_used"] or 0) == 0)
+        return {
+            "link": f"https://t.me/{bot_u}?start=ref_{uid}",
+            "code": f"ref_{uid}",
+            "invitee_pct": REFERRAL_INVITEE_DISCOUNT_PCT,
+            "inviter_pct": REFERRAL_INVITER_REWARD_PCT,
+            "invited_count": invited_cnt,
+            "paid_referrals_count": int(bal["paid_referrals_count"]) if bal else 0,
+            "bonus_rub": int(bal["bonus_rub"]) if bal else 0,
+            "total_earned_rub": int(bal["total_earned_rub"]) if bal else 0,
+            "total_spent_rub": int(bal["total_spent_rub"]) if bal else 0,
+            "has_welcome_discount": has_welcome,
+            "welcome_pct": REFERRAL_INVITEE_DISCOUNT_PCT if has_welcome else 0,
+            "referrer_tg_id": int(me_ref["referrer_tg_id"]) if me_ref is not None else None,
+        }
+
+    def get_user_pricing_context(self, tg_user_id: int) -> dict[str, Any]:
+        """Единый контекст всех скидок пользователя (промокод + приветственная -10% + накопленный реф.-баланс в ₽)."""
+        uid = int(tg_user_id or 0)
+        disc = self.get_user_discount(uid)
+        with self._lock:
+            bal = self._conn.execute(
+                "SELECT bonus_rub FROM referral_balances WHERE tg_user_id = ?", (uid,)
+            ).fetchone()
+            me_ref = self._conn.execute(
+                "SELECT welcome_used FROM referrals WHERE referred_tg_id = ?", (uid,)
+            ).fetchone()
+        return {
+            "discount": disc,
+            "ref_welcome_pct": REFERRAL_INVITEE_DISCOUNT_PCT if (me_ref is not None and int(me_ref["welcome_used"] or 0) == 0) else 0,
+            "ref_bonus_rub": max(0, int(bal["bonus_rub"])) if bal is not None else 0,
+        }
+
+    def price_plan_for_user(self, tg_user_id: int, plan_code: str) -> dict[str, Any]:
+        """Посчитать итоговую цену конкретного тарифа для пользователя с учётом всех его скидок."""
+        spec = PLANS[plan_code]
+        ctx = self.get_user_pricing_context(tg_user_id)
+        return apply_discount_to_plan(
+            plan_code,
+            spec,
+            ctx["discount"],
+            ref_welcome_pct=ctx["ref_welcome_pct"],
+            ref_bonus_rub=ctx["ref_bonus_rub"],
+        )
+
+    def redeem_plan_with_referral_bonus(
+        self, tg_user_id: int, plan_code: str
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Атомарно оплатить тариф 100% за счёт накопленной реферальной скидки (0 ₽ к доплате)."""
+        uid = int(tg_user_id or 0)
+        if uid <= 0 or plan_code not in PLANS or plan_code == "trial":
+            return False, "Тариф не найден.", None
+        now = time.time()
+        with self._lock, self._conn:
+            eff = self.price_plan_for_user(uid, plan_code)
+            if not eff["free_by_ref_bonus"]:
+                return False, "Накопленной реферальной скидки пока недостаточно для 100% оплаты этого тарифа.", None
+            need_rub = int(eff["ref_bonus_applied_rub"])
+            bal_row = self._conn.execute(
+                "SELECT bonus_rub FROM referral_balances WHERE tg_user_id = ?", (uid,)
+            ).fetchone()
+            avail = int(bal_row["bonus_rub"]) if bal_row is not None else 0
+            if avail < need_rub:
+                return False, "Недостаточно бонусной скидки на балансе.", None
+            if self._is_user_banned_unlocked(uid):
+                return False, "Аккаунт заблокирован. Обратитесь в поддержку.", None
+            cur_bal = self._conn.execute(
+                """
+                UPDATE referral_balances
+                SET bonus_rub = bonus_rub - ?, total_spent_rub = total_spent_rub + ?, updated_at = ?
+                WHERE tg_user_id = ? AND bonus_rub >= ?
+                """,
+                (need_rub, need_rub, now, uid, need_rub),
+            )
+            if cur_bal.rowcount != 1:
+                return False, "Недостаточно бонусной скидки на балансе.", None
+            inv_id = f"refbonus-{uid}-{plan_code}-{secrets.token_hex(4)}"
+            self._conn.execute(
+                """
+                INSERT INTO payments
+                (invoice_id, provider, tg_user_id, plan, amount, currency, status, created_at, ref_bonus_used, paid_rub_equiv)
+                VALUES (?, 'ref_bonus', ?, ?, 0.0, 'RUB', 'pending', ?, ?, 0)
+                """,
+                (inv_id, uid, plan_code, now, need_rub),
+            )
+            completed = self._complete_payment_unlocked(inv_id)
+            if not completed:
+                return False, "Не удалось активировать тариф бонусной скидкой.", None
+            return (
+                True,
+                f"Тариф «{PLANS[plan_code]['title']}» оплачен реферальной скидкой (-{need_rub} ₽)!",
+                completed,
+            )
 
     # ------------------------------------------------------------------ support tickets
 

@@ -203,9 +203,16 @@ def format_combo(modifiers: int, vk: int) -> str:
 def parse_hotkey(combo: str) -> tuple[int, int]:
     if not isinstance(combo, str) or not combo.strip():
         raise ValueError("пустая комбинация")
-    raw = combo.strip()
-    # Поддержка самой клавиши "+" как Num+ или одиночной клавиши
-    tokens = [p.strip().lower() for p in raw.replace(" ", "").split("+") if p.strip()]
+    raw = combo.strip().replace(" ", "")
+    # Защищаем «Num+» перед разбиением по «+», чтобы «Num+» / «Ctrl+Num+» не превращались в «num»!
+    low_raw = raw.lower()
+    if low_raw == "num+" or low_raw.endswith("+num+"):
+        raw = raw[:-4] + "__NUMPLUS__"
+    tokens = [
+        ("num+" if p == "__numplus__" else p)
+        for p in (part.strip().lower() for part in raw.split("+"))
+        if p
+    ]
     modifiers = 0
     key: str | None = None
     for part in tokens:

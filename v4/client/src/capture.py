@@ -18,6 +18,11 @@ from PIL import Image, ImageChops, ImageStat
 
 from .winapi import IS_WINDOWS, get_active_window_rect, virtual_screen_bounds
 
+
+class ScreenCapturePermissionError(RuntimeError):
+    """Исключение при отсутствии системного разрешения на запись экрана (macOS Screen Recording TCC)."""
+
+
 SIGNATURE_SIZE = (96, 54)
 _MONITOR_CACHE_TTL = 2.0
 
@@ -203,15 +208,15 @@ def prepare_capture(
     image: Image.Image,
     bounds: tuple[int, int, int, int],
     *,
-    max_side: int = 1536,
-    quality: int = 85,
+    max_side: int = 1920,
+    quality: int = 90,
 ) -> PreparedCapture:
     """Подготовить чёткий JPEG (4:4:4) для vision-модели: формулы, индексы и код без мыла."""
     img = image if image.mode == "RGB" else image.convert("RGB")
     resized = img
     if max(img.size) > max_side:
         resized = img.copy()
-        resized.thumbnail((max_side, max_side), Image.Resampling.HAMMING)
+        resized.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     # subsampling=0 (4:4:4) критически важен для мелких цветных формул, индексов и подсветки кода.
     resized.save(buf, format="JPEG", quality=int(quality), subsampling=0, optimize=False)

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -179,6 +180,7 @@ class TreasuryEngine:
         self.db = db
         self.gateways = gateways or PaymentGateways.from_env()
         self.router = router
+        self._split_lock = asyncio.Lock()
 
     def _cfg(self) -> dict[str, Any]:
         return {
@@ -250,80 +252,82 @@ class TreasuryEngine:
 
     async def run_pending_splits(self, *, force: bool = False) -> list[str]:
         """Выполнить отложенные автовыплаты (CrystalPay API / CryptoBot transfer / Base Smart Contract)."""
-        c = self._cfg()
-        min_usd = 0.5 if force else c["min_payout_usd"]
-        actions: list[str] = []
+        async with self._split_lock:
+            c = self._cfg()
+            min_usd = 0.5 if force else c["min_payout_usd"]
+            actions: list[str] = []
 
-        # 1. CrystalPay программный автовывод в USDT на 2 кошелька (API-резерв + личный)
-        if c["crystalpay_auto_payout"] and self.gateways.crystalpay.can_payout:
-            for bucket, wallet in (("api", c["api_reserve_wallet"]), ("owner", c["owner_wallet"])):
-                if not wallet:
-                    continue
-                pending_ids, pending_usd = self.db.get_pending_treasury_bucket(bucket, provider="crystalpay")
-                if pending_usd >= min_usd and pending_ids:
+            # 1. CrystalPay программный автовывод в USDT на 2 кошелька (API-резерв + личный)
+            if c["crystalpay_auto_payout"] and self.gateways.crystalpay.can_payout:
+                for bucket, wallet in (("api", c["api_reserve_wallet"]), ("owner", c["owner_wallet"])):
+                    if not wallet:
+                        continue
+                    pending_ids, pending_usd = self.db.get_pending_treasury_bucket(bucket, provider="crystalpay")
+                    if pending_usd >= min_usd and pending_ids:
+                        try:
+                            res = await self.gateways.crystalpay.create_and_submit_payoff(
+                                pending_usd,
+                                wallet,
+                                method=c["crystalpay_method"],
+                            )
+                            ref = f"crystalpay:{res['payoff_id']}"
+                            self.db.mark_treasury_bucket_sent(pending_ids, bucket, ref)
+                            actions.append(f"CrystalPay {bucket}: ${pending_usd:.2f} -> {wallet[:10]}... ({res['payoff_id']})")
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("Автовывод CrystalPay (%s) не выполнен: %s", bucket, exc)
+                            actions.append(f"CrystalPay {bucket} ошибка: {exc}")
+
+            # 2. CryptoBot мгновенный 0% сплит на 2 Telegram ID (резерв API + владелец)
+            if c["cryptobot_auto_split"] and self.gateways.cryptobot.enabled:
+                for bucket, tg_dest in (("api", c["cryptobot_api_tg_id"]), ("owner", c["cryptobot_owner_tg_id"])):
+                    if tg_dest <= 0:
+                        continue
+                    pending_ids, pending_usd = self.db.get_pending_treasury_bucket(bucket, provider="cryptobot")
+                    if pending_usd >= min_usd and pending_ids:
+                        try:
+                            # Детерминированный spend_id по набору pending_ids гарантирует идемпотентность в CryptoBot
+                            spend_id = f"noitmo-{bucket}-{pending_ids[0]}-{pending_ids[-1]}-{len(pending_ids)}"
+                            res = await self.gateways.cryptobot.transfer(
+                                tg_dest,
+                                pending_usd,
+                                asset="USDT",
+                                spend_id=spend_id,
+                                comment=f"NO ITMO v4 auto-split ({bucket})",
+                            )
+                            ref = f"cryptobot:{res.get('transfer_id') or spend_id}"
+                            self.db.mark_treasury_bucket_sent(pending_ids, bucket, ref)
+                            actions.append(f"CryptoBot {bucket}: ${pending_usd:.2f} -> TG {tg_dest}")
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("Автосплит CryptoBot (%s) не выполнен: %s", bucket, exc)
+                            actions.append(f"CryptoBot {bucket} ошибка: {exc}")
+
+            # 3. On-chain триггер смарт-контракта NoItmoSplitter.sol (Base USDC -> 20% API / 80% Owner)
+            if c["splitter_contract"] and c["splitter_rpc"]:
+                bal = await fetch_erc20_balance(
+                    c["splitter_rpc"],
+                    c["splitter_token"],
+                    c["splitter_contract"],
+                    decimals=c["splitter_decimals"],
+                )
+                if bal is not None and bal >= min_usd and c["splitter_pk"]:
                     try:
-                        res = await self.gateways.crystalpay.create_and_submit_payoff(
-                            pending_usd,
-                            wallet,
-                            method=c["crystalpay_method"],
+                        tx_hash = await call_splitter_distribute_onchain(
+                            rpc_url=c["splitter_rpc"],
+                            contract_address=c["splitter_contract"],
+                            private_key=c["splitter_pk"],
+                            chain_id=c["splitter_chain_id"],
                         )
-                        ref = f"crystalpay:{res['payoff_id']}"
-                        self.db.mark_treasury_bucket_sent(pending_ids, bucket, ref)
-                        actions.append(f"CrystalPay {bucket}: ${pending_usd:.2f} -> {wallet[:10]}... ({res['payoff_id']})")
+                        # Отмечаем pending-записи Platega/on-chain как распределённые контрактом
+                        for bucket in ("api", "owner"):
+                            p_ids, _ = self.db.get_pending_treasury_bucket(bucket, provider="platega")
+                            if p_ids:
+                                self.db.mark_treasury_bucket_sent(p_ids, bucket, f"base:{tx_hash}")
+                        actions.append(f"NoItmoSplitter.distribute() on-chain: ${bal:.2f} USDC (tx {tx_hash[:12]}...)")
                     except Exception as exc:  # noqa: BLE001
-                        log.warning("Автовывод CrystalPay (%s) не выполнен: %s", bucket, exc)
-                        actions.append(f"CrystalPay {bucket} ошибка: {exc}")
+                        log.warning("Ошибка вызова NoItmoSplitter.distribute(): %s", exc)
+                        actions.append(f"Splitter on-chain ошибка: {exc}")
 
-        # 2. CryptoBot мгновенный 0% сплит на 2 Telegram ID (резерв API + владелец)
-        if c["cryptobot_auto_split"] and self.gateways.cryptobot.enabled:
-            for bucket, tg_dest in (("api", c["cryptobot_api_tg_id"]), ("owner", c["cryptobot_owner_tg_id"])):
-                if tg_dest <= 0:
-                    continue
-                pending_ids, pending_usd = self.db.get_pending_treasury_bucket(bucket, provider="cryptobot")
-                if pending_usd >= min_usd and pending_ids:
-                    try:
-                        spend_id = f"noitmo-{bucket}-{int(time.time())}"
-                        res = await self.gateways.cryptobot.transfer(
-                            tg_dest,
-                            pending_usd,
-                            asset="USDT",
-                            spend_id=spend_id,
-                            comment=f"NO ITMO v4 auto-split ({bucket})",
-                        )
-                        ref = f"cryptobot:{res.get('transfer_id') or spend_id}"
-                        self.db.mark_treasury_bucket_sent(pending_ids, bucket, ref)
-                        actions.append(f"CryptoBot {bucket}: ${pending_usd:.2f} -> TG {tg_dest}")
-                    except Exception as exc:  # noqa: BLE001
-                        log.warning("Автосплит CryptoBot (%s) не выполнен: %s", bucket, exc)
-                        actions.append(f"CryptoBot {bucket} ошибка: {exc}")
-
-        # 3. On-chain триггер смарт-контракта NoItmoSplitter.sol (Base USDC -> 20% API / 80% Owner)
-        if c["splitter_contract"] and c["splitter_rpc"]:
-            bal = await fetch_erc20_balance(
-                c["splitter_rpc"],
-                c["splitter_contract"],
-                c["splitter_contract"],
-                decimals=c["splitter_decimals"],
-            )
-            if bal is not None and bal >= min_usd and c["splitter_pk"]:
-                try:
-                    tx_hash = await call_splitter_distribute_onchain(
-                        rpc_url=c["splitter_rpc"],
-                        contract_address=c["splitter_contract"],
-                        private_key=c["splitter_pk"],
-                        chain_id=c["splitter_chain_id"],
-                    )
-                    # Отмечаем pending-записи Platega/on-chain как распределённые контрактом
-                    for bucket in ("api", "owner"):
-                        p_ids, _ = self.db.get_pending_treasury_bucket(bucket, provider="platega")
-                        if p_ids:
-                            self.db.mark_treasury_bucket_sent(p_ids, bucket, f"base:{tx_hash}")
-                    actions.append(f"NoItmoSplitter.distribute() on-chain: ${bal:.2f} USDC (tx {tx_hash[:12]}...)")
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Ошибка вызова NoItmoSplitter.distribute(): %s", exc)
-                    actions.append(f"Splitter on-chain ошибка: {exc}")
-
-        return actions
+            return actions
 
     async def get_status_snapshot(self) -> dict[str, Any]:
         c = self._cfg()
@@ -332,7 +336,7 @@ class TreasuryEngine:
         splitter_usdc = (
             await fetch_erc20_balance(
                 c["splitter_rpc"],
-                c["splitter_contract"],
+                c["splitter_token"],
                 c["splitter_contract"],
                 decimals=c["splitter_decimals"],
             )

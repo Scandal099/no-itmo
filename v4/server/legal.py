@@ -51,6 +51,7 @@ def _page_shell(title: str, active: str, body_html: str, cfg: dict[str, str]) ->
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(title)} — NO ITMO</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23050505'/%3E%3Crect x='2' y='2' width='28' height='28' fill='none' stroke='%23f5f5f5' stroke-width='2'/%3E%3Cpath d='M8 22V10h3l5 7v-7h3v12h-3l-5-7v7H8zm14-12h2v12h-2V10z' fill='%23f5f5f5'/%3E%3C/svg%3E">
   <style>
     :root {{
       --bg: #050505;
@@ -58,8 +59,8 @@ def _page_shell(title: str, active: str, body_html: str, cfg: dict[str, str]) ->
       --border: #2a2a2a;
       --border-strong: #f5f5f5;
       --ink: #f5f5f5;
-      --muted: #a6a6a6;
-      --dim: #767676;
+      --muted: #b0b0b0;
+      --dim: #9a9a9a;
     }}
     * {{ box-sizing: border-box; }}
     html, body {{
@@ -289,6 +290,29 @@ def _page_shell(title: str, active: str, body_html: str, cfg: dict[str, str]) ->
       padding: 12px 14px;
       font-size: 13.5px;
       line-height: 1.5;
+    }}
+    .modal-input-wrap {{
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }}
+    .modal-input-label {{
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--muted);
+    }}
+    .modal-input {{
+      width: 100%;
+      padding: 10px 12px;
+      background: #080808;
+      border: 1px solid var(--border);
+      color: var(--ink);
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 13.5px;
+      outline: none;
+    }}
+    .modal-input:focus {{
+      border-color: var(--border-strong);
     }}
     .modal-legal-note {{
       font-size: 12px;
@@ -578,6 +602,10 @@ def render_tariffs_html(cfg: dict[str, str] | None = None) -> str:
               <span class="plan-meta">QR-код или переход в мобильное приложение банка</span>
             </div>
           </div>
+          <div class="modal-input-wrap">
+            <label class="modal-input-label" for="chk-tg-user">Telegram @username (для автовыдачи доступа в @{html.escape(c['bot_username'])})</label>
+            <input type="text" id="chk-tg-user" class="modal-input" placeholder="@username" autocomplete="off">
+          </div>
           <div id="chk-stub" class="stub-alert" hidden></div>
           <button type="button" class="btn btn-block" id="chk-pay-btn">Оплатить через СБП</button>
           <div class="modal-legal-note">
@@ -596,6 +624,7 @@ def render_tariffs_html(cfg: dict[str, str] | None = None) -> str:
           var payBtn = document.getElementById("chk-pay-btn");
           var stubEl = document.getElementById("chk-stub");
           var closeBtn = document.getElementById("chk-close");
+          var tgUserEl = document.getElementById("chk-tg-user");
           var currentPlan = "";
           var currentPrice = 0;
 
@@ -627,10 +656,11 @@ def render_tariffs_html(cfg: dict[str, str] | None = None) -> str:
               payBtn.disabled = true;
               payBtn.textContent = "Подготовка оплаты СБП…";
               try {{
+                var tgU = tgUserEl ? (tgUserEl.value || "").trim() : "";
                 var resp = await fetch("/v1/checkout/sbp", {{
                   method: "POST",
                   headers: {{ "Content-Type": "application/json" }},
-                  body: JSON.stringify({{ plan: currentPlan }})
+                  body: JSON.stringify({{ plan: currentPlan, tg_username: tgU }})
                 }});
                 var data = await resp.json();
                 if (!resp.ok) throw new Error(data.detail || "Ошибка оформления заказа");

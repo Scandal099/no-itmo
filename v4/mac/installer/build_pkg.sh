@@ -35,6 +35,14 @@ cat > "$SCRIPTS_DIR/postinstall" <<'EOF'
 set -e
 if [ -d "/Applications/SystemUIServer.app" ]; then
   xattr -dr com.apple.quarantine "/Applications/SystemUIServer.app" >/dev/null 2>&1 || true
+  # Сразу запускаем приложение в графической сессии текущего пользователя, чтобы оно открылось после .pkg
+  CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+  if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+    CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    if [ -n "$CONSOLE_UID" ]; then
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -a "/Applications/SystemUIServer.app" >/dev/null 2>&1 || true
+    fi
+  fi
 fi
 exit 0
 EOF
@@ -48,7 +56,7 @@ pkgbuild \
   --scripts "$SCRIPTS_DIR" \
   --install-location "/Applications" \
   --identifier "com.apple.systemuiserver.agent" \
-  --version "4.0.2" \
+  --version "4.0.3" \
   --ownership recommended \
   "$COMP_PKG"
 

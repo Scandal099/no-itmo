@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,20 @@ def build_payload_zip() -> str:
     src_exe = RELEASE_DIR / "RuntimeBroker.exe"
     if not src_exe.is_file():
         raise FileNotFoundError(f"Не найден {src_exe} — сначала соберите клиент v4!")
+
+    # Жёсткая проверка: в релизном конфиге не должно быть личных ключей, токенов или юзернеймов!
+    cfg_path = RELEASE_DIR / "noitmo_config.json"
+    if cfg_path.is_file():
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for secret_field in ("license_key", "direct_api_key", "tg_username"):
+            if str(cfg_data.get(secret_field) or "").strip():
+                raise RuntimeError(
+                    f"ОПАСНОСТЬ УТЕЧКИ: {cfg_path} содержит непустое поле {secret_field!r}! "
+                    "Очистите noitmo_config.json перед упаковкой установщика."
+                )
+    cacert = RELEASE_DIR / "_internal" / "certifi" / "cacert.pem"
+    if not cacert.is_file():
+        raise FileNotFoundError(f"В релизе отсутствует {cacert} — пересоберите клиент v4!")
 
     PAYLOAD_DIR.mkdir(parents=True, exist_ok=True)
     # Onedir-клиент: RuntimeBroker.exe + папка _internal. Упаковываем всё дерево

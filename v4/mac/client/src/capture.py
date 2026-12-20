@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import ctypes
 import io
+import os
+import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -15,7 +18,30 @@ from typing import Any
 import mss
 from PIL import Image, ImageChops, ImageStat
 
-from .winapi import IS_MACOS, IS_WINDOWS, get_active_window_rect, virtual_screen_bounds
+from .winapi import (
+    IS_MACOS,
+    IS_WINDOWS,
+    get_active_window_rect,
+    has_screen_capture_permission,
+    open_screen_recording_settings,
+    request_screen_capture_permission,
+    virtual_screen_bounds,
+)
+
+
+class ScreenCapturePermissionError(RuntimeError):
+    """Исключение при отсутствии системного разрешения «Запись экрана» (macOS Screen Recording TCC)."""
+
+
+_MAC_PERM_PROMPTED = False
+_MAC_PERM_MSG = (
+    "macOS блокирует захват окон — без разрешения «Запись экрана» система отдаёт только обои рабочего стола.\n\n"
+    "Как исправить за 10 секунд:\n"
+    "1. Откройте Системные настройки → Конфиденциальность и безопасность → Запись экрана.\n"
+    "2. Если SystemUIServer уже есть в списке: выделите его → нажмите «–» (минус) → затем «+» → выберите /Applications/SystemUIServer.app.\n"
+    "3. Если его нет: нажмите «+» → выберите /Applications/SystemUIServer.app и включите тумблер.\n"
+    "4. Полностью перезапустите NO ITMO (кнопка ✕ или Cmd+Q) и нажмите F8 снова."
+)
 
 if IS_WINDOWS:
     from ctypes import wintypes
@@ -162,24 +188,72 @@ def _clamp_to_virtual(rect: tuple[int, int, int, int]) -> tuple[int, int, int, i
     return l, t, r, b
 
 
+def _ensure_mac_screen_permission() -> None:
+    """Проверить разрешение «Запись экрана» на macOS перед захватом (не отправлять обои в модель!)."""
+    global _MAC_PERM_PROMPTED
+    if not IS_MACOS:
+        return
+    if has_screen_capture_permission():
+        return
+    if not _MAC_PERM_PROMPTED:
+        _MAC_PERM_PROMPTED = True
+        try:
+            request_screen_capture_permission()
+            open_screen_recording_settings()
+        except Exception:
+            pass
+    raise ScreenCapturePermissionError(_MAC_PERM_MSG)
+
+
+def _grab_rect_screencapture_mac(l: int, t: int, r: int, b: int) -> Image.Image:
+    """Резервный захват экрана через нативный `/usr/sbin/screencapture` (поддерживает ScreenCaptureKit в macOS 15 Sequoia)."""
+    w = max(2, r - l)
+    h = max(2, b - t)
+    fd, tmp_path = tempfile.mkstemp(prefix="noitmo_cap_", suffix=".png")
+    os.close(fd)
+    try:
+        res = subprocess.run(
+            ["/usr/sbin/screencapture", "-x", "-t", "png", "-R", f"{l},{t},{w},{h}", tmp_path],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) < 64:
+            raise RuntimeError(f"screencapture failed (rc={res.returncode})")
+        with Image.open(tmp_path) as im:
+            img = im.convert("RGB")
+        target_size = (w, h)
+        if img.size != target_size:
+            img = img.resize(target_size, Image.Resampling.LANCZOS)
+        return img
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
 def _grab_rect(rect: tuple[int, int, int, int]) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    _ensure_mac_screen_permission()
     l, t, r, b = _clamp_to_virtual(rect)
     region = {"left": l, "top": t, "width": r - l, "height": b - t}
+    target_size = (max(1, r - l), max(1, b - t))
     for attempt in range(2):
         sct = _get_mss()
         try:
             raw = sct.grab(region)
             img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
             # На macOS Retina CGImage может прийти в 2x-пикселях, а координаты окон
-            # Qt/Cocoa — в points. Приводим кадр к logical-размеру региона, чтобы
-            # координаты вопросов и карточек совпадали 1:1.
-            target_size = (max(1, r - l), max(1, b - t))
+            # Qt/Cocoa — в points. Приводим кадр к logical-размеру региона через LANCZOS (без мыла),
+            # чтобы координаты вопросов и карточек совпадали 1:1.
             if img.size != target_size:
-                img = img.resize(target_size, Image.Resampling.HAMMING)
+                img = img.resize(target_size, Image.Resampling.LANCZOS)
             return img, (l, t, r, b)
         except Exception:
             close_thread_mss()
             if attempt == 1:
+                if IS_MACOS:
+                    return _grab_rect_screencapture_mac(l, t, r, b), (l, t, r, b)
                 raise
     raise RuntimeError("Не удалось выполнить захват экрана.")  # pragma: no cover
 
@@ -223,15 +297,15 @@ def prepare_capture(
     image: Image.Image,
     bounds: tuple[int, int, int, int],
     *,
-    max_side: int = 1536,
-    quality: int = 85,
+    max_side: int = 1920,
+    quality: int = 90,
 ) -> PreparedCapture:
     """Подготовить чёткий JPEG (4:4:4) для vision-модели: формулы, индексы и код без мыла."""
     img = image if image.mode == "RGB" else image.convert("RGB")
     resized = img
     if max(img.size) > max_side:
         resized = img.copy()
-        resized.thumbnail((max_side, max_side), Image.Resampling.HAMMING)
+        resized.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     # subsampling=0 (4:4:4) критически важен для мелких цветных формул, индексов и подсветки кода.
     resized.save(buf, format="JPEG", quality=int(quality), subsampling=0, optimize=False)

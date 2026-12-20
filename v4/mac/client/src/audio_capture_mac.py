@@ -69,7 +69,8 @@ class MacAudioStream:
 
     def snapshot_recent(self) -> tuple[np.ndarray, int, float]:
         with self._lock:
-            snap = self._ring.copy()
+            # Разворачиваем кольцевой буфер в хронологический порядок, иначе FFT получает стык с фазовым скачком
+            snap = np.roll(self._ring, -self._ring_pos).copy()
             rms = self.current_rms
         return snap, self.sample_rate, rms
 
@@ -122,6 +123,7 @@ class MacAudioStream:
             with sd.InputStream(
                 device=dev, channels=1, samplerate=self.sample_rate, dtype="float32", blocksize=1024
             ) as stream:
+                self.ready.set()
                 t0 = time.monotonic()
                 while not self.stop_event.is_set() and time.monotonic() - t0 < self.max_seconds:
                     data, overflowed = stream.read(1024)
@@ -133,6 +135,8 @@ class MacAudioStream:
                     self._chunks.append(mono.copy())
         except Exception as exc:  # noqa: BLE001
             self.init_error = f"Ошибка захвата звука macOS: {exc}"
+        finally:
+            self.ready.set()
 
     def join(self, timeout: float = 2.0) -> tuple[np.ndarray, int]:
         if self._thread is not None:

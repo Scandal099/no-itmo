@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import subprocess
 import sys
 import time
 
@@ -242,6 +243,117 @@ def set_dpi_awareness() -> None:
     return
 
 
+def physical_to_logical_point(px: int, py: int) -> tuple[int, int]:
+    """Совместимость с Windows High-DPI API: на macOS Quartz и Qt оба работают в points."""
+    return int(px), int(py)
+
+
+def physical_to_logical_rect(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Совместимость с Windows High-DPI API: на macOS Quartz и Qt оба работают в points."""
+    return int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+
+
+def logical_to_physical_rect(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Совместимость с Windows High-DPI API: на macOS Quartz и Qt оба работают в points."""
+    return int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+
+
+_SYSTEM_WINDOW_OWNERS: frozenset[str] = frozenset(
+    {
+        "window server",
+        "dock",
+        "wallpaper",
+        "wallpaperagent",
+        "control center",
+        "notification center",
+        "systemuiserver",
+        "spotlight",
+        "loginwindow",
+        "universalcontrol",
+        "screensaverengine",
+        "screensaver",
+        "screencaptureui",
+    }
+)
+
+
+def has_screen_capture_permission() -> bool:
+    """Проверить, реально ли действует разрешение macOS «Запись экрана» (включая детект протухшей ad-hoc подписи!).
+
+    На macOS после обновления ad-hoc `.pkg` тумблер в «Запись экрана» может выглядеть включённым,
+    но TCC молча отдаёт только обои рабочего стола и скрывает `kCGWindowName` у всех чужих окон.
+    """
+    if not IS_MACOS:
+        return True
+    Quartz = _quartz()
+    if Quartz is None:
+        return True
+    try:
+        if hasattr(Quartz, "CGPreflightScreenCaptureAccess"):
+            if not bool(Quartz.CGPreflightScreenCaptureAccess()):
+                return False
+    except Exception:
+        pass
+    try:
+        opts = (
+            getattr(Quartz, "kCGWindowListOptionOnScreenOnly", 1 << 0)
+            | getattr(Quartz, "kCGWindowListExcludeDesktopElements", 1 << 4)
+        )
+        windows = Quartz.CGWindowListCopyWindowInfo(opts, getattr(Quartz, "kCGNullWindowID", 0))
+        if not windows:
+            return True
+        my_pid = os.getpid()
+        foreign_normal = 0
+        named_foreign = 0
+        for w in windows:
+            try:
+                owner_pid = int(w.get(Quartz.kCGWindowOwnerPID, 0))
+                layer = int(w.get(Quartz.kCGWindowLayer, 0))
+                if owner_pid == my_pid or layer != 0:
+                    continue
+                alpha = float(w.get(Quartz.kCGWindowAlpha, 1.0))
+                if alpha <= 0.05:
+                    continue
+                owner_name = str(w.get(Quartz.kCGWindowOwnerName) or "").strip().lower()
+                if owner_name in _SYSTEM_WINDOW_OWNERS:
+                    continue
+                bounds = w.get(Quartz.kCGWindowBounds) or {}
+                width = int(bounds.get("Width", 0))
+                height = int(bounds.get("Height", 0))
+                if width < 240 or height < 160:
+                    continue
+                win_name = str(w.get(Quartz.kCGWindowName) or "").strip()
+                # У пустого рабочего стола Finder нет имени окна — пропускаем его
+                if owner_name == "finder" and not win_name:
+                    continue
+                foreign_normal += 1
+                if win_name:
+                    named_foreign += 1
+            except Exception:
+                continue
+        # Если открыты обычные чужие окна (браузер, редактор, PDF и т.д.), но macOS не отдаёт НИ ОДНОГО
+        # имени окна — разрешение «Запись экрана» отсутствует или протухло после обновления .pkg!
+        if foreign_normal > 0 and named_foreign == 0:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def open_screen_recording_settings() -> None:
+    """Открыть Системные настройки macOS прямо на разделе «Конфиденциальность -> Запись экрана»."""
+    if not IS_MACOS:
+        return
+    try:
+        subprocess.Popen(
+            ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
 def request_screen_capture_permission() -> bool:
     """Попросить у macOS разрешение «Запись экрана» (первый вызов показывает диалог)."""
     if not IS_MACOS:
@@ -250,7 +362,7 @@ def request_screen_capture_permission() -> bool:
     if Quartz is None:
         return False
     try:
-        if hasattr(Quartz, "CGPreflightScreenCaptureAccess") and Quartz.CGPreflightScreenCaptureAccess():
+        if has_screen_capture_permission():
             return True
         if hasattr(Quartz, "CGRequestScreenCaptureAccess"):
             return bool(Quartz.CGRequestScreenCaptureAccess())
@@ -369,12 +481,22 @@ def get_cursor_pos() -> tuple[int, int] | None:
 
 
 def get_active_window_rect() -> tuple[int, int, int, int] | None:
-    """Границы самого переднего чужого окна на экране (Quartz window list)."""
+    """Границы переднего пользовательского окна (приоритет frontmostApplication, исключая Dock/Wallpaper/Desktop)."""
     if not IS_MACOS:
         return None
     Quartz = _quartz()
     if Quartz is None:
         return None
+    front_pid = 0
+    try:
+        AppKit = _appkit()
+        if AppKit is not None:
+            ws = AppKit.NSWorkspace.sharedWorkspace()
+            fapp = ws.frontmostApplication() if ws is not None else None
+            if fapp is not None:
+                front_pid = int(fapp.processIdentifier())
+    except Exception:
+        front_pid = 0
     try:
         opts = (
             getattr(Quartz, "kCGWindowListOptionOnScreenOnly", 1 << 0)
@@ -384,11 +506,21 @@ def get_active_window_rect() -> tuple[int, int, int, int] | None:
         if not windows:
             return None
         my_pid = os.getpid()
+        first_fallback: tuple[int, int, int, int] | None = None
         for w in windows:
             try:
                 owner_pid = int(w.get(Quartz.kCGWindowOwnerPID, 0))
                 layer = int(w.get(Quartz.kCGWindowLayer, 0))
                 if owner_pid == my_pid or layer != 0:
+                    continue
+                alpha = float(w.get(Quartz.kCGWindowAlpha, 1.0))
+                if alpha <= 0.05:
+                    continue
+                owner_name = str(w.get(Quartz.kCGWindowOwnerName) or "").strip().lower()
+                if owner_name in _SYSTEM_WINDOW_OWNERS:
+                    continue
+                win_name = str(w.get(Quartz.kCGWindowName) or "").strip()
+                if owner_name == "finder" and not win_name:
                     continue
                 bounds = w.get(Quartz.kCGWindowBounds) or {}
                 x = int(bounds.get("X", 0))
@@ -397,9 +529,14 @@ def get_active_window_rect() -> tuple[int, int, int, int] | None:
                 height = int(bounds.get("Height", 0))
                 if width < 320 or height < 220:
                     continue
-                return x, y, x + width, y + height
+                rect = (x, y, x + width, y + height)
+                if front_pid and front_pid != my_pid and owner_pid == front_pid:
+                    return rect
+                if first_fallback is None:
+                    first_fallback = rect
             except Exception:
                 continue
+        return first_fallback
     except Exception:
         pass
     return None

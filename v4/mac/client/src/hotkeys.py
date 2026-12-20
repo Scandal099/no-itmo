@@ -205,9 +205,16 @@ def format_combo(modifiers: int, vk: int) -> str:
 def parse_hotkey(combo: str) -> tuple[int, int]:
     if not isinstance(combo, str) or not combo.strip():
         raise ValueError("пустая комбинация")
-    raw = combo.strip()
-    # Поддержка самой клавиши "+" как Num+ или одиночной клавиши
-    tokens = [p.strip().lower() for p in raw.replace(" ", "").split("+") if p.strip()]
+    raw = combo.strip().replace(" ", "")
+    # Защищаем «Num+» перед разбиением по «+», чтобы «Num+» / «Ctrl+Num+» не превращались в «num»!
+    low_raw = raw.lower()
+    if low_raw == "num+" or low_raw.endswith("+num+"):
+        raw = raw[:-4] + "__NUMPLUS__"
+    tokens = [
+        ("num+" if p == "__numplus__" else p)
+        for p in (part.strip().lower() for part in raw.split("+"))
+        if p
+    ]
     modifiers = 0
     key: str | None = None
     for part in tokens:
@@ -301,6 +308,12 @@ _MAC_KEYCODES: dict[int, int] = {
     0x4D: 46,
     0x70: 122, 0x71: 120, 0x72: 99, 0x73: 118, 0x74: 96, 0x75: 97,
     0x76: 98, 0x77: 100, 0x78: 101, 0x79: 109, 0x7A: 103, 0x7B: 111,
+    0x7C: 105, 0x7D: 107, 0x7E: 113,  # F13..F15
+    0xC0: 50, 0xBD: 27, 0xBB: 24, 0xDB: 33, 0xDD: 30, 0xDC: 42,
+    0xBA: 41, 0xDE: 39, 0xBC: 43, 0xBE: 47, 0xBF: 44,
+    0x60: 82, 0x61: 83, 0x62: 84, 0x63: 85, 0x64: 86, 0x65: 87,
+    0x66: 88, 0x67: 89, 0x68: 91, 0x69: 92,
+    0x6A: 67, 0x6B: 69, 0x6D: 78, 0x6E: 65, 0x6F: 75,
 }
 
 

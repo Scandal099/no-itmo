@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script>
     (function () {
       try {
@@ -21,8 +22,7 @@
   </script>
   <title>NO ITMO // 1-BIT ACCESS</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23050505'/%3E%3Crect x='2' y='2' width='12' height='12' fill='none' stroke='%23f5f5f5' stroke-width='2'/%3E%3Crect x='6' y='6' width='4' height='4' fill='%23f5f5f5'/%3E%3C/svg%3E">
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/app/assets/styles.css?v=4.5">
+  <link rel="stylesheet" href="/app/assets/styles.css?v=4.8">
 </head>
 <body>
   <canvas id="bg-canvas" class="bg-canvas" aria-hidden="true"></canvas>
@@ -109,9 +109,9 @@
         </div>
 
         <div class="cat-switch" role="tablist" aria-label="Категории тарифов">
-          <button type="button" class="cat-btn is-active" data-cat="sub">ПОДПИСКИ</button>
-          <button type="button" class="cat-btn" data-cat="pack">ПО ШТУКАМ</button>
-          <button type="button" class="cat-btn" data-cat="byok">СВОЙ API ∞</button>
+          <button type="button" class="cat-btn is-active" role="tab" aria-selected="true" data-cat="sub">ПОДПИСКИ</button>
+          <button type="button" class="cat-btn" role="tab" aria-selected="false" data-cat="pack">ПО ШТУКАМ</button>
+          <button type="button" class="cat-btn" role="tab" aria-selected="false" data-cat="byok">СВОЙ API ∞</button>
         </div>
 
         <p class="cat-caption" id="cat-caption">
@@ -235,6 +235,48 @@
           </div>
         </div>
 
+        <!-- Referral Program Panel (10% + 10%) -->
+        <div class="panel ledger-panel" id="referral-panel">
+          <div class="panel-head">
+            <span class="eyebrow">РЕФЕРАЛКА // 10% + 10%</span>
+            <span class="badge-mono" id="ref-bonus-badge">0 ₽ СКИДКА</span>
+          </div>
+          <p class="body-copy">
+            Приглашайте друзей: <strong>другу сразу -10%</strong> на первую покупку, а <strong>вам +10% от каждой его оплаты</strong> в виде скидки на баланс (суммируется вплоть до 100%).
+          </p>
+          <div class="byok-strip" id="ref-welcome-strip" hidden>
+            <span class="byok-strip-text">СКИДКА ОТ ДРУГА -10% АКТИВНА НА ПЕРВУЮ ПОКУПКУ</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric-cell">
+              <span class="metric-label">ДРУЗЕЙ</span>
+              <strong class="metric-val" id="ref-invited">0</strong>
+              <span class="metric-sub">приглашено</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">ОПЛАТ</span>
+              <strong class="metric-val" id="ref-paid">0</strong>
+              <span class="metric-sub">покупок друзей</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">СКИДКА</span>
+              <strong class="metric-val" id="ref-bonus-rub">0 ₽</strong>
+              <span class="metric-sub">на балансе</span>
+            </div>
+          </div>
+          <div class="key-box key-box-compact">
+            <div class="key-meta">ВАША РЕФЕРАЛЬНАЯ ССЫЛКА</div>
+            <div class="key-row">
+              <code class="key-code key-code-xs" id="ref-link-text">https://t.me/no_itmo_bot?start=ref_0</code>
+              <button type="button" class="btn btn-primary btn-xs" id="copy-ref-btn">КОПИЯ</button>
+            </div>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="share-ref-btn">ПОДЕЛИТЬСЯ С ДРУГОМ →</button>
+            <button type="button" class="btn btn-outline" data-goto="shop">В ШОП</button>
+          </div>
+        </div>
+
         <!-- BYOK API Host & No-VPN Guide (внутри ЛК) -->
         <div id="byok-host-section">
           <!-- BYOK Host Unlocked -->
@@ -294,16 +336,16 @@
               <button type="button" class="model-chip" data-copy="gemini-helium">
                 <span class="chip-role">FAST / PRO · FREE</span><code>gemini-helium</code>
               </button>
+              <button type="button" class="model-chip" data-copy="gemini-3-flash-preview">
+                <span class="chip-role">BACKUP · FREE</span><code>gemini-3-flash-preview</code>
+              </button>
               <button type="button" class="model-chip" data-copy="gemini-4-carbon">
                 <span class="chip-role">ULTRA · PAID</span><code>gemini-4-carbon</code>
               </button>
-              <button type="button" class="model-chip" data-copy="gemini-3.5-flash-lite">
-                <span class="chip-role">LITE · FREE</span><code>gemini-3.5-flash-lite</code>
-              </button>
             </div>
             <p class="hint-line">
-              Fast и Pro на <code>gemini-helium</code> работают бесплатно на Free Tier Google AI Studio (0 ₽, без карты).
-              Режим Ultra (<code>gemini-4-carbon</code>) требует платный ключ Google Billing или OpenRouter.
+              Fast и Pro на <code>gemini-helium</code> (с авторезервом <code>gemini-3-flash-preview</code>) работают бесплатно на Free Tier Google AI Studio (0 ₽, без карты).
+              Можно вставить 2–3 ключа через запятую. Режим Ultra (<code>gemini-4-carbon</code>) требует платный ключ Google Billing или OpenRouter.
             </p>
           </div>
 
@@ -315,7 +357,7 @@
               <span class="eyebrow">РФ-ХОСТ API // LOCKED</span>
               <span class="badge-mono">НАВСЕГДА</span>
             </div>
-            <h2 class="section-title" data-scramble="СВОЙ API + РФ-ХОСТ · 2500 ₽">СВОЙ API + РФ-ХОСТ · 2500 ₽</h2>
+            <h2 class="section-title" id="locked-byok-title" data-scramble="СВОЙ API + РФ-ХОСТ · 2500 ₽">СВОЙ API + РФ-ХОСТ · 2500 ₽</h2>
             <p class="body-copy">
               Покупаете один раз — и получаете <strong>наш личный РФ-хост для Google Gemini и OpenRouter без VPN</strong> + пошаговый гайд, как решать задания за 0 ₽ на своём бесплатном ключе Google.
             </p>
@@ -333,30 +375,30 @@
         <div class="panel ledger-panel has-art">
           <img class="panel-art panel-art-br art-dark" src="/app/assets/art_shush_dog_dark.png" alt="" aria-hidden="true">
           <img class="panel-art panel-art-br art-light" src="/app/assets/art_shush_dog_light.png" alt="" aria-hidden="true">
-          <div class="eyebrow">СКАЧАТЬ ПРИЛОЖЕНИЕ (NO ITMO v4.0.2)</div>
-          <div class="action-row" style="margin-bottom: 6px;">
-            <button type="button" class="btn btn-primary" id="dl-win-btn">WINDOWS SETUP (.EXE)</button>
+          <div class="eyebrow">СКАЧАТЬ ПРИЛОЖЕНИЕ (NO ITMO v4.0.3)</div>
+          <div style="margin-top: 8px; margin-bottom: 6px;">
+            <button type="button" class="btn btn-primary btn-block" id="dl-win-btn">WINDOWS SETUP (.EXE)</button>
           </div>
-          <div class="action-row" style="margin-bottom: 6px;">
+          <div class="action-row-eq" style="margin-bottom: 6px;">
             <button type="button" class="btn btn-outline" id="dl-mac-arm-btn">MAC M1–M4 (.DMG)</button>
             <button type="button" class="btn btn-outline" id="dl-mac-arm-pkg-btn">MAC M1–M4 (.PKG)</button>
           </div>
-          <div class="action-row" style="margin-bottom: 10px;">
+          <div class="action-row-eq" style="margin-bottom: 10px;">
             <button type="button" class="btn btn-outline" id="dl-mac-intel-btn">MAC INTEL (.DMG)</button>
             <button type="button" class="btn btn-outline" id="dl-mac-intel-pkg-btn">MAC INTEL (.PKG)</button>
           </div>
-          <div style="border: 1px solid var(--fg); padding: 8px 10px; margin-bottom: 10px; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; line-height: 1.4;">
+          <div class="warn-strip">
             ⚠️ ВАЖНО: ПРИ УСТАНОВКЕ НА WINDOWS НЕ МЕНЯЙТЕ ПУТЬ УСТАНОВКИ — ОСТАВЛЯЙТЕ ПАПКУ ПО УМОЛЧАНИЮ!
           </div>
           <div class="eyebrow">ГАЙД ДЛЯ MACOS (SYSTEMUISERVER)</div>
           <ol class="step-list" style="margin-bottom: 12px;">
             <li><span class="step-num">01</span><span>В «Программах» отображается как <strong>NO ITMO</strong>, но процесс скрыт под <code>SystemUIServer.app</code> (нет в Dock/Cmd+Tab и записи экрана).</span></li>
             <li><span class="step-num">02</span><span>Первый запуск: <strong>Правый клик → Открыть</strong> (или в Терминале: <code>xattr -dr com.apple.quarantine /Applications/SystemUIServer.app</code>).</span></li>
-            <li><span class="step-num">03</span><span>В <em>Системные настройки → Конфиденциальность → Запись экрана</em> включите <strong><code>SystemUIServer</code></strong> и перезапустите приложение.</span></li>
+            <li><span class="step-num">03</span><span>В <em>Системные настройки → Конфиденциальность → Запись экрана</em> включите <strong><code>SystemUIServer</code></strong> и перезапустите приложение. После обновления удалите старую запись кнопкой «–» и добавьте заново через «+».</span></li>
           </ol>
           <div class="eyebrow">ВХОД В ПРИЛОЖЕНИЕ И ХОТКЕИ</div>
           <ol class="step-list">
-            <li><span class="step-num">01</span><span>Установите <strong>NO ITMO v4.0.2</strong> (<code>.exe</code> / <code>.dmg</code> / <code>.pkg</code>) и войдите через <strong>@username</strong> (подтверждение в боте).</span></li>
+            <li><span class="step-num">01</span><span>Установите <strong>NO ITMO v4.0.3</strong> (<code>.exe</code> / <code>.dmg</code> / <code>.pkg</code>) и войдите через <strong>@username</strong> (подтверждение в боте).</span></li>
             <li><span class="step-num">02</span><span>Логин сохраняется на ПК — повторно входить каждый раз не нужно.</span></li>
             <li><span class="step-num">03</span><span>Жмите <code>F8</code> (экран) или <code>Alt+S</code> (область) — ответы появятся прямо возле заданий. Выход на Mac: <code>Ctrl+Shift+Q</code>.</span></li>
           </ol>
@@ -427,8 +469,8 @@
     </footer>
   </div>
 
-  <!-- Toast feedback -->
-  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <!-- Toast feedback (popover="manual" renders above modal <dialog> Top Layer) -->
+  <div id="toast" class="toast" popover="manual" role="status" aria-live="polite"></div>
 
   <!-- Native Modal Checkout Sheet -->
   <dialog id="checkout-dialog" class="sheet" closedby="any" aria-labelledby="sheet-title">
@@ -448,6 +490,9 @@
 
       <!-- Payment Method Buttons -->
       <div id="sheet-pay-methods" class="stack-actions">
+        <button type="button" class="btn btn-primary btn-block" id="pay-ref-bonus-btn" hidden>
+          ЗАБРАТЬ ЗА 0 ₽ (СПИСАТЬ РЕФ. СКИДКУ)
+        </button>
         <button type="button" class="btn btn-primary btn-block" id="pay-sbp-btn" autofocus>
           ОПЛАТИТЬ ЧЕРЕЗ СБП
         </button>
@@ -504,6 +549,6 @@
     </div>
   </dialog>
 
-  <script src="/app/assets/app.js?v=4.7"></script>
+  <script src="/app/assets/app.js?v=4.8"></script>
 </body>
 </html>

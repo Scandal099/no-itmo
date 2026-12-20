@@ -103,11 +103,14 @@ class ClientCoreTests(unittest.TestCase):
         self.assertEqual(c_bad["server_url"], "https://no-itmo-scandal099.waw0.amvera.tech")
 
     def test_system_prompt_has_gost_verification(self) -> None:
-        for subject in ("auto", "drawing", "math", "code", "english", "humanities"):
+        for subject in ("auto", "drawing", "humanities"):
             prompt = build_system_prompt(subject, use_scratchpad=True)
             self.assertIn("ГОСТ-СВЕРКА", prompt)
             self.assertIn("ГОСТ 2.105", prompt)
             self.assertIn("ГОСТ 8.417", prompt)
+        for subject in ("math", "code", "english"):
+            prompt = build_system_prompt(subject, use_scratchpad=True)
+            self.assertNotIn("ГОСТ-СВЕРКА", prompt)
         p_draw_audio = build_system_prompt("drawing", has_audio=True)
         self.assertIn("ЕСКД", p_draw_audio)
         self.assertIn("ПРАВИЛА ДЛЯ АУДИОЗАДАНИЙ", p_draw_audio)
@@ -1214,6 +1217,8 @@ class ClientCoreTests(unittest.TestCase):
                 "license_key": "SL-BYOK-0001-INF",
             }
             # (A) 2x 503 -> 3-я попытка успешна на gemini-helium (без слетания!)
+            _api._MODEL_KEY_COOLDOWN.clear()
+            _api._KEY_RPM_COOLDOWN.clear()
             evs_a = list(_api.stream_solve(normalize_config(base_cfg), b"\xff\xd8\xff\xe0JPEG", mode="fast"))
             self.assertIn("Диэлектрические боты (Helium)", "".join(p for t, p in evs_a if t == "delta"))
             self.assertEqual(len(calls), 3)
@@ -1221,6 +1226,8 @@ class ClientCoreTests(unittest.TestCase):
 
             # (B) Мульти-ключ через запятую -> переключение ключа на gemini-helium
             calls.clear()
+            _api._MODEL_KEY_COOLDOWN.clear()
+            _api._KEY_RPM_COOLDOWN.clear()
             mode_state.update({"scenario": "multi_key", "helium_hits": 0})
             cfg_mk = normalize_config({**base_cfg, "direct_api_key": "AIzaKEY_ONE, AIzaKEY_TWO"})
             evs_b = list(_api.stream_solve(cfg_mk, b"\xff\xd8\xff\xe0JPEG", mode="fast"))
@@ -1229,19 +1236,100 @@ class ClientCoreTests(unittest.TestCase):
             self.assertNotEqual(calls[0][1], calls[1][1])
             self.assertTrue(all("gemini-helium" in path for path, _ in calls))
 
-            # (C) Все 5 попыток Helium 503 -> резерв gemini-3.8-flash
+            # (C) Все 3 мягкие попытки Helium 503 -> резерв gemini-3.8-flash (без 9-ударов в минуту!)
             calls.clear()
+            _api._MODEL_KEY_COOLDOWN.clear()
+            _api._KEY_RPM_COOLDOWN.clear()
             mode_state.update({"scenario": "all_helium_down", "helium_hits": 0})
             evs_c = list(_api.stream_solve(normalize_config(base_cfg), b"\xff\xd8\xff\xe0JPEG", mode="fast"))
             self.assertIn("Резерв 3.8-flash", "".join(p for t, p in evs_c if t == "delta"))
-            self.assertEqual(len(calls), 6)
-            self.assertTrue(all("gemini-helium" in path for path, _ in calls[:5]))
-            self.assertIn("gemini-3.8-flash", calls[5][0])
+            self.assertEqual(len(calls), 4)
+            self.assertTrue(all("gemini-helium" in path for path, _ in calls[:3]))
+            self.assertIn("gemini-3.8-flash", calls[3][0])
         finally:
+            _api._MODEL_KEY_COOLDOWN.clear()
+            _api._KEY_RPM_COOLDOWN.clear()
             _api.verify_byok_access = orig_verify
             _api._sleep_cancelable = orig_sleep
             srv.shutdown()
             srv.server_close()
+
+    def test_v403_regressions_nonmodal_settings_parser_rpm_and_hotkeys(self) -> None:
+        """Регрессии v4.0.3: оба окна двигаются одновременно, парсер multi-select/LaTeX/unclosed, Num+, RPM/RPD, OpenAI."""
+        from src.hotkeys import parse_hotkey
+        from src.markdown_render import strip_service_blocks
+        from src import api_client as _api
+
+        # 1. Парсер: multi-select «1 и 3», unclosed <<<ANCHORS>>>, «Ответ 5 см» не чип, LaTeX -> Unicode, __init__
+        self.assertEqual(split_option_and_text("Ответ 1 и 3) Вариант А; Вариант В"), ("1, 3", "Вариант А; Вариант В"))
+        self.assertEqual(split_option_and_text("Ответ 2 and 4) Foo; Bar"), ("2, 4", "Foo; Bar"))
+        self.assertEqual(split_option_and_text("Ответ: 2) Правильный"), ("2", "Правильный"))
+        self.assertEqual(split_option_and_text("Ответ 5 см"), ("", "Ответ 5 см"))
+        self.assertEqual(split_option_and_text("Ответ x = 5"), ("", "Ответ x = 5"))
+
+        unclosed = "**Ответы:**\n1. 42\n<<<ANCHORS>>>\n[{\"n\":\"1\",\"x\":100}\n**Пояснения:**\n1. Проверка!"
+        stripped = strip_service_blocks(unclosed)
+        self.assertIn("1. 42", stripped)
+        self.assertIn("Проверка!", stripped)
+        self.assertNotIn("<<<ANCHORS>>>", stripped)
+
+        html_lx = render_answer_html(
+            "**Ответы:**\n1. \\frac{1}{2} \\le x \\implies \\alpha + \\beta\n\n**Пояснения:**\n1. Метод `__init__` и `a__b__c`.",
+            "dark",
+        )
+        self.assertIn("1/2", html_lx)
+        self.assertIn("≤", html_lx)
+        self.assertIn("α", html_lx)
+        self.assertIn("__init__", html_lx)
+
+        # 2. parse_hotkey("Num+") и "Ctrl+Num+"
+        self.assertEqual(parse_hotkey("Num+"), (0, 0x6B))
+        self.assertEqual(parse_hotkey("Ctrl+Num+"), (2, 0x6B))
+
+        # 3. Немодальные Настройки: при открытии SettingsDialog оба окна видны, немодальны и двигаются одновременно!
+        cfg = normalize_config({"license_key": "SL-MOVE-0001", "byok_verified": True, "ui": {"collapsed": False, "theme": "dark"}})
+        win = OverlayWindow(cfg)
+        win.show()
+        win.finish_entrance_animation()
+        win.open_settings()
+        self._app.processEvents()
+        dlg = win._settings_dlg
+        self.assertIsNotNone(dlg)
+        self.assertFalse(dlg.isModal())
+        self.assertEqual(dlg.windowModality(), QtCore.Qt.WindowModality.NonModal)
+        self.assertTrue(dlg.isVisible())
+        # Перемещаем оба окна независимо
+        p_win0 = win.pos()
+        p_dlg0 = dlg.pos()
+        win.move(p_win0.x() + 25, p_win0.y() + 15)
+        dlg.move(p_dlg0.x() - 25, p_dlg0.y() + 20)
+        self._app.processEvents()
+        self.assertEqual(win.pos(), QtCore.QPoint(p_win0.x() + 25, p_win0.y() + 15))
+        self.assertEqual(dlg.pos(), QtCore.QPoint(p_dlg0.x() - 25, p_dlg0.y() + 20))
+
+        # Офлайн BYOK доступен (byok_verified=True даже при license_info=None) + автоопределение sk-proj- -> openai
+        self.assertTrue(dlg._has_byok())
+        dlg.direct_key_edit.setText("sk-proj-testkey12345")
+        self._app.processEvents()
+        self.assertEqual(dlg.prov_combo.currentData(), "openai")
+
+        dlg.reject()
+        self._app.processEvents()
+        self.assertIsNone(win._settings_dlg)
+
+        # Выход очищает историю с диска и из памяти
+        win._push_history("**Ответы:**\n1. Секрет")
+        self.assertEqual(len(win._history), 1)
+        win._force_logout("test")
+        self.assertEqual(len(win._history), 0)
+        self.assertFalse(cfg_mod.history_path().exists())
+        win.deleteLater()
+        self._app.processEvents()
+
+        # 4. BYOK RPD vs RPM классификация (не бомбим региональный лимит!)
+        self.assertTrue(_api._is_rpm_error("Quota exceeded for quota metric 'API requests' and limit 'Request limit per minute for a region'"))
+        self.assertTrue(_api._is_quota_error(429, "You exceeded your current quota, requests per day"))
+        self.assertFalse(_api._is_rpm_error("This model is currently experiencing high demand."))
 
 
 if __name__ == "__main__":

@@ -241,6 +241,148 @@ def virtual_screen_bounds() -> tuple[int, int, int, int]:
     return left, top, left + width, top + height
 
 
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+        ("szDevice", wintypes.WCHAR * 32),
+    ]
+
+
+def _win32_monitor_rects_by_name() -> dict[str, tuple[int, int, int, int]]:
+    """Физические прямоугольники всех мониторов Windows по имени устройства (\\\\.\\DISPLAY1 и т.д.)."""
+    if not IS_WINDOWS or _user32 is None:
+        return {}
+    out: dict[str, tuple[int, int, int, int]] = {}
+    try:
+        enum_cb_t = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HANDLE, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+        )
+
+        @enum_cb_t
+        def _cb(hmon, _hdc, _lprc, _data):
+            info = _MONITORINFOEXW()
+            info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+            if _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                rc = info.rcMonitor
+                out[str(info.szDevice)] = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+            return True
+
+        _user32.EnumDisplayMonitors(None, None, _cb, 0)
+    except Exception:
+        pass
+    return out
+
+
+def _dpi_screen_mappings() -> list[tuple[tuple[int, int, int, int], tuple[int, int, int, int], float]]:
+    """Вернуть список (phys_rect, logical_rect, dpr) для каждого монитора Qt на Windows."""
+    if not IS_WINDOWS:
+        return []
+    try:
+        from PySide6 import QtGui
+
+        if QtGui.QGuiApplication.instance() is None:
+            return []
+        screens = QtGui.QGuiApplication.screens()
+        if not screens:
+            return []
+        by_name = _win32_monitor_rects_by_name()
+        mappings: list[tuple[tuple[int, int, int, int], tuple[int, int, int, int], float]] = []
+        for scr in screens:
+            g = scr.geometry()
+            dpr = float(scr.devicePixelRatio() or 1.0)
+            l_rect = (int(g.left()), int(g.top()), int(g.left() + g.width()), int(g.top() + g.height()))
+            p_rect = by_name.get(str(scr.name()))
+            if p_rect is None:
+                pw = max(1, int(round(g.width() * dpr)))
+                ph = max(1, int(round(g.height() * dpr)))
+                px = int(round(g.left() * dpr)) if len(screens) == 1 else int(g.left())
+                py = int(round(g.top() * dpr)) if len(screens) == 1 else int(g.top())
+                p_rect = (px, py, px + pw, py + ph)
+            mappings.append((p_rect, l_rect, dpr))
+        return mappings
+    except Exception:
+        return []
+
+
+def physical_to_logical_point(x: int, y: int) -> tuple[int, int]:
+    """Перевести физические экранные координаты (mss/Win32) в логические DIP-координаты Qt."""
+    if not IS_WINDOWS:
+        return int(x), int(y)
+    maps = _dpi_screen_mappings()
+    if not maps or all(abs(dpr - 1.0) < 1e-3 for _p, _l, dpr in maps):
+        return int(x), int(y)
+    chosen = maps[0]
+    for m in maps:
+        pl, pt, pr, pb = m[0]
+        if pl <= x < pr and pt <= y < pb:
+            chosen = m
+            break
+    else:
+        chosen = min(
+            maps,
+            key=lambda m: (x - (m[0][0] + m[0][2]) / 2.0) ** 2 + (y - (m[0][1] + m[0][3]) / 2.0) ** 2,
+        )
+    (pl, pt, _pr, _pb), (ll, lt, _lr, _lb), dpr = chosen
+    return int(round(ll + (x - pl) / dpr)), int(round(lt + (y - pt) / dpr))
+
+
+def physical_to_logical_rect(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Перевести прямоугольник (l, t, r, b) из физических пикселей в логические DIP-координаты Qt."""
+    if not IS_WINDOWS:
+        return rect
+    maps = _dpi_screen_mappings()
+    if not maps or all(abs(dpr - 1.0) < 1e-3 for _p, _l, dpr in maps):
+        return rect
+    cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+    chosen = maps[0]
+    for m in maps:
+        pl, pt, pr, pb = m[0]
+        if pl <= cx < pr and pt <= cy < pb:
+            chosen = m
+            break
+    else:
+        chosen = min(
+            maps,
+            key=lambda m: (cx - (m[0][0] + m[0][2]) / 2.0) ** 2 + (cy - (m[0][1] + m[0][3]) / 2.0) ** 2,
+        )
+    (pl, pt, _pr, _pb), (ll, lt, _lr, _lb), dpr = chosen
+    l = int(round(ll + (rect[0] - pl) / dpr))
+    t = int(round(lt + (rect[1] - pt) / dpr))
+    r = max(l + 1, int(round(ll + (rect[2] - pl) / dpr)))
+    b = max(t + 1, int(round(lt + (rect[3] - pt) / dpr)))
+    return l, t, r, b
+
+
+def logical_to_physical_rect(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Перевести прямоугольник (l, t, r, b) из логических DIP-координат Qt в физические пиксели (mss/Win32)."""
+    if not IS_WINDOWS:
+        return rect
+    maps = _dpi_screen_mappings()
+    if not maps or all(abs(dpr - 1.0) < 1e-3 for _p, _l, dpr in maps):
+        return rect
+    cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+    chosen = maps[0]
+    for m in maps:
+        ll, lt, lr, lb = m[1]
+        if ll <= cx < lr and lt <= cy < lb:
+            chosen = m
+            break
+    else:
+        chosen = min(
+            maps,
+            key=lambda m: (cx - (m[1][0] + m[1][2]) / 2.0) ** 2 + (cy - (m[1][1] + m[1][3]) / 2.0) ** 2,
+        )
+    (pl, pt, _pr, _pb), (ll, lt, _lr, _lb), dpr = chosen
+    l = int(round(pl + (rect[0] - ll) * dpr))
+    t = int(round(pt + (rect[1] - lt) * dpr))
+    r = max(l + 1, int(round(pl + (rect[2] - ll) * dpr)))
+    b = max(t + 1, int(round(pt + (rect[3] - lt) * dpr)))
+    return l, t, r, b
+
+
 def set_app_user_model_id(app_id: str = "Microsoft.Windows.RuntimeBroker") -> None:
     """Представиться системе как системный компонент (группировка в панели задач и т.п.)."""
     if not IS_WINDOWS:
