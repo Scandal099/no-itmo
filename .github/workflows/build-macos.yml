@@ -28,6 +28,9 @@ jobs:
         run: |
           chmod +x v4/mac/client/build_macos.sh v4/mac/installer/*.sh
           v4/mac/client/build_macos.sh ${{ matrix.arch }}
+      - name: Smoke-test built SystemUIServer.app
+        run: |
+          v4/mac/client/dist/SystemUIServer.app/Contents/MacOS/SystemUIServer --smoke-check
       - name: Build DMG and PKG
         run: |
           v4/mac/installer/build_dmg.sh \
@@ -36,6 +39,8 @@ jobs:
           v4/mac/installer/build_pkg.sh \
             v4/mac/client/dist/SystemUIServer.app \
             v4/mac/NO_ITMO-macOS-${{ matrix.arch }}.pkg
+          pkgutil --expand-full v4/mac/NO_ITMO-macOS-${{ matrix.arch }}.pkg /tmp/pkg_check_${{ matrix.arch }}
+          ls -la /tmp/pkg_check_${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
           name: NO_ITMO-macOS-${{ matrix.arch }}

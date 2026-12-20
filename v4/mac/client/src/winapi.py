@@ -7,6 +7,7 @@ settings_dialog, snip_overlay, config) не пришлось переписыв�
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 import time
@@ -361,14 +362,8 @@ def get_cursor_pos() -> tuple[int, int] | None:
         event = Quartz.CGEventCreate(None)
         if not event:
             return None
-        try:
-            p = Quartz.CGEventGetLocation(event)
-            return int(round(p.x)), int(round(p.y))
-        finally:
-            try:
-                Quartz.CFRelease(event)
-            except Exception:
-                pass
+        p = Quartz.CGEventGetLocation(event)
+        return int(round(p.x)), int(round(p.y))
     except Exception:
         return None
 

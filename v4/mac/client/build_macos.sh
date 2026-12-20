@@ -50,8 +50,8 @@ python -m PyInstaller --noconfirm --clean --windowed \
 APP="dist/SystemUIServer.app"
 PLIST="$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.apple.systemuiserver.agent" "$PLIST" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 4.0.0" "$PLIST" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 4.0.0" "$PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 4.0.2" "$PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 4.0.2" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleName SystemUIServer" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName NO ITMO" "$PLIST" >/dev/null 2>&1 || \
   /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string NO ITMO" "$PLIST" >/dev/null 2>&1 || true
@@ -61,13 +61,14 @@ PLIST="$APP/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 11.0" "$PLIST" >/dev/null 2>&1 || \
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 11.0" "$PLIST" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Add :NSScreenCaptureUsageDescription string NO ITMO needs screen recording permission to read the current exam question." "$PLIST" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string NO ITMO uses the microphone to transcribe spoken questions." "$PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :NSScreenCaptureUsageDescription string System UI overlay requires screen recording access." "$PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string System UI overlay requires microphone access." "$PLIST" >/dev/null 2>&1 || true
 
 # Ad-hoc подпись (arm64 требует хотя бы её). Для распространения без предупреждений
 # Gatekeeper подпишите Developer ID и notarize (см. README).
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+  SIGN_ID="${DEVELOPER_ID_APPLICATION:--}"
+  codesign --force --deep --sign "$SIGN_ID" "$APP" >/dev/null 2>&1 || true
 fi
 
 echo "==> Готово: $(pwd)/$APP"

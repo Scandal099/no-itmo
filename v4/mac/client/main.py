@@ -41,6 +41,12 @@ def _setup_logging() -> None:
 
 
 def main() -> int:
+    if "--smoke-check" in sys.argv:
+        import certifi
+        from src import anchors, api_client, config, hotkeys, login_dialog, overlay_window, settings_dialog, winapi  # noqa: F401
+        assert certifi.where()
+        print("MACOS_SMOKE_OK", config.APP_VERSION)
+        return 0
     kill_previous_instances()
     set_dpi_awareness()
     _setup_logging()
