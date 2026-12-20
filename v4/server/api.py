@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .admin_bot import notify_admin_ticket
-from .db import PLANS, Database, apply_discount_to_plan
+from .db import PLANS, Database, apply_discount_to_plan, resolve_download_links
 from .legal import get_support_config, render_privacy_html, render_tariffs_html, render_terms_html
 from .payments import PaymentGateways
 from .router import LLMRouter, UpstreamError
@@ -415,11 +415,18 @@ def create_app(
             "plans": public_plans,
             "active_discount": active_disc,
             "api_url": pub_base,
-            "download_url": db_inst.get_setting("dl_win_url") or os.getenv("CLIENT_DOWNLOAD_URL_WIN", "").strip() or os.getenv("CLIENT_DOWNLOAD_URL", "").strip(),
-            "download_url_win": db_inst.get_setting("dl_win_url") or os.getenv("CLIENT_DOWNLOAD_URL_WIN", "").strip() or os.getenv("CLIENT_DOWNLOAD_URL", "").strip(),
-            "download_url_mac": db_inst.get_setting("dl_mac_url") or os.getenv("CLIENT_DOWNLOAD_URL_MAC", "").strip(),
-            "download_win_tg_file": bool(db_inst.get_setting("dl_win_file_id") or os.getenv("CLIENT_WIN_FILE_ID", "").strip()),
-            "download_mac_tg_file": bool(db_inst.get_setting("dl_mac_file_id") or os.getenv("CLIENT_MAC_FILE_ID", "").strip()),
+            **{
+                "download_url": (dl := resolve_download_links(db_inst))["win_setup"],
+                "download_url_win": dl["win_setup"],
+                "download_url_win_zip": dl["win_zip"],
+                "download_url_mac": dl["mac_arm_dmg"],
+                "download_url_mac_arm_dmg": dl["mac_arm_dmg"],
+                "download_url_mac_arm_pkg": dl["mac_arm_pkg"],
+                "download_url_mac_intel_dmg": dl["mac_intel_dmg"],
+                "download_url_mac_intel_pkg": dl["mac_intel_pkg"],
+                "download_win_tg_file": bool(dl["win_file_id"]),
+                "download_mac_tg_file": bool(dl["mac_file_id"]),
+            },
             "bot_username": os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@"),
             "tickets": db_inst.list_user_tickets(uid),
             "legal": get_support_config(),

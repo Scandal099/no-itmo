@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import sqlite3
 import string
@@ -10,6 +11,43 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+# Актуальные релизные установщики NO ITMO v4 (GitHub Releases — прямые HTTPS-ссылки, без лимита 50 МБ Telegram)
+DEFAULT_DOWNLOADS: dict[str, str] = {
+    "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/NO_ITMO_v4_Setup.exe",
+    "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/NO_ITMO_v4_RuntimeBroker_by_Scandal099.zip",
+    "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.dmg",
+    "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.pkg",
+    "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-x86_64.dmg",
+    "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-x86_64.pkg",
+    "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v4.0.0",
+}
+
+
+def resolve_download_links(db: "Database") -> dict[str, str]:
+    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v4.0.0)."""
+
+    def _clean(u: str) -> str:
+        s = str(u or "").strip()
+        if s and ("t.me/no_itmo_bot" in s.lower() and "?start=" not in s.lower()):
+            return ""
+        return s
+
+    win_custom = _clean(db.get_setting("dl_win_url")) or _clean(os.getenv("CLIENT_DOWNLOAD_URL_WIN", "")) or _clean(os.getenv("CLIENT_DOWNLOAD_URL", ""))
+    mac_custom = _clean(db.get_setting("dl_mac_url")) or _clean(os.getenv("CLIENT_DOWNLOAD_URL_MAC", ""))
+    return {
+        "win_setup": win_custom or DEFAULT_DOWNLOADS["win_setup"],
+        "win_zip": DEFAULT_DOWNLOADS["win_zip"],
+        "mac_custom": mac_custom,
+        "mac_arm_dmg": mac_custom or DEFAULT_DOWNLOADS["mac_arm_dmg"],
+        "mac_arm_pkg": DEFAULT_DOWNLOADS["mac_arm_pkg"],
+        "mac_intel_dmg": DEFAULT_DOWNLOADS["mac_intel_dmg"],
+        "mac_intel_pkg": DEFAULT_DOWNLOADS["mac_intel_pkg"],
+        "release_page": DEFAULT_DOWNLOADS["release_page"],
+        "win_file_id": (db.get_setting("dl_win_file_id") or os.getenv("CLIENT_WIN_FILE_ID", "")).strip(),
+        "mac_file_id": (db.get_setting("dl_mac_file_id") or os.getenv("CLIENT_MAC_FILE_ID", "")).strip(),
+    }
+
 
 # Каталог тарифов (цены в RUB / USDT / Telegram Stars легко менять в одном месте).
 PLANS: dict[str, dict[str, Any]] = {

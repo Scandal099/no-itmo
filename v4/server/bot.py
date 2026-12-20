@@ -23,7 +23,7 @@ from aiogram.types import (
 )
 
 from .admin_bot import notify_admin_ticket
-from .db import PACK_PLAN_CODES, PLANS, SUBSCRIPTION_PLAN_CODES, Database, apply_discount_to_plan
+from .db import PACK_PLAN_CODES, PLANS, SUBSCRIPTION_PLAN_CODES, Database, apply_discount_to_plan, resolve_download_links
 from .legal import get_support_config
 from .payments import PaymentGateways
 from .router import LLMRouter
@@ -194,56 +194,43 @@ async def run_bot(
     awaiting_promo_users: set[int] = set()
 
     def _download_target(os_key: str) -> tuple[str, str]:
-        """Возвращает (file_id, url) для 'win' или 'mac' (приоритет: БД /set_win,/set_mac -> env)."""
+        """Возвращает (file_id, primary_url) для 'win' или 'mac'."""
+        links = resolve_download_links(db)
         if os_key == "win":
-            fid = db.get_setting("dl_win_file_id") or win_file_env
-            url = db.get_setting("dl_win_url") or download_url_win_env
-        else:
-            fid = db.get_setting("dl_mac_file_id") or mac_file_env
-            url = db.get_setting("dl_mac_url") or download_url_mac_env
-        # Не считаем общую ссылку на самого бота прямой ссылкой на файл
-        if url and ("t.me/no_itmo_bot" in url.lower() and "?start=" not in url.lower()):
-            url = ""
-        return fid.strip(), url.strip()
+            return links["win_file_id"], links["win_setup"]
+        return links["mac_file_id"], links["mac_arm_dmg"]
 
     def _download_os_keyboard() -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🪟 Windows (10 / 11 · .exe)", callback_data="dl:win")],
-                [InlineKeyboardButton(text="🍎 macOS (Apple Silicon / Intel)", callback_data="dl:mac")],
+                [InlineKeyboardButton(text="🪟 Windows (10 / 11 · Setup .exe)", callback_data="dl:win")],
+                [InlineKeyboardButton(text="🍎 macOS (Apple Silicon M1–M4 / Intel)", callback_data="dl:mac")],
                 [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
             ]
         )
 
     async def _deliver_download(uid: int, os_key: str, *, cb: CallbackQuery | None = None) -> None:
+        links = resolve_download_links(db)
         fid, url = _download_target(os_key)
         is_win = os_key == "win"
         if is_win:
             title = "🪟 <b>NO ITMO v4 · Windows (10 / 11)</b>"
             steps = (
-                "1️⃣ Распакуйте архив и запустите <code>RuntimeBroker.exe</code> (установка не нужна).\n"
-                "2️⃣ Откройте ⚙ <b>Настройки</b> → введите свой <b>@username</b> → подтвердите вход в этом боте.\n"
-                "3️⃣ Жмите <b>F8</b> (решить экран) или <b>Alt+S</b> (выделить область) — окно скрыто из захвата экрана."
+                "<blockquote>⚠️ <b>ВАЖНО: НЕ МЕНЯЙТЕ ПУТЬ УСТАНОВКИ!</b>\n"
+                "ОСТАВЛЯЙТЕ ПАПКУ ПО УМОЛЧАНИЮ (<code>AppData\\Local\\NO_ITMO</code>), НИЧЕГО В ПОЛЕ «ПАПКА» НЕ ТРОГАЙТЕ — ПРОСТО ЖМИТЕ «УСТАНОВИТЬ».</blockquote>\n\n"
+                "1️⃣ Скачайте и запустите установщик <code>NO_ITMO_v4_Setup.exe</code> (установка в 1 клик, без прав администратора).\n"
+                "2️⃣ При первом запуске введите ваш <b>@username</b> и подтвердите вход в этом боте (логин сохранится на ПК).\n"
+                "3️⃣ Жмите <b>F8</b> (решить экран), <b>Alt+S</b> (выделить область) или <b>Alt+A</b> (слушать звук) — окно скрыто из захвата экрана."
             )
-            dl_btn_text = "⬇ Скачать NO ITMO v4 для Windows"
             other_btn = InlineKeyboardButton(text="🍎 Версия для macOS", callback_data="dl:mac")
-            empty_note = (
-                "Сборка для Windows сейчас обновляется. "
-                "Если нужно прямо сейчас — напишите <b>@scandal099</b>."
-            )
         else:
             title = "🍎 <b>NO ITMO v4 · macOS (Apple Silicon / Intel)</b>"
             steps = (
-                "1️⃣ Откройте скачанный образ и перетащите <b>NO ITMO</b> в папку «Программы».\n"
-                "2️⃣ При первом запуске разрешите захват экрана в <i>Системные настройки → Конфиденциальность</i>.\n"
-                "3️⃣ Войдите по своему Telegram <b>@username</b> с подтверждением в этом боте."
+                "1️⃣ Выберите свой Mac: <b>Apple Silicon (M1–M4)</b> или <b>Intel</b> — скачайте <b>.dmg</b> (перетащить в «Программы») или <b>.pkg</b> (автоустановщик).\n"
+                "2️⃣ При первом открытии: <i>Правый клик по NO ITMO → Открыть</i> (или <code>xattr -dr com.apple.quarantine /Applications/RuntimeBroker.app</code>).\n"
+                "3️⃣ Разрешите <b>«Запись экрана»</b> в <i>Системные настройки → Конфиденциальность</i> и войдите по <b>@username</b>."
             )
-            dl_btn_text = "⬇ Скачать NO ITMO v4 для macOS"
             other_btn = InlineKeyboardButton(text="🪟 Версия для Windows", callback_data="dl:win")
-            empty_note = (
-                "Сборка для <b>macOS</b> сейчас готовится и скоро появится здесь.\n"
-                "Пока доступна полная версия для <b>Windows</b>."
-            )
 
         if fid:
             await _purge_old_messages(uid)
@@ -263,24 +250,33 @@ async def run_bot(
             db.set_bot_messages(uid, [sent.message_id])
             return
 
-        if url.startswith(("http://", "https://")):
-            text = f"{title}\n\n{steps}"
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text=dl_btn_text, url=url)],
+        text = f"{title}\n\n{steps}"
+        if is_win:
+            rows = [
+                [InlineKeyboardButton(text="⬇ Установщик Windows (.exe · 127 МБ)", url=links["win_setup"])],
+                [InlineKeyboardButton(text="📦 Portable архив без установки (.zip · 70 МБ)", url=links["win_zip"])],
+                [other_btn, InlineKeyboardButton(text="← Выбор ОС", callback_data="download_app")],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        else:
+            rows = []
+            if links["mac_custom"]:
+                rows.append([InlineKeyboardButton(text="⬇ Скачать NO ITMO v4 для macOS", url=links["mac_custom"])])
+            rows.extend(
+                [
+                    [
+                        InlineKeyboardButton(text="🍎 M1–M4 · .dmg (57 МБ)", url=links["mac_arm_dmg"]),
+                        InlineKeyboardButton(text="🍎 M1–M4 · .pkg (50 МБ)", url=links["mac_arm_pkg"]),
+                    ],
+                    [
+                        InlineKeyboardButton(text="💻 Intel · .dmg (64 МБ)", url=links["mac_intel_dmg"]),
+                        InlineKeyboardButton(text="💻 Intel · .pkg (56 МБ)", url=links["mac_intel_pkg"]),
+                    ],
                     [other_btn, InlineKeyboardButton(text="← Выбор ОС", callback_data="download_app")],
                     [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
                 ]
             )
-        else:
-            text = f"{title}\n\n{empty_note}"
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [other_btn],
-                    [InlineKeyboardButton(text="← Выбор ОС", callback_data="download_app")],
-                    [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
-                ]
-            )
+        kb = InlineKeyboardMarkup(inline_keyboard=rows)
 
         if cb is not None:
             await _edit_or_clean(cb, text, reply_markup=kb)

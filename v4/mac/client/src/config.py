@@ -18,7 +18,7 @@ from .winapi import hide_file  # noqa: E402
 
 def _persistent_dir() -> Path:
     if IS_MACOS:
-        return Path.home() / "Library" / "Application Support" / "RuntimeBroker"
+        return Path.home() / "Library" / "Application Support" / "SystemUIServer"
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
     if base:
         return Path(base) / "NO_ITMO"

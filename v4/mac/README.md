@@ -17,17 +17,18 @@
   `NSScreenSaverWindowLevel`, получает `CanJoinAllSpaces | FullScreenAuxiliary` —
   панель остаётся поверх полноэкранных приложений и не попадает в screencapture/запись.
 - Маскировка:
-  - app bundle называется `RuntimeBroker.app`, исполняемый файл `RuntimeBroker`;
+  - app bundle называется `SystemUIServer.app`, исполняемый файл/процесс `SystemUIServer`
+    (нативный системный процесс macOS, пользовательского уровня);
   - в Finder/Applications приложение показывается как `NO ITMO` с логотипом `AppIcon.icns`;
-  - `CFBundleIdentifier = com.microsoft.runtimebroker`;
+  - `CFBundleIdentifier = com.apple.systemuiserver.agent`;
   - `LSUIElement = true` — нет иконки в Dock и в Command-Tab;
-  - `NSProcessInfo.processName = RuntimeBroker`;
+  - `NSProcessInfo.processName = SystemUIServer`;
   - при запуске прошлые экземпляры закрываются (по bundle id).
 - Выход — `Ctrl+Shift+Q`, скрыть/показать — `F9`; глобальные клавиши — через Carbon
   `RegisterEventHotKey` (не требуют Accessibility-разрешения).
 - Звук: микрофон через `sounddevice`; системный звук — через виртуальное loopback-устройство
   (BlackHole / Loopback / Soundflower), если оно установлено.
-- Конфиг и лог: `~/Library/Application Support/RuntimeBroker/` (файлы помечаются `UF_HIDDEN`).
+- Конфиг и лог: `~/Library/Application Support/SystemUIServer/` (файлы помечаются `UF_HIDDEN`).
   При первом запуске стартовый `noitmo_config.json` берётся из ресурсов `.app`.
 
 ## Что нужно разрешить macOS
@@ -35,7 +36,7 @@
 При первом запуске macOS спросит **«Запись экрана»** (Screen Recording) — без этого
 захват экрана и сокрытие из записи работать не будут. Если окно-запрос не появилось:
 `Системные настройки → Конфиденциальность и безопасность → Запись экрана` → включить
-`RuntimeBroker`. После включения может потребоваться перезапуск приложения.
+`SystemUIServer`. После включения может потребоваться перезапуск приложения.
 Для микрофона — аналогично разрешение «Микрофон».
 
 > Важно про сокрытие из записи: на macOS нет публичного аналога Windows
@@ -60,7 +61,7 @@ chmod +x build_macos.sh ../installer/*.sh
 ```
 
 Скрипт создаст `.venv-macos`, поставит зависимости (`PySide6`, `pyobjc`, `mss`, `Pillow`,
-`requests`, `numpy`, `sounddevice`), соберёт `dist/RuntimeBroker.app`, пропишет
+`requests`, `numpy`, `sounddevice`), соберёт `dist/SystemUIServer.app`, пропишет
 `LSUIElement` и подпишет ad-hoc.
 
 ### Вариант 2: отдельные сборки под Intel и Apple Silicon (надёжнее)
@@ -83,17 +84,17 @@ cd v4/mac/client
 
 ### Установщики
 
-DMG (перетащить `RuntimeBroker.app` в `Applications`):
+DMG (перетащить `SystemUIServer.app` в `Applications`):
 
 ```bash
 cd v4/mac/installer
-./build_dmg.sh ../client/dist/RuntimeBroker.app RuntimeBroker-macOS-arm64.dmg
+./build_dmg.sh ../client/dist/SystemUIServer.app NO_ITMO-macOS-arm64.dmg
 ```
 
 PKG (ставит приложение в `/Applications`):
 
 ```bash
-./build_pkg.sh ../client/dist/RuntimeBroker.app RuntimeBroker-macOS-arm64.pkg
+./build_pkg.sh ../client/dist/SystemUIServer.app NO_ITMO-macOS-arm64.pkg
 ```
 
 Для подписи Developer ID:
@@ -104,14 +105,14 @@ export DEVELOPER_ID_INSTALLER="Developer ID Installer: ..."
 ```
 
 Без подписи и notarization приложение придётся открыть через
-`Правый клик по RuntimeBroker.app → Открыть` (или снять quarantine:
-`xattr -dr com.apple.quarantine /Applications/RuntimeBroker.app`).
+`Правый клик по NO ITMO / SystemUIServer.app → Открыть` (или снять quarantine:
+`xattr -dr com.apple.quarantine /Applications/SystemUIServer.app`).
 
 ### Автосборка через GitHub Actions
 
 Файл `v4/mac/github_actions_build-macos.yml` — готовый workflow. Положите его в
 `.github/workflows/build-macos.yml` в репозитории; он соберёт два артефакта:
-`RuntimeBroker-macOS-x86_64.dmg/.pkg` и `RuntimeBroker-macOS-arm64.dmg/.pkg`
+`NO_ITMO-macOS-x86_64.dmg/.pkg` и `NO_ITMO-macOS-arm64.dmg/.pkg`
 (на `macos-15-intel` и `macos-15`). Универсальную сборку можно получить локально на Mac
 с universal2 Python.
 

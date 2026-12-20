@@ -1,4 +1,4 @@
-name: Build macOS RuntimeBroker
+name: Build macOS NO ITMO
 
 on:
   workflow_dispatch:
@@ -31,14 +31,14 @@ jobs:
       - name: Build DMG and PKG
         run: |
           v4/mac/installer/build_dmg.sh \
-            v4/mac/client/dist/RuntimeBroker.app \
-            v4/mac/RuntimeBroker-macOS-${{ matrix.arch }}.dmg
+            v4/mac/client/dist/SystemUIServer.app \
+            v4/mac/NO_ITMO-macOS-${{ matrix.arch }}.dmg
           v4/mac/installer/build_pkg.sh \
-            v4/mac/client/dist/RuntimeBroker.app \
-            v4/mac/RuntimeBroker-macOS-${{ matrix.arch }}.pkg
+            v4/mac/client/dist/SystemUIServer.app \
+            v4/mac/NO_ITMO-macOS-${{ matrix.arch }}.pkg
       - uses: actions/upload-artifact@v4
         with:
-          name: RuntimeBroker-macOS-${{ matrix.arch }}
+          name: NO_ITMO-macOS-${{ matrix.arch }}
           path: |
-            v4/mac/RuntimeBroker-macOS-${{ matrix.arch }}.dmg
-            v4/mac/RuntimeBroker-macOS-${{ matrix.arch }}.pkg
+            v4/mac/NO_ITMO-macOS-${{ matrix.arch }}.dmg
+            v4/mac/NO_ITMO-macOS-${{ matrix.arch }}.pkg

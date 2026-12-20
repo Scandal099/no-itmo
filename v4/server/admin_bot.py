@@ -22,7 +22,7 @@ from aiogram.types import (
     Message,
 )
 
-from .db import PLANS, Database
+from .db import PLANS, Database, resolve_download_links
 from .payments import PaymentGateways
 from .router import LLMRouter
 from .treasury import TreasuryEngine
@@ -347,8 +347,9 @@ async def run_admin_bot(
         if not _is_owner(cb.from_user.id):
             await cb.answer("Только для владельца.", show_alert=True)
             return
-        win_v = db.get_setting("dl_win_url") or ("Telegram-файл" if db.get_setting("dl_win_file_id") else "не задано")
-        mac_v = db.get_setting("dl_mac_url") or ("Telegram-файл" if db.get_setting("dl_mac_file_id") else "не задано")
+        dl = resolve_download_links(db)
+        win_v = ("Telegram-файл" if dl["win_file_id"] else dl["win_setup"])
+        mac_v = ("Telegram-файл" if dl["mac_file_id"] else f"{dl['mac_arm_dmg']} (Intel: {dl['mac_intel_dmg']})")
         await cb.message.answer(
             "📥 <b>Сборки для скачивания (Win / macOS):</b>\n\n"
             f"• Windows: <code>{html.escape(win_v)}</code>\n"

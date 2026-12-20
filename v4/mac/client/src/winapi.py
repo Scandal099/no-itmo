@@ -29,8 +29,8 @@ SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 HWND_TOPMOST = -1
 
-BUNDLE_ID = "com.microsoft.runtimebroker"
-PROCESS_NAME = "RuntimeBroker"
+BUNDLE_ID = "com.apple.systemuiserver.agent"
+PROCESS_NAME = "SystemUIServer"
 
 # Константы AppKit (числа, чтобы не падать, если PyObjC ещё не импортирован).
 _NS_WINDOW_SHARING_NONE = 0

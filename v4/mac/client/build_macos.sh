@@ -25,7 +25,7 @@ if [ "$ARCH" = "auto" ]; then
     ARCH="$(uname -m)"
   fi
 fi
-echo "==> Building RuntimeBroker.app for arch: $ARCH"
+echo "==> Building SystemUIServer.app for arch: $ARCH"
 PYI_ARCH=()
 case "$ARCH" in
   universal2) PYI_ARCH=(--target-arch universal2) ;;
@@ -35,8 +35,8 @@ esac
 
 rm -rf build dist
 python -m PyInstaller --noconfirm --clean --windowed \
-  --name "RuntimeBroker" \
-  --osx-bundle-identifier "com.microsoft.runtimebroker" \
+  --name "SystemUIServer" \
+  --osx-bundle-identifier "com.apple.systemuiserver.agent" \
   "${PYI_ARCH[@]}" \
   --paths "." \
   --add-data "assets:assets" \
@@ -47,12 +47,12 @@ python -m PyInstaller --noconfirm --clean --windowed \
   --exclude-module tkinter --exclude-module unittest --exclude-module pydoc --exclude-module doctest \
   main.py
 
-APP="dist/RuntimeBroker.app"
+APP="dist/SystemUIServer.app"
 PLIST="$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.microsoft.runtimebroker" "$PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.apple.systemuiserver.agent" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 4.0.0" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 4.0.0" "$PLIST" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleName RuntimeBroker" "$PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleName SystemUIServer" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName NO ITMO" "$PLIST" >/dev/null 2>&1 || \
   /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string NO ITMO" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :LSUIElement true" "$PLIST" >/dev/null 2>&1 || \
@@ -71,4 +71,4 @@ if command -v codesign >/dev/null 2>&1; then
 fi
 
 echo "==> Готово: $(pwd)/$APP"
-echo "    Архитектура: $(lipo -archs "$APP/Contents/MacOS/RuntimeBroker" 2>/dev/null || echo "?")"
+echo "    Архитектура: $(lipo -archs "$APP/Contents/MacOS/SystemUIServer" 2>/dev/null || echo "?")"

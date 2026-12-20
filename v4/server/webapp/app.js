@@ -361,9 +361,11 @@
       has_used_trial: !emptyPreview,
       api_url: "https://no-itmo-scandal099.waw0.amvera.tech",
       bot_username: "no_itmo_bot",
-      download_url_win: "",
-      download_url_mac: "",
-      download_win_tg_file: true,
+      download_url_win: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/NO_ITMO_v4_Setup.exe",
+      download_url_mac: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.dmg",
+      download_url_mac_arm_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.dmg",
+      download_url_mac_intel_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-x86_64.dmg",
+      download_win_tg_file: false,
       download_mac_tg_file: false,
       tickets: [
         { code: "T-4821", status: "answered", message: "Как подключить второй ПК?", reply: "Просто войдите по @username на втором ПК — лимит до 2 устройств.", created_at: Date.now() / 1000 - 3600 },
@@ -1209,21 +1211,24 @@
     haptic("impact");
     const d = state.data || {};
     const botUser = d.bot_username || "no_itmo_bot";
-    const url = osKey === "win" ? d.download_url_win : d.download_url_mac;
+    let url = "";
+    if (osKey === "win") {
+      url = d.download_url_win || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/NO_ITMO_v4_Setup.exe";
+    } else if (osKey === "mac_intel") {
+      url = d.download_url_mac_intel_dmg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-x86_64.dmg";
+    } else {
+      url = d.download_url_mac_arm_dmg || d.download_url_mac || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.dmg";
+    }
     const hasFile = osKey === "win" ? d.download_win_tg_file : d.download_mac_tg_file;
     if (url && /^https?:\/\//i.test(url) && !/t\.me\/no_itmo_bot\/?$/i.test(url)) {
       openPayLink(url);
       return;
     }
     if (hasFile) {
-      openPayLink("https://t.me/" + botUser + "?start=dl_" + osKey);
+      openPayLink("https://t.me/" + botUser + "?start=dl_" + (osKey === "win" ? "win" : "mac"));
       return;
     }
-    if (osKey === "mac") {
-      showToast("Сборка для macOS скоро выйдет · пока доступна Windows");
-    } else {
-      openPayLink("https://t.me/" + botUser + "?start=dl_win");
-    }
+    openPayLink("https://t.me/" + botUser + "?start=dl_" + (osKey === "win" ? "win" : "mac"));
   }
 
   document.getElementById("sheet-close-btn").addEventListener("click", () => checkoutDialog.close());
@@ -1250,7 +1255,11 @@
   const dlWinBtn = document.getElementById("dl-win-btn");
   if (dlWinBtn) dlWinBtn.addEventListener("click", () => openAppDownload("win"));
   const dlMacBtn = document.getElementById("dl-mac-btn");
-  if (dlMacBtn) dlMacBtn.addEventListener("click", () => openAppDownload("mac"));
+  if (dlMacBtn) dlMacBtn.addEventListener("click", () => openAppDownload("mac_arm"));
+  const dlMacArmBtn = document.getElementById("dl-mac-arm-btn");
+  if (dlMacArmBtn) dlMacArmBtn.addEventListener("click", () => openAppDownload("mac_arm"));
+  const dlMacIntelBtn = document.getElementById("dl-mac-intel-btn");
+  if (dlMacIntelBtn) dlMacIntelBtn.addEventListener("click", () => openAppDownload("mac_intel"));
   const sbpBtnEl = document.getElementById("pay-sbp-btn");
   if (sbpBtnEl) sbpBtnEl.addEventListener("click", () => startPayment("sbp"));
   const sbpStubBack = document.getElementById("sbp-stub-back-btn");
