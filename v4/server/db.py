@@ -1225,7 +1225,7 @@ class Database:
         if row["status"] != "active":
             return False, "Ключ заблокирован. Обратитесь в поддержку.", None
         if now > float(row["expires_at"]):
-            return False, "Срок действия подписки истёк. Продлите доступ в боте.", None
+            return False, "Срок действия подписки истёк. Продлите тариф или введите промокод в @no_itmo_bot.", None
 
         dev = self._conn.execute(
             "SELECT 1 FROM devices WHERE license_key = ? AND hwid = ?", (key, hwid)

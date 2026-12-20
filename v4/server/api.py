@@ -980,6 +980,19 @@ def create_app(
         _tg_auth_rate[rate_key] = now_m
 
         user = db_inst.find_tg_user(raw_user)
+        if user:
+            existing_lic = db_inst.get_user_license(int(user["tg_user_id"]))
+            if existing_lic is not None:
+                if existing_lic.get("status") != "active":
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Ключ заблокирован. Обратитесь в поддержку в @no_itmo_bot.",
+                    )
+                if existing_lic.get("expired"):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Срок действия подписки истёк. Продлите тариф или введите промокод в @no_itmo_bot (раздел «Шоп»).",
+                    )
         auth_req = db_inst.create_tg_auth_request(
             tg_user_id=int(user["tg_user_id"]) if user else None,
             username=raw_user,

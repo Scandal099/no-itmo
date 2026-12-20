@@ -160,13 +160,18 @@
             <span class="badge-mono" id="lic-plan-badge">—</span>
           </div>
 
+          <div class="byok-strip" id="lic-expired-strip" hidden>
+            <span class="byok-strip-text" id="lic-expired-text">ПОДПИСКА ИСТЕКЛА — ПРОДЛИТЕ ТАРИФ ИЛИ ВВЕДИТЕ ПРОМОКОД В ШОПЕ</span>
+            <button type="button" class="btn btn-ghost btn-xs" data-goto="shop">В ШОП →</button>
+          </div>
+
           <div class="tg-id-box">
             <div class="key-meta">ВХОД В ПРИЛОЖЕНИЕ ПО TELEGRAM</div>
             <div class="key-row">
               <code class="key-code" id="tg-handle-text">@username</code>
               <button type="button" class="btn btn-primary btn-sm" id="copy-tg-btn">КОПИРОВАТЬ</button>
             </div>
-            <div class="tg-id-hint">
+            <div class="tg-id-hint" id="tg-id-hint">
               Введите этот <strong>@username</strong> в приложении NO ITMO и нажмите «Подтвердить» в боте или прямо здесь.
             </div>
           </div>

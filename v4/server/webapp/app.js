@@ -557,18 +557,47 @@
     const shopTrialBanner = document.getElementById("shop-trial-banner");
     if (shopTrialBanner) shopTrialBanner.hidden = !!(lic || d.has_used_trial);
 
+    const expiredStrip = document.getElementById("lic-expired-strip");
+    const expiredText = document.getElementById("lic-expired-text");
+    const tgHintEl = document.getElementById("tg-id-hint");
+
     if (lic) {
+      const isBanned = !!(lic.status && lic.status !== "active");
+      const isExpired = !!lic.expired;
       activeBlock.hidden = false;
       emptyBlock.hidden = true;
-      badge.textContent = (lic.plan_title || lic.plan || "ACTIVE").toUpperCase();
+      if (isBanned) {
+        badge.textContent = "ЗАБЛОКИРОВАН";
+      } else if (isExpired) {
+        badge.textContent = "ИСТЁК";
+      } else {
+        badge.textContent = (lic.plan_title || lic.plan || "ACTIVE").toUpperCase();
+      }
+      if (expiredStrip) expiredStrip.hidden = !(isExpired || isBanned);
+      if (expiredText) {
+        expiredText.textContent = isBanned
+          ? "КЛЮЧ ЗАБЛОКИРОВАН — ОБРАТИТЕСЬ В ПОДДЕРЖКУ"
+          : "ПОДПИСКА ИСТЕКЛА — ПРОДЛИТЕ ТАРИФ ИЛИ ВВЕДИТЕ ПРОМОКОД В ШОПЕ";
+      }
+      if (tgHintEl) {
+        if (isBanned) {
+          tgHintEl.textContent = "Ключ заблокирован — вход в приложение недоступен.";
+        } else if (isExpired) {
+          tgHintEl.textContent = "Подписка истекла — вход откроется сразу после покупки тарифа или ввода промокода в «01 ШОП».";
+        } else {
+          tgHintEl.innerHTML = "Введите этот <strong>@username</strong> в приложении NO ITMO и нажмите «Подтвердить» в боте или прямо здесь.";
+        }
+      }
       document.getElementById("lic-key-text").textContent = lic.license_key;
       document.getElementById("m-base").textContent = String(lic.credits_left);
       document.getElementById("m-pro").textContent = String(lic.pro_credits_left);
       const mUltra = document.getElementById("m-ultra");
       if (mUltra) mUltra.textContent = String(lic.ultra_credits_left || 0);
-      document.getElementById("m-exp").textContent = lic.is_lifetime ? "НАВСЕГДА" : fmtDate(lic.expires_at);
+      document.getElementById("m-exp").textContent = lic.is_lifetime
+        ? "НАВСЕГДА"
+        : (isExpired ? "ИСТЁК " + fmtDate(lic.expires_at) : fmtDate(lic.expires_at));
       document.getElementById("m-devs").textContent = "ПК: " + (lic.devices_used || 0) + "/" + (lic.max_devices || 2);
-      document.getElementById("byok-active-strip").hidden = !lic.allow_byok;
+      document.getElementById("byok-active-strip").hidden = !(lic.allow_byok && !isExpired && !isBanned);
 
       const devBox = document.getElementById("devices-list");
       const devs = d.devices || [];
@@ -579,8 +608,10 @@
           for (const dv of devs) {
             const row = document.createElement("div");
             row.className = "device-row";
+            const dName = String(dv.device_name || "").trim();
+            const devLabel = (!dName || dName.toUpperCase() === "ПК") ? "Устройство" : ("ПК: " + dName);
             row.innerHTML =
-              "<span>ПК: " + escapeHtml(dv.device_name || "Windows PC") + "</span>" +
+              "<span>" + escapeHtml(devLabel) + "</span>" +
               "<span>#" + escapeHtml(dv.hwid_short || "") + "</span>";
             devBox.appendChild(row);
           }
@@ -592,6 +623,10 @@
       activeBlock.hidden = true;
       emptyBlock.hidden = false;
       badge.textContent = "НЕТ ТАРИФА";
+      if (expiredStrip) expiredStrip.hidden = true;
+      if (tgHintEl) {
+        tgHintEl.innerHTML = "Введите этот <strong>@username</strong> в приложении NO ITMO и нажмите «Подтвердить» в боте или прямо здесь.";
+      }
       const trialBtn = document.getElementById("activate-trial-btn");
       if (trialBtn) trialBtn.hidden = !!d.has_used_trial;
     }

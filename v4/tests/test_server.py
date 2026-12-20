@@ -1042,6 +1042,22 @@ class ServerTests(unittest.TestCase):
                 )
                 self.assertEqual(r_byok.status_code, 403)
 
+                # Истёкший друг сразу получает 403 при попытке входа по @username (без бесполезного пуша в TG)
+                r_exp_auth = client.post(
+                    "/v1/auth/tg/start",
+                    json={"username": "friend_a", "hwid": "mac-hwid-1", "device_name": "MacBook Air"},
+                )
+                self.assertEqual(r_exp_auth.status_code, 403)
+                self.assertIn("истёк", r_exp_auth.json()["detail"].lower())
+
+                # Новый юзер без ключа всё ещё может начать вход (получит автотриал при подтверждении)
+                self.db.upsert_tg_user(70004, "fresh_user", "Fresh")
+                r_new_auth = client.post(
+                    "/v1/auth/tg/start",
+                    json={"username": "fresh_user", "hwid": "mac-hwid-2", "device_name": "MacBook Air"},
+                )
+                self.assertEqual(r_new_auth.status_code, 200)
+
                 # Друг может сразу активировать обычный пакет FREEPACK и получить pack250 без BYOK
                 ok_p, _, res_p = self.db.redeem_promo_code(70002, "FREEPACK")
                 self.assertTrue(ok_p)
@@ -1049,6 +1065,16 @@ class ServerTests(unittest.TestCase):
                 self.assertFalse(res_p["license"]["allow_byok"])
                 self.assertFalse(res_p["license"]["expired"])
                 self.assertEqual(res_p["license"]["credits_left"], 225)
+
+                # После активации промокода вход по @username сразу проходит!
+                ok_a, _, data_a = self.db.approve_tg_auth_request(
+                    self.db.create_tg_auth_request(
+                        tg_user_id=70002, username="friend_a", hwid="mac-hwid-1", device_name="MacBook Air"
+                    )["request_id"],
+                    70002,
+                )
+                self.assertTrue(ok_a)
+                self.assertEqual(data_a["license"]["plan"], "pack250")
         finally:
             for k, v in prev_env.items():
                 if v is None:

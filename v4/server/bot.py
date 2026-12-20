@@ -424,23 +424,36 @@ async def run_bot(
     def _license_card(lic: dict) -> str:
         dl = f"\nСкачать программу: {download_url}" if download_url else ""
         srv = f"\nСервер: <code>{api_url}</code>" if api_url else ""
+        is_banned = str(lic.get("status") or "active") != "active"
+        is_expired = bool(lic.get("expired"))
         exp_str = "Навсегда ♾" if lic.get("is_lifetime") else _fmt_date(lic["expires_at"])
-        byok_line = "\n🌐 Свой API + РФ-хост без VPN: <b>Открыт навсегда ✓</b>" if lic.get("allow_byok") else ""
+        byok_line = "\n🌐 Свой API + РФ-хост без VPN: <b>Открыт навсегда ✓</b>" if (lic.get("allow_byok") and not is_expired and not is_banned) else ""
         ultra_left = int(lic.get("ultra_credits_left", 0))
         ultra_line = f"\n🔥 Ultra (Gemini 4 Carbon): <b>{ultra_left}</b>" if ultra_left > 0 else ""
-        footer_hint = (
-            "Войдите в NO ITMO по своему Telegram @username (или по ключу выше). "
-            "РФ-хост API без VPN и гайд доступны в разделе «02 ЛК → РФ-хост API» внутри NO ITMO App."
-            if lic.get("allow_byok")
-            else "Войдите в NO ITMO просто по своему Telegram @username (подтверждение придёт сюда в бота) — VPN не нужен."
-        )
+        if is_banned:
+            status_line = "🚫 Статус: <b>Ключ заблокирован</b>"
+            footer_hint = "Ключ заблокирован — обратитесь в поддержку в разделе «Поддержка»."
+        elif is_expired:
+            status_line = f"🔴 Статус: <b>Подписка истекла ({exp_str})</b>"
+            footer_hint = (
+                "Вход в приложение закрыт, пока подписка не продлена.\n"
+                "Откройте <b>🛒 Шоп</b>, чтобы оформить тариф, или нажмите <b>🎟 Промокод</b>."
+            )
+        else:
+            status_line = f"⏳ Действует до: <b>{exp_str}</b>"
+            footer_hint = (
+                "Войдите в NO ITMO по своему Telegram @username (или по ключу выше). "
+                "РФ-хост API без VPN и гайд доступны в разделе «02 ЛК → РФ-хост API» внутри NO ITMO App."
+                if lic.get("allow_byok")
+                else "Войдите в NO ITMO просто по своему Telegram @username (подтверждение придёт сюда в бота) — VPN не нужен."
+            )
         return (
             f"🔑 <b>Ваш ключ:</b> <code>{lic['license_key']}</code>\n"
             f"📦 Тариф: <b>{PLANS.get(lic['plan'], {}).get('title', lic['plan'])}</b>\n"
             f"⚡ Fast (Helium быстро): <b>{lic['credits_left']}</b>\n"
             f"🧠 Pro (Helium глубокий): <b>{lic['pro_credits_left']}</b>"
             f"{ultra_line}\n"
-            f"⏳ Действует до: <b>{exp_str}</b>"
+            f"{status_line}"
             f"{byok_line}{srv}{dl}\n\n"
             f"{footer_hint}"
         )
