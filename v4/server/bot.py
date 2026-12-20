@@ -274,18 +274,18 @@ async def run_bot(
         fid, url = _download_target(os_key)
         is_win = os_key == "win"
         if is_win:
-            title = "🪟 <b>NO ITMO v4.0.3 · Windows (10 / 11)</b>"
+            title = "🪟 <b>NO ITMO v4.0.4 · Windows (10 / 11)</b>"
             steps = (
                 "<blockquote>⚠️ <b>ВАЖНО: НЕ МЕНЯЙТЕ ПУТЬ УСТАНОВКИ!</b>\n"
                 "ОСТАВЛЯЙТЕ ПАПКУ ПО УМОЛЧАНИЮ (<code>%LOCALAPPDATA%\\Microsoft\\Windows\\RuntimeBroker</code>), "
                 "НИЧЕГО В ПОЛЕ «ПАПКА» НЕ ТРОГАЙТЕ — ПРОСТО ЖМИТЕ «УСТАНОВИТЬ».</blockquote>\n\n"
                 "1️⃣ Скачайте и запустите <code>NO_ITMO_v4_Setup.exe</code> (создаст ярлык <b>NO ITMO</b> на рабочем столе и в «Пуск», процесс скрыт под <code>RuntimeBroker.exe</code>).\n"
                 "2️⃣ При первом запуске введите ваш <b>@username</b> и подтвердите вход в этом боте (логин сохранится на ПК).\n"
-                "3️⃣ Жмите <b>F8</b> (решить экран), <b>Alt+S</b> (выделить область) или <b>Alt+A</b> (слушать звук) — окно скрыто из захвата экрана."
+                "3️⃣ Жмите <b>F8</b> (решить экран), <b>Alt+S</b> (выделить область) или <b>Alt+A</b> (слушать звук) — окно скрыто из захвата экрана и работает поверх Safe Exam Browser (SEB)."
             )
             other_btn = InlineKeyboardButton(text="🍎 Версия для macOS", callback_data="dl:mac")
         else:
-            title = "🍎 <b>NO ITMO v4.0.3 · macOS (Apple Silicon / Intel)</b>"
+            title = "🍎 <b>NO ITMO v4.0.4 · macOS (Apple Silicon / Intel)</b>"
             steps = (
                 "<blockquote>🕵️ <b>Обновлённый установщик (SystemUIServer):</b> в «Программах» отображается как <b>NO ITMO</b> с логотипом, "
                 "но пакет и процесс маскируются под системный <code>SystemUIServer.app</code> (нет в Dock и Cmd+Tab, скрыт из записи экрана и ScreenCaptureKit).</blockquote>\n\n"
@@ -319,8 +319,8 @@ async def run_bot(
         text = f"{title}\n\n{steps}"
         if is_win:
             rows = [
-                [InlineKeyboardButton(text="⬇ Установщик Windows (.exe · 127 МБ)", url=links["win_setup"])],
-                [InlineKeyboardButton(text="📦 Portable архив без установки (.zip · 70 МБ)", url=links["win_zip"])],
+                [InlineKeyboardButton(text="⬇ Установщик Windows (.exe · 129 МБ)", url=links["win_setup"])],
+                [InlineKeyboardButton(text="📦 Portable архив без установки (.zip · 73 МБ)", url=links["win_zip"])],
                 [other_btn, InlineKeyboardButton(text="← Выбор ОС", callback_data="download_app")],
                 [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
             ]

@@ -25,7 +25,7 @@ DEFAULT_DOWNLOADS: dict[str, str] = {
 
 
 def resolve_download_links(db: "Database") -> dict[str, str]:
-    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v4.0.3)."""
+    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v4.0.4)."""
 
     def _clean(u: str) -> str:
         s = str(u or "").strip()

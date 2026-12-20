@@ -367,12 +367,12 @@
       has_used_trial: !emptyPreview,
       api_url: "https://no-itmo-scandal099.waw0.amvera.tech",
       bot_username: "no_itmo_bot",
-      download_url_win: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO_v4_Setup.exe",
-      download_url_mac: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.dmg",
-      download_url_mac_arm_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.dmg",
-      download_url_mac_arm_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.pkg",
-      download_url_mac_intel_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.dmg",
-      download_url_mac_intel_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.pkg",
+      download_url_win: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO_v4_Setup.exe",
+      download_url_mac: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.dmg",
+      download_url_mac_arm_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.dmg",
+      download_url_mac_arm_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.pkg",
+      download_url_mac_intel_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.dmg",
+      download_url_mac_intel_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.pkg",
       download_win_tg_file: false,
       download_mac_tg_file: false,
       tickets: [
@@ -1390,15 +1390,15 @@
     const botUser = d.bot_username || "no_itmo_bot";
     let url = "";
     if (osKey === "win") {
-      url = d.download_url_win || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO_v4_Setup.exe";
+      url = d.download_url_win || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO_v4_Setup.exe";
     } else if (osKey === "mac_arm_pkg") {
-      url = d.download_url_mac_arm_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.pkg";
+      url = d.download_url_mac_arm_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.pkg";
     } else if (osKey === "mac_intel") {
-      url = d.download_url_mac_intel_dmg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.dmg";
+      url = d.download_url_mac_intel_dmg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.dmg";
     } else if (osKey === "mac_intel_pkg") {
-      url = d.download_url_mac_intel_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.pkg";
+      url = d.download_url_mac_intel_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.pkg";
     } else {
-      url = d.download_url_mac_arm_dmg || d.download_url_mac || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.dmg";
+      url = d.download_url_mac_arm_dmg || d.download_url_mac || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.dmg";
     }
     const hasFile = osKey === "win" ? d.download_win_tg_file : d.download_mac_tg_file;
     if (url && /^https?:\/\//i.test(url) && !/t\.me\/no_itmo_bot\/?$/i.test(url)) {
