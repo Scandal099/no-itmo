@@ -1,0 +1,35 @@
+{
+  "woman_recline": {
+    "w": 363,
+    "h": 204,
+    "muzzle_x": 0.8398,
+    "muzzle_y": 0.1934
+  },
+  "woman_kneel": {
+    "w": 668,
+    "h": 804,
+    "muzzle_x": 1.0,
+    "muzzle_y": 0.162
+  },
+  "ak_stencil": {
+    "w": 601,
+    "h": 184,
+    "muzzle_x": 0.9917,
+    "muzzle_y": 0.2484,
+    "breech_x": 0.48,
+    "breech_y": 0.24
+  },
+  "bullet_rifle": {
+    "w": 228,
+    "h": 99
+  },
+  "bullet_rifle_full": {
+    "w": 702,
+    "h": 149
+  },
+  "bullet_pistol": {
+    "w": 178,
+    "h": 152,
+    "angle_deg": 24.81
+  }
+}

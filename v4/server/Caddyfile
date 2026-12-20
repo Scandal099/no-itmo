@@ -1,0 +1,7 @@
+# Замените api.your-domain.com на ваш домен (A-запись напрямую на IP VPS, БЕЗ облачка Cloudflare!)
+api.your-domain.com {
+    reverse_proxy api:8080 {
+        # Мгновенная передача SSE-чанков без буферизации
+        flush_interval -1
+    }
+}

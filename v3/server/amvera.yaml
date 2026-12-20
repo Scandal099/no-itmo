@@ -1,0 +1,17 @@
+version: null
+meta:
+  environment: python
+  toolchain:
+    name: pip
+    version: "3.12"
+
+build:
+  requirementsPath: requirements.txt
+  useCache: true
+
+run:
+  scriptName: run_server.py
+  persistenceMount: /app/data
+  containerPort: 7860
+
+serviceType: compute

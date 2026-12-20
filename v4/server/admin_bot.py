@@ -1,0 +1,756 @@
+"""Отдельный Telegram-бот владельца NO ITMO (@no_itmo_admin_bot): уведомления, тикеты, промокоды, статистика, казначейство."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import html
+import io
+import json
+import logging
+import os
+from typing import Any
+
+import aiohttp
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from .db import PLANS, Database
+from .payments import PaymentGateways
+from .router import LLMRouter
+from .treasury import TreasuryEngine
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+log = logging.getLogger("v4.admin_bot")
+
+
+def get_admin_bot_token() -> str:
+    """Токен админ-бота для всех уведомлений владельцу (с fallback на основной бот, только если ADMIN_BOT_TOKEN не задан)."""
+    return (os.getenv("ADMIN_BOT_TOKEN", "").strip() or os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
+
+
+def _fmt_date(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
+
+
+async def notify_admin_ticket(
+    ticket: dict[str, Any],
+    *,
+    lic: dict[str, Any] | None = None,
+    source: str = "Бот",
+    photo_bytes: bytes | None = None,
+    photo_filename: str = "screenshot.jpg",
+) -> bool:
+    """Отправить уведомление о новом тикете поддержки в админ-бот с кнопками ответа и закрытия."""
+    token = get_admin_bot_token()
+    admin_tg = int(os.getenv("ADMIN_TG_ID", "0") or 0)
+    if not token or admin_tg <= 0:
+        return False
+
+    uid = int(ticket.get("tg_user_id") or 0)
+    uname = str(ticket.get("username") or "").strip().lstrip("@")
+    u_label = f"@{html.escape(uname)}" if uname else f"ID {uid}"
+    lic_str = f"{lic['license_key']} ({lic['plan']})" if lic else "нет ключа"
+    code = str(ticket.get("code") or "")
+    text = (
+        f"🎫 <b>Новый тикет #{html.escape(code)}</b> ({html.escape(source)})\n"
+        f"• От: <b>{u_label}</b> (<code>{uid}</code>)\n"
+        f"• Ключ: <code>{html.escape(lic_str)}</code>\n\n"
+        f"💬 {html.escape(str(ticket.get('message') or ''))}"
+    )
+    reply_markup = {
+        "inline_keyboard": [
+            [
+                {"text": f"💬 Ответить #{code}", "callback_data": f"adm_t_reply:{code}"},
+                {"text": "✅ Закрыть", "callback_data": f"adm_t_close:{code}"},
+            ]
+        ]
+    }
+    try:
+        async with aiohttp.ClientSession() as sess:
+            if photo_bytes:
+                form = aiohttp.FormData()
+                form.add_field("chat_id", str(admin_tg))
+                form.add_field("caption", text[:1024])
+                form.add_field("parse_mode", "HTML")
+                form.add_field("reply_markup", json.dumps(reply_markup, ensure_ascii=False))
+                form.add_field("photo", photo_bytes, filename=photo_filename, content_type="image/jpeg")
+                async with sess.post(f"https://api.telegram.org/bot{token}/sendPhoto", data=form, timeout=15) as resp:
+                    res = await resp.json(content_type=None)
+                    return bool(isinstance(res, dict) and res.get("ok"))
+            body = {
+                "chat_id": admin_tg,
+                "parse_mode": "HTML",
+                "text": text,
+                "reply_markup": reply_markup,
+            }
+            async with sess.post(f"https://api.telegram.org/bot{token}/sendMessage", json=body, timeout=12) as resp:
+                res = await resp.json(content_type=None)
+                return bool(isinstance(res, dict) and res.get("ok"))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Не удалось доставить тикет #%s в админ-бот: %s", code, exc)
+        return False
+
+
+async def deliver_ticket_reply_to_user(tg_user_id: int, ticket_code: str, reply_text: str) -> tuple[bool, str]:
+    """Доставить ответ поддержки пользователю через основной пользовательский бот (@no_itmo_bot)."""
+    user_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not user_token:
+        return False, "Не задан TELEGRAM_BOT_TOKEN пользовательского бота."
+    body = {
+        "chat_id": int(tg_user_id),
+        "parse_mode": "HTML",
+        "text": f"💬 <b>Ответ поддержки по тикету #{html.escape(ticket_code)}:</b>\n\n{html.escape(reply_text)}",
+        "reply_markup": {
+            "inline_keyboard": [
+                [{"text": "📝 Новое обращение", "callback_data": "ticket:new"}],
+                [{"text": "← Главное меню", "callback_data": "back_main"}],
+            ]
+        },
+    }
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async with sess.post(f"https://api.telegram.org/bot{user_token}/sendMessage", json=body, timeout=12) as resp:
+                res = await resp.json(content_type=None)
+                if isinstance(res, dict) and res.get("ok"):
+                    return True, "OK"
+                return False, str((res or {}).get("description") if isinstance(res, dict) else f"HTTP {resp.status}")
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def _admin_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats"),
+                InlineKeyboardButton(text="🎫 Тикеты", callback_data="adm:tickets"),
+            ],
+            [
+                InlineKeyboardButton(text="🎟 Промокоды", callback_data="adm:promos"),
+                InlineKeyboardButton(text="💰 Казначейство", callback_data="adm:treasury"),
+            ],
+            [
+                InlineKeyboardButton(text="🔑 Ключи / Бан", callback_data="adm:keys_help"),
+                InlineKeyboardButton(text="📥 Сборки (Win/Mac)", callback_data="adm:dl_help"),
+            ],
+        ]
+    )
+
+
+def _admin_home_html() -> str:
+    return (
+        "🛠 <b>NO ITMO ADMIN · Панель владельца</b>\n\n"
+        "Сюда приходят все уведомления: новые тикеты поддержки, продажи, сплит казначейства и алерты баланса OpenRouter.\n\n"
+        "<b>Быстрые команды:</b>\n"
+        "• <code>/stats</code> — статистика и баланс OpenRouter\n"
+        "• <code>/tickets</code> · <code>/reply T-XXXX текст</code> — поддержка\n"
+        "• <code>/promo_free КОД ТАРИФ [ЛИМИТ]</code> — бесплатная подписка\n"
+        "• <code>/promo_sale КОД % [ЛИМИТ] [ТАРИФ]</code> — скидка %\n"
+        "• <code>/promos</code> · <code>/promo_del КОД</code> — управление промокодами\n"
+        "• <code>/treasury</code> · <code>/split_now</code> — казначейство\n"
+        "• <code>/genkey [тариф] [дни] [кредиты]</code> · <code>/ban КЛЮЧ</code>\n"
+        "• <code>/set_win</code> · <code>/set_mac</code> — файлы/ссылки на скачивание"
+    )
+
+
+def _format_admin_license_card(lic: dict[str, Any]) -> str:
+    exp_str = "Навсегда ♾" if lic.get("is_lifetime") else _fmt_date(float(lic["expires_at"]))
+    ultra_left = int(lic.get("ultra_credits_left", 0))
+    ultra_line = f"\n🔥 Ultra: <b>{ultra_left}</b>" if ultra_left > 0 else ""
+    byok_line = "\n🌐 Свой API + РФ-хост: <b>Да ✓</b>" if lic.get("allow_byok") else ""
+    return (
+        f"🔑 <b>Ключ:</b> <code>{lic['license_key']}</code>\n"
+        f"📦 Тариф: <b>{PLANS.get(lic['plan'], {}).get('title', lic['plan'])}</b>\n"
+        f"⚡ Fast: <b>{lic['credits_left']}</b> · 🧠 Pro: <b>{lic['pro_credits_left']}</b>{ultra_line}\n"
+        f"⏳ До: <b>{exp_str}</b>{byok_line}"
+    )
+
+
+async def run_admin_bot(
+    db: Database | None = None,
+    router: LLMRouter | None = None,
+    *,
+    handle_signals: bool = True,
+) -> None:
+    token = os.getenv("ADMIN_BOT_TOKEN", "").strip()
+    if not token:
+        log.info("ADMIN_BOT_TOKEN не задан — админ-бот не запускается.")
+        return
+
+    owns_db = db is None
+    owns_router = router is None
+    db = db or Database(os.getenv("DB_PATH", "./data/studylens.db"))
+    router = router or LLMRouter()
+    gateways = PaymentGateways.from_env()
+    treasury = TreasuryEngine(db, gateways, router)
+    admin_id = int(os.getenv("ADMIN_TG_ID", "0") or 0)
+    low_balance_usd = float(os.getenv("OPENROUTER_LOW_BALANCE_USD", "5.0") or 5.0)
+    admin_replying_ticket: dict[int, str] = {}
+
+    bot = Bot(token=token)
+    dp = Dispatcher()
+
+    def _is_owner(uid: int | None) -> bool:
+        return bool(uid and admin_id > 0 and int(uid) == admin_id)
+
+    async def _stats_text() -> str:
+        s = db.stats_summary()
+        bal = await router.fetch_openrouter_credits()
+        if bal:
+            low_warn = " ⚠️ <b>МАЛО ТОКЕНОВ!</b>" if bal["remaining"] < low_balance_usd else ""
+            bal_line = f"\nOpenRouter баланс: <b>${bal['remaining']:.2f}</b>{low_warn}"
+        else:
+            bal_line = ""
+        open_t = len(db.list_open_tickets(limit=50))
+        return (
+            f"📊 <b>Статистика NO ITMO v4</b>\n"
+            f"• Ключей всего / активных: <b>{s['total_keys']} / {s['active_keys']}</b>\n"
+            f"• Запросов за 24ч: <b>{s['requests_24h']}</b> (средн. {s['avg_ms_24h']} мс)\n"
+            f"• Выручка: <b>{s.get('revenue_rub', 0):.0f} ₽</b> · <b>${s['revenue_usdt']:.2f} USDT</b> · <b>{s['revenue_stars']}⭐</b>\n"
+            f"• Открытых тикетов: <b>{open_t}</b>"
+            f"{bal_line}"
+        )
+
+    def _promos_text() -> str:
+        items = db.list_promo_codes(active_only=True)
+        if not items:
+            return (
+                "🎟 <b>Активных промокодов нет.</b>\n\n"
+                "Создать бесплатную подписку:\n<code>/promo_free ITMO100 starter 50</code>\n"
+                "Создать скидку (%):\n<code>/promo_sale SALE30 30 100</code>"
+            )
+        lines = ["🎟 <b>Активные промокоды:</b>\n"]
+        for it in items:
+            lim = "∞" if it["max_uses"] == 0 else str(it["max_uses"])
+            if it["kind"] == "free_plan":
+                what = f"🎁 бесплатно <b>{it['plan_code']}</b>"
+            else:
+                sc = it["plan_code"] or "все"
+                what = f"🏷 <b>-{it['discount_pct']}%</b> ({sc})"
+            lines.append(f"• <code>{it['code']}</code> — {what} · исп: {it['uses_count']}/{lim}")
+        lines.append("\nСоздать: <code>/promo_free</code> · <code>/promo_sale</code>\nОтключить: <code>/promo_del КОД</code>")
+        return "\n".join(lines)
+
+    async def _send_open_tickets(chat_id: int) -> None:
+        items = db.list_open_tickets(limit=15)
+        if not items:
+            await bot.send_message(chat_id, "✅ Открытых тикетов нет.", reply_markup=_admin_menu_kb())
+            return
+        for t in items:
+            u_label = f"@{html.escape(t['username'])}" if t.get("username") else f"ID {t['tg_user_id']}"
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text=f"💬 Ответить #{t['code']}", callback_data=f"adm_t_reply:{t['code']}"),
+                        InlineKeyboardButton(text="✅ Закрыть", callback_data=f"adm_t_close:{t['code']}"),
+                    ]
+                ]
+            )
+            await bot.send_message(
+                chat_id,
+                f"🎫 <b>Тикет #{t['code']}</b> · {_fmt_date(t['created_at'])}\n"
+                f"• От: <b>{u_label}</b> (<code>{t['tg_user_id']}</code>)\n\n"
+                f"💬 {html.escape(t['message'])}",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+
+    @dp.message(Command("start", "menu", "help"))
+    async def cmd_start(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            await msg.answer("⛔ Доступ только для владельца NO ITMO.")
+            return
+        admin_replying_ticket.pop(admin_id, None)
+        await msg.answer(_admin_home_html(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+
+    @dp.callback_query(F.data == "adm:menu")
+    async def cb_adm_menu(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        admin_replying_ticket.pop(admin_id, None)
+        await cb.message.answer(_admin_home_html(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+        await cb.answer()
+
+    @dp.callback_query(F.data == "adm:stats")
+    async def cb_adm_stats(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        await cb.message.answer(await _stats_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+        await cb.answer()
+
+    @dp.callback_query(F.data == "adm:tickets")
+    async def cb_adm_tickets(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        await _send_open_tickets(cb.from_user.id)
+        await cb.answer()
+
+    @dp.callback_query(F.data == "adm:promos")
+    async def cb_adm_promos(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        await cb.message.answer(_promos_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+        await cb.answer()
+
+    @dp.callback_query(F.data == "adm:treasury")
+    async def cb_adm_treasury(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        snap = await treasury.get_status_snapshot()
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="⚡ Запустить авто-сплит сейчас", callback_data="admin_split_now")],
+                [InlineKeyboardButton(text="💳 Пополнить OpenRouter", url="https://openrouter.ai/settings/credits")],
+            ]
+        )
+        await cb.message.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=kb)
+        await cb.answer()
+
+    @dp.callback_query(F.data == "adm:keys_help")
+    async def cb_adm_keys_help(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        plans_list = ", ".join(k for k in PLANS if k != "trial")
+        await cb.message.answer(
+            "🔑 <b>Управление ключами:</b>\n\n"
+            "• Создать ключ: <code>/genkey [тариф] [дни] [кредиты]</code>\n"
+            f"  Тарифы: <code>{plans_list}</code>\n"
+            "  Пример: <code>/genkey pro 30 500</code> или <code>/genkey byok</code>\n"
+            "• Заблокировать ключ: <code>/ban SL-XXXX-XXXX-XXXX</code>",
+            parse_mode="HTML",
+            reply_markup=_admin_menu_kb(),
+        )
+        await cb.answer()
+
+    @dp.callback_query(F.data == "adm:dl_help")
+    async def cb_adm_dl_help(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        win_v = db.get_setting("dl_win_url") or ("Telegram-файл" if db.get_setting("dl_win_file_id") else "не задано")
+        mac_v = db.get_setting("dl_mac_url") or ("Telegram-файл" if db.get_setting("dl_mac_file_id") else "не задано")
+        await cb.message.answer(
+            "📥 <b>Сборки для скачивания (Win / macOS):</b>\n\n"
+            f"• Windows: <code>{html.escape(win_v)}</code>\n"
+            f"• macOS: <code>{html.escape(mac_v)}</code>\n\n"
+            "• Задать ссылку: <code>/set_win https://...</code> или <code>/set_mac https://...</code>\n"
+            "• Задать файл (до 50 МБ): пришлите файл с подписью <code>/set_win</code> или <code>/set_mac</code>\n"
+            "• Очистить: <code>/set_win clear</code> / <code>/set_mac clear</code>",
+            parse_mode="HTML",
+            reply_markup=_admin_menu_kb(),
+        )
+        await cb.answer()
+
+    @dp.message(Command("stats"))
+    async def cmd_stats(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        await msg.answer(await _stats_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+
+    @dp.message(Command("tickets"))
+    async def cmd_tickets(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        await _send_open_tickets(msg.chat.id)
+
+    @dp.message(Command("reply"))
+    async def cmd_reply_ticket(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        parts = (msg.text or "").split(maxsplit=2)
+        if len(parts) < 3:
+            await msg.answer("Использование: <code>/reply T-XXXX Текст ответа</code>", parse_mode="HTML")
+            return
+        code, reply_txt = parts[1].strip().lstrip("#"), parts[2].strip()
+        updated = db.reply_ticket(code, reply_txt)
+        if not updated:
+            await msg.answer(f"Тикет #{html.escape(code)} не найден.")
+            return
+        ok, err = await deliver_ticket_reply_to_user(int(updated["tg_user_id"]), updated["code"], reply_txt)
+        if ok:
+            await msg.answer(f"✅ Ответ по тикету <b>#{updated['code']}</b> доставлен пользователю в @no_itmo_bot.", parse_mode="HTML")
+        else:
+            await msg.answer(f"⚠️ Ответ сохранён в БД, но ошибка доставки в пользовательский бот: {html.escape(err)}", parse_mode="HTML")
+
+    @dp.callback_query(F.data.startswith("adm_t_reply:"))
+    async def cb_adm_t_reply(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        code = cb.data.split(":", 1)[1].strip()
+        t = db.get_ticket(code)
+        if not t:
+            await cb.answer("Тикет не найден.", show_alert=True)
+            return
+        admin_replying_ticket[admin_id] = t["code"]
+        await cb.message.answer(
+            f"✍️ Напишите ответ на тикет <b>#{t['code']}</b> следующим сообщением:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="✕ Отмена", callback_data="adm_t_cancel")]]
+            ),
+        )
+        await cb.answer()
+
+    @dp.callback_query(F.data == "adm_t_cancel")
+    async def cb_adm_t_cancel(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            return
+        admin_replying_ticket.pop(admin_id, None)
+        await cb.answer("Отменено.")
+
+    @dp.callback_query(F.data.startswith("adm_t_close:"))
+    async def cb_adm_t_close(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        code = cb.data.split(":", 1)[1].strip()
+        closed = db.close_ticket(code)
+        if not closed:
+            await cb.answer("Тикет не найден.", show_alert=True)
+            return
+        await cb.answer(f"Тикет #{closed['code']} закрыт.")
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+    async def _bridge_file_to_user_bot(doc_file_id: str, filename: str) -> tuple[str | None, str]:
+        """Скачать файл из админ-бота и получить валидный file_id для пользовательского бота."""
+        user_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        if not user_token:
+            return None, "Не задан TELEGRAM_BOT_TOKEN."
+        buf = io.BytesIO()
+        try:
+            finfo = await bot.get_file(doc_file_id)
+            if not finfo.file_path:
+                return None, "Не удалось получить путь файла в Telegram."
+            await bot.download_file(finfo.file_path, destination=buf)
+        except Exception as exc:
+            return None, f"Не удалось скачать файл (для файлов >20 МБ используйте прямую ссылку https://...): {exc}"
+        user_bot = Bot(token=user_token)
+        try:
+            sent = await user_bot.send_document(
+                admin_id,
+                document=BufferedInputFile(buf.getvalue(), filename=filename or "NO_ITMO_v4.zip"),
+                caption="⏳ Синхронизация сборки NO ITMO…",
+                disable_notification=True,
+            )
+            fid = sent.document.file_id if sent.document else None
+            try:
+                await user_bot.delete_message(admin_id, sent.message_id)
+            except Exception:
+                pass
+            return fid, ("OK" if fid else "Telegram не вернул file_id.")
+        except Exception as exc:
+            return None, f"Не удалось передать файл в пользовательский бот: {exc}"
+        finally:
+            await user_bot.session.close()
+
+    async def _handle_set_download(msg: Message, os_key: str) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        label = "Windows" if os_key == "win" else "macOS"
+        fid_key = f"dl_{os_key}_file_id"
+        url_key = f"dl_{os_key}_url"
+        raw = (msg.text or msg.caption or "").strip()
+        args = raw.split(maxsplit=1)
+        arg = args[1].strip() if len(args) > 1 else ""
+
+        doc = msg.document or (msg.reply_to_message.document if msg.reply_to_message else None)
+        if arg.lower() == "clear":
+            db.set_setting(fid_key, "")
+            db.set_setting(url_key, "")
+            await msg.answer(f"🗑 Сборка для <b>{label}</b> очищена.", parse_mode="HTML")
+            return
+        if doc is not None:
+            status_msg = await msg.answer(f"⏳ Переношу <code>{html.escape(doc.file_name or 'archive')}</code> в основной бот…", parse_mode="HTML")
+            bridged_fid, err = await _bridge_file_to_user_bot(doc.file_id, doc.file_name or f"NO_ITMO_{os_key}.zip")
+            if not bridged_fid:
+                await status_msg.edit_text(f"❌ {html.escape(err)}", parse_mode="HTML")
+                return
+            db.set_setting(fid_key, bridged_fid)
+            db.set_setting(url_key, "")
+            await status_msg.edit_text(
+                f"✅ Файл <code>{html.escape(doc.file_name or 'archive')}</code> сохранён для <b>{label}</b>!\n"
+                "Теперь @no_itmo_bot сам выдаст его пользователям по кнопке «Скачать».",
+                parse_mode="HTML",
+            )
+            return
+        if arg.startswith(("http://", "https://")):
+            db.set_setting(url_key, arg)
+            db.set_setting(fid_key, "")
+            await msg.answer(f"✅ Ссылка для <b>{label}</b> сохранена:\n<code>{html.escape(arg)}</code>", parse_mode="HTML")
+            return
+        await msg.answer(
+            f"Использование для <b>{label}</b>:\n"
+            f"• Ссылка (рекомендуется для .zip > 20 МБ): <code>/set_{os_key} https://...</code>\n"
+            f"• Или пришлите файл (до 20 МБ) с подписью <code>/set_{os_key}</code>\n"
+            f"• Очистить: <code>/set_{os_key} clear</code>",
+            parse_mode="HTML",
+        )
+
+    @dp.message(Command("set_win"))
+    async def cmd_set_win(msg: Message) -> None:
+        await _handle_set_download(msg, "win")
+
+    @dp.message(Command("set_mac"))
+    async def cmd_set_mac(msg: Message) -> None:
+        await _handle_set_download(msg, "mac")
+
+    @dp.message(F.document, F.caption.startswith("/set_win"))
+    async def doc_set_win(msg: Message) -> None:
+        await _handle_set_download(msg, "win")
+
+    @dp.message(F.document, F.caption.startswith("/set_mac"))
+    async def doc_set_mac(msg: Message) -> None:
+        await _handle_set_download(msg, "mac")
+
+    @dp.message(Command("treasury"))
+    async def cmd_treasury(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        snap = await treasury.get_status_snapshot()
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="⚡ Запустить авто-сплит сейчас", callback_data="admin_split_now")],
+                [InlineKeyboardButton(text="💳 Пополнить OpenRouter (Base USDC / Карта)", url="https://openrouter.ai/settings/credits")],
+            ]
+        )
+        await msg.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=kb)
+
+    @dp.message(Command("split_now"))
+    async def cmd_split_now(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        actions = await treasury.run_pending_splits(force=True)
+        txt = (
+            "✅ <b>Авто-сплит выполнен:</b>\n" + "\n".join(f"• {a}" for a in actions)
+            if actions
+            else "ℹ️ Нечего распределять (или автовыплаты/контракт не настроены в .env)."
+        )
+        await msg.answer(txt, parse_mode="HTML")
+
+    @dp.callback_query(F.data == "admin_split_now")
+    async def cb_admin_split_now(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user.id):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        actions = await treasury.run_pending_splits(force=True)
+        snap = await treasury.get_status_snapshot()
+        note = (
+            "\n\n⚡ <b>Результат сплита:</b>\n" + "\n".join(f"• {a}" for a in actions)
+            if actions
+            else "\n\nℹ️ Нет сумм к автовыплате (или шлюз/контракт не настроен)."
+        )
+        await cb.message.answer(treasury.format_treasury_html(snap) + note, parse_mode="HTML")
+        await cb.answer("Готово!")
+
+    @dp.message(Command("genkey"))
+    async def cmd_genkey(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        args = (msg.text or "").split()[1:]
+        plan = args[0] if args and args[0] in PLANS else "pro"
+        days = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+        credits = int(args[2]) if len(args) > 2 and args[2].isdigit() else None
+        lic = db.create_license(plan, days=days, credits=credits, note="admin")
+        await msg.answer(_format_admin_license_card(lic), parse_mode="HTML")
+
+    @dp.message(Command("ban"))
+    async def cmd_ban(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        args = (msg.text or "").split()[1:]
+        if not args:
+            await msg.answer("Использование: <code>/ban SL-XXXX-XXXX-XXXX</code>", parse_mode="HTML")
+            return
+        ok = db.set_status(args[0], "banned")
+        await msg.answer("🚫 Ключ заблокирован." if ok else "Ключ не найден.")
+
+    @dp.message(Command("promo_free"))
+    async def cmd_promo_free(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        args = (msg.text or "").split()[1:]
+        if len(args) < 2:
+            plans_list = ", ".join(k for k in PLANS if k != "trial")
+            await msg.answer(
+                "🎟 <b>Создать промокод на бесплатную подписку / пакет:</b>\n"
+                "<code>/promo_free КОД ТАРИФ [ЛИМИТ=1] [ДНЕЙ=0]</code>\n\n"
+                f"Тарифы: <code>{plans_list}</code>\n"
+                "Примеры:\n"
+                "• <code>/promo_free ITMO100 starter 50</code> (50 раз, бесплатно «Старт»)\n"
+                "• <code>/promo_free VIPPRO pro 5</code> (5 раз, бесплатно «Pro Ultra»)\n"
+                "• <code>/promo_free MYAPI byok 1</code> (1 раз, «Свой API · Навсегда»)",
+                parse_mode="HTML",
+            )
+            return
+        code_s = args[0]
+        plan_s = args[1].lower()
+        max_u = int(args[2]) if len(args) > 2 and args[2].isdigit() else 1
+        days_v = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
+        try:
+            pr = db.create_promo_code(code_s, kind="free_plan", plan_code=plan_s, max_uses=max_u, days_valid=days_v)
+        except ValueError as exc:
+            await msg.answer(f"❌ {exc}")
+            return
+        lim_s = "∞" if pr["max_uses"] == 0 else str(pr["max_uses"])
+        await msg.answer(
+            f"✅ Промокод <code>{pr['code']}</code> создан!\n"
+            f"• Тип: <b>Бесплатный тариф ({PLANS[pr['plan_code']]['title']})</b>\n"
+            f"• Лимит активаций: <b>{lim_s}</b>",
+            parse_mode="HTML",
+        )
+
+    @dp.message(Command("promo_sale"))
+    async def cmd_promo_sale(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        args = (msg.text or "").split()[1:]
+        if len(args) < 2 or not args[1].isdigit():
+            await msg.answer(
+                "🎟 <b>Создать промокод на скидку (%):</b>\n"
+                "<code>/promo_sale КОД ПРОЦЕНТ [ЛИМИТ=10] [ТАРИФ=all] [ДНЕЙ=0]</code>\n\n"
+                "Примеры:\n"
+                "• <code>/promo_sale SALE30 30 100</code> (-30% на любой тариф, 100 раз)\n"
+                "• <code>/promo_sale BYOK25 25 10 byok</code> (-25% только на «Свой API», 10 раз)\n"
+                "• <code>/promo_sale FRIENDS 20 0</code> (-20% безлимит активаций)",
+                parse_mode="HTML",
+            )
+            return
+        code_s = args[0]
+        pct = int(args[1])
+        max_u = int(args[2]) if len(args) > 2 and args[2].isdigit() else 10
+        plan_s = "" if (len(args) <= 3 or args[3].lower() in ("all", "*")) else args[3].lower()
+        days_v = int(args[4]) if len(args) > 4 and args[4].isdigit() else 0
+        try:
+            pr = db.create_promo_code(code_s, kind="discount", discount_pct=pct, plan_code=plan_s, max_uses=max_u, days_valid=days_v)
+        except ValueError as exc:
+            await msg.answer(f"❌ {exc}")
+            return
+        lim_s = "∞" if pr["max_uses"] == 0 else str(pr["max_uses"])
+        scope_s = PLANS[pr["plan_code"]]["title"] if pr["plan_code"] in PLANS else "любой тариф"
+        await msg.answer(
+            f"✅ Промокод <code>{pr['code']}</code> создан!\n"
+            f"• Скидка: <b>-{pr['discount_pct']}%</b> ({scope_s})\n"
+            f"• Лимит активаций: <b>{lim_s}</b>",
+            parse_mode="HTML",
+        )
+
+    @dp.message(Command("promos"))
+    async def cmd_promos(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        await msg.answer(_promos_text(), parse_mode="HTML")
+
+    @dp.message(Command("promo_del"))
+    async def cmd_promo_del(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        args = (msg.text or "").split()[1:]
+        if not args:
+            await msg.answer("Использование: <code>/promo_del КОД</code>", parse_mode="HTML")
+            return
+        ok = db.deactivate_promo_code(args[0])
+        await msg.answer(
+            f"🗑 Промокод <code>{html.escape(args[0].upper())}</code> отключён." if ok else "Промокод не найден.",
+            parse_mode="HTML",
+        )
+
+    @dp.message(F.chat.type == "private")
+    async def on_admin_text(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            await msg.answer("⛔ Доступ только для владельца NO ITMO.")
+            return
+        if admin_id in admin_replying_ticket:
+            if msg.text and msg.text.startswith("/"):
+                admin_replying_ticket.pop(admin_id, None)
+                return
+            t_code = admin_replying_ticket.pop(admin_id)
+            reply_txt = (msg.text or msg.caption or "").strip()
+            if reply_txt:
+                updated = db.reply_ticket(t_code, reply_txt)
+                if updated:
+                    ok, err = await deliver_ticket_reply_to_user(int(updated["tg_user_id"]), updated["code"], reply_txt)
+                    if ok:
+                        await msg.answer(
+                            f"✅ Ответ по тикету <b>#{updated['code']}</b> доставлен пользователю в @no_itmo_bot.",
+                            parse_mode="HTML",
+                        )
+                    else:
+                        await msg.answer(
+                            f"⚠️ Ответ сохранён в БД, но ошибка доставки: {html.escape(err)}",
+                            parse_mode="HTML",
+                        )
+            return
+        await msg.answer(_admin_home_html(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+
+    # Фоновый мониторинг баланса OpenRouter -> алерт владельцу в админ-бот (< $5 по умолчанию)
+    async def balance_watchdog() -> None:
+        alerted = False
+        first_check = True
+        while True:
+            await asyncio.sleep(60 if first_check else 600)
+            first_check = False
+            if not admin_id:
+                continue
+            bal = await router.fetch_openrouter_credits()
+            if bal is None:
+                continue
+            if bal["remaining"] < low_balance_usd and not alerted:
+                alerted = True
+                try:
+                    kb = InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [InlineKeyboardButton(text="💳 Пополнить OpenRouter", url="https://openrouter.ai/settings/credits")]
+                        ]
+                    )
+                    await bot.send_message(
+                        admin_id,
+                        f"⚠️ <b>На OpenRouter мало токенов: ${bal['remaining']:.2f}</b> (порог &lt; ${low_balance_usd:g})\n"
+                        "Пополните баланс OpenRouter, чтобы запросы не остановились.",
+                        parse_mode="HTML",
+                        reply_markup=kb,
+                    )
+                except Exception:
+                    pass
+            elif bal["remaining"] >= low_balance_usd:
+                alerted = False
+
+    watchdog_task = asyncio.create_task(balance_watchdog())
+    try:
+        log.info("Админ-бот NO ITMO запущен.")
+        await dp.start_polling(bot, handle_signals=handle_signals)
+    finally:
+        watchdog_task.cancel()
+        await bot.session.close()
+        if owns_router:
+            await router.close()
+        if owns_db:
+            db.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    asyncio.run(run_admin_bot())

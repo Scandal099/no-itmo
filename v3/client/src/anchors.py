@@ -1,0 +1,1095 @@
+"""Многополосный трекер вопросов и современные скруглённые PySide6-бейджи ответов возле заданий."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from PIL import Image, ImageChops, ImageStat
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from . import theme
+from .art_backdrop import draw_hud_reticle
+from .capture import get_monitors
+from .markdown_render import strip_service_blocks
+from .pixel_fx import MONO_GLYPHS, UI_GLYPHS, PixelDissolveOverlay, TextScrambleGroup
+from .winapi import (
+    WS_EX_NOACTIVATE,
+    WS_EX_TRANSPARENT,
+    bring_to_top,
+    set_exstyle_flag,
+    set_window_capture_exclusion,
+)
+
+SEARCH_WIDTH = 320
+COARSE_MAX_SCORE = 34.0
+FINE_THRESHOLD = 0.24
+PATCH_THRESHOLD = 0.24
+PARTIAL_SINGLE_THRESHOLD = 0.14
+PIXEL_DIFF_THRESHOLD = 28
+HIDDEN_SEARCH_EVERY = 2
+HIDE_GRACE_MISSES = 8
+HORIZONTAL_OFFSETS = (0, -8, 8, -16, 16, -4, 4, -12, 12, -20, 20)
+
+_INK_MASK_LUT = [255 if v > PIXEL_DIFF_THRESHOLD else 0 for v in range(256)]
+_MARKER_RE = re.compile(r"<<<\s*ANCHORS\s*>>>(.*?)(?:<<<\s*END_ANCHORS\s*>>>|\Z)", re.S | re.I)
+_QUESTION_LINE_RE = re.compile(r"^(?:\*\*)?\s*(\d+)[.)]?\s*(.+?)\s*(?:\*\*)?\s*$")
+
+
+@dataclass(frozen=True)
+class AnchorSpec:
+    number: str
+    answer: str
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+@dataclass(frozen=True)
+class AnchorPatch:
+    fine: Image.Image
+    rel_x: int
+    rel_y: int
+    width: int
+    height: int
+    ink_count: int
+    small: Image.Image
+    x_small: int
+    is_stem: bool = False
+
+
+@dataclass
+class AnchorTemplate:
+    gray: Image.Image
+    scale: float
+    x_small: int
+    fine: Image.Image
+    fine_x: int
+    fine_rel_y: int
+    fine_width: int
+    fine_height: int
+    fine_ink_count: int = 1
+    patches: tuple[AnchorPatch, ...] = ()
+    last_dx: int = 0
+
+
+# ------------------------------------------------------------------ Parsing
+
+
+def _decode_json_block(block: str) -> Any:
+    block = block.strip()
+    block = re.sub(r"^\s*```(?:json)?\s*", "", block, flags=re.I)
+    block = re.sub(r"\s*```\s*$", "", block)
+    if not block:
+        return None
+    try:
+        return json.loads(block)
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(block):
+        if ch not in "[{":
+            continue
+        try:
+            val, _ = decoder.raw_decode(block[idx:])
+            if isinstance(val, list):
+                return val
+            if isinstance(val, dict):
+                for wk in ("items", "anchors", "questions", "boxes", "data"):
+                    if isinstance(val.get(wk), list):
+                        return val
+                break
+        except ValueError:
+            continue
+    objs: list[dict[str, Any]] = []
+    pos = 0
+    while pos < len(block):
+        brace = block.find("{", pos)
+        if brace < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(block, brace)
+        except ValueError:
+            break
+        if isinstance(obj, dict):
+            objs.append(obj)
+        pos = max(brace + 1, end)
+    return objs if objs else None
+
+
+def _as_float(v: Any) -> float | None:
+    if isinstance(v, bool):
+        return None
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
+
+
+def _raw_box(item: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    b2d = item.get("box_2d")
+    if isinstance(b2d, (list, tuple)) and len(b2d) >= 4:
+        vals = [_as_float(v) for v in b2d[:4]]
+        if not any(v is None for v in vals):
+            y1, x1, y2, x2 = vals  # type: ignore[misc]
+            return float(x1), float(y1), float(x2 - x1), float(y2 - y1)
+    raw = item.get("bbox", item.get("box"))
+    if isinstance(raw, (list, tuple)) and len(raw) >= 4:
+        vals = [_as_float(v) for v in raw[:4]]
+        if any(v is None for v in vals):
+            return None
+        return float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3])  # type: ignore[arg-type]
+    if isinstance(raw, dict):
+        item = raw
+    x = _as_float(item.get("x", item.get("left", item.get("x1"))))
+    y = _as_float(item.get("y", item.get("top", item.get("y1"))))
+    w = _as_float(item.get("w", item.get("width")))
+    h = _as_float(item.get("h", item.get("height")))
+    x2 = _as_float(item.get("x2", item.get("right")))
+    y2 = _as_float(item.get("y2", item.get("bottom")))
+    if x is None or y is None:
+        return None
+    if w is None and x2 is not None:
+        w = x2 - x
+    if h is None and y2 is not None:
+        h = y2 - y
+    if w is None or h is None:
+        return None
+    return float(x), float(y), float(w), float(h)
+
+
+def _extract_quick_answers(clean_text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    in_ans = False
+    for ln in clean_text.splitlines():
+        s = ln.strip()
+        lo = s.lower()
+        if ("ответы" in lo or "answers" in lo) and (s.startswith("#") or s.startswith("**") or ":" in s):
+            in_ans = True
+            continue
+        if not in_ans:
+            continue
+        if not s or "пояснен" in lo or "explanation" in lo:
+            break
+        m = _QUESTION_LINE_RE.match(s)
+        if m:
+            ans = m.group(2).strip().strip("*").strip()
+            if ans:
+                out[m.group(1)] = ans[:200]
+    return out
+
+
+def parse_anchors(text: str, image_dims: tuple[int, int] | None = None) -> tuple[str, list[AnchorSpec]]:
+    if not text:
+        return "", []
+    clean_text = strip_service_blocks(text)
+    m = _MARKER_RE.search(text)
+    if m is None:
+        return clean_text, []
+    data = _decode_json_block(m.group(1))
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = []
+        for k in ("items", "anchors", "questions", "boxes", "data"):
+            if isinstance(data.get(k), list):
+                items = data[k]
+                break
+    else:
+        items = []
+
+    quick = _extract_quick_answers(clean_text)
+    raw_specs: list[tuple[str, str, tuple[float, float, float, float]]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        num = str(item.get("n", item.get("number", item.get("id", "")))).strip()
+        ans = str(item.get("answer", item.get("a", item.get("text", "")))).strip()
+        if not ans and num in quick:
+            ans = quick[num]
+        if not ans:
+            continue
+        box = _raw_box(item)
+        if box is not None:
+            raw_specs.append((num, ans, box))
+    if not raw_specs:
+        return clean_text, []
+
+    max_v = max(max(x + w, y + h) for _n, _a, (x, y, w, h) in raw_specs)
+    sx = sy = 1.0
+    if 0 < max_v <= 1.0:
+        sx = sy = 1000.0
+    elif 0 < max_v <= 100.0:
+        sx = sy = 10.0
+    elif max_v > 1005.0 and image_dims and image_dims[0] > 0 and image_dims[1] > 0:
+        sx = 1000.0 / float(image_dims[0])
+        sy = 1000.0 / float(image_dims[1])
+
+    anchors: list[AnchorSpec] = []
+    for num, ans, (x, y, w, h) in raw_specs:
+        x0 = max(0.0, min(1000.0, x * sx))
+        y0 = max(0.0, min(1000.0, y * sy))
+        x1 = max(0.0, min(1000.0, (x + w) * sx))
+        y1 = max(0.0, min(1000.0, (y + h) * sy))
+        if x1 > x0 and y1 > y0:
+            anchors.append(AnchorSpec(num, ans[:200], int(round(x0)), int(round(y0)), int(round(x1 - x0)), int(round(y1 - y0))))
+    return clean_text, anchors
+
+
+# ------------------------------------------------------------------ Multi-patch CV tracker
+
+
+def box_to_frame_px(box: AnchorSpec, fw: int, fh: int) -> tuple[int, int, int, int]:
+    x1 = max(0, min(fw - 1, int(round(box.x / 1000.0 * fw))))
+    y1 = max(0, min(fh - 1, int(round(box.y / 1000.0 * fh))))
+    x2 = max(x1 + 1, min(fw, int(round((box.x + box.w) / 1000.0 * fw))))
+    y2 = max(y1 + 1, min(fh, int(round((box.y + box.h) / 1000.0 * fh))))
+    return x1, y1, x2, y2
+
+
+def _trim_ink(crop: Image.Image) -> tuple[Image.Image, int, int, int]:
+    hist = crop.histogram()
+    bg = max(range(256), key=lambda v: hist[v])
+    diff = ImageChops.difference(crop, Image.new("L", crop.size, bg))
+    ink_box = diff.point(_INK_MASK_LUT).getbbox()
+    dx = dy = 0
+    if ink_box is not None:
+        bx1, by1 = max(0, ink_box[0] - 2), max(0, ink_box[1] - 2)
+        bx2, by2 = min(crop.width, ink_box[2] + 2), min(crop.height, ink_box[3] + 2)
+        if bx2 - bx1 >= 4 and by2 - by1 >= 3:
+            crop = crop.crop((bx1, by1, bx2, by2))
+            dx, dy = bx1, by1
+            hist = crop.histogram()
+            bg = max(range(256), key=lambda v: hist[v])
+    ink = sum(c for v, c in enumerate(hist) if abs(v - bg) > PIXEL_DIFF_THRESHOLD)
+    return crop, dx, dy, max(1, ink)
+
+
+def _make_patch(crop: Image.Image, bx: int, bry: int, s0: int, s1: int, scale: float, *, stem: bool) -> AnchorPatch | None:
+    if s1 - s0 < 8:
+        return None
+    sub = crop.crop((0, s0, crop.width, s1))
+    tr, dx, dy, ink = _trim_ink(sub)
+    if tr.width < 6 or tr.height < 5 or ink < 20:
+        return None
+    tw, th = max(2, int(round(tr.width * scale))), max(2, int(round(tr.height * scale)))
+    return AnchorPatch(
+        fine=tr,
+        rel_x=bx + dx,
+        rel_y=bry + s0 + dy,
+        width=tr.width,
+        height=tr.height,
+        ink_count=ink,
+        small=tr.resize((tw, th), Image.Resampling.BOX),
+        x_small=int(round((bx + dx) * scale)),
+        is_stem=stem,
+    )
+
+
+def build_template(raw_image: Image.Image, frame_box: tuple[int, int, int, int], scale: float) -> AnchorTemplate | None:
+    x1, y1, x2, y2 = frame_box
+    w, h = x2 - x1, y2 - y1
+    if w < 8 or h < 8:
+        return None
+    mx, my = min(max(2, int(w * 0.03)), w // 4), min(max(2, int(h * 0.03)), h // 4)
+    cx1, cy1, cx2, cy2 = x1 + mx, y1 + my, x2 - mx, y2 - my
+    if cx2 - cx1 < 4 or cy2 - cy1 < 4:
+        cx1, cy1, cx2, cy2 = x1, y1, x2, y2
+    crop = raw_image.crop((cx1, cy1, cx2, cy2)).convert("L")
+    crop, dx, dy, ink = _trim_ink(crop)
+    cx1 += dx
+    cy1 += dy
+    tw, th = max(1, int(round(crop.width * scale))), max(1, int(round(crop.height * scale)))
+    if tw < 4 or th < 3:
+        return None
+    small = crop.resize((tw, th), Image.Resampling.BOX)
+    rel_y = cy1 - y1
+    ch = crop.height
+    patches: list[AnchorPatch] = []
+    if ch >= 64:
+        stem_h = max(24, min(110, int(round(ch * 0.38))))
+        if p := _make_patch(crop, cx1, rel_y, 0, stem_h, scale, stem=True):
+            patches.append(p)
+        m0 = max(stem_h - 6, int(round(ch * 0.34)))
+        m1 = min(ch, max(m0 + 24, int(round(ch * 0.72))))
+        if p := _make_patch(crop, cx1, rel_y, m0, m1, scale, stem=False):
+            patches.append(p)
+        if ch >= 115:
+            b0 = max(m1 - 8, int(round(ch * 0.64)))
+            if p := _make_patch(crop, cx1, rel_y, b0, ch, scale, stem=False):
+                patches.append(p)
+    if not patches:
+        patches.append(
+            AnchorPatch(crop, cx1, rel_y, crop.width, crop.height, ink, small, int(round(cx1 * scale)), is_stem=True)
+        )
+    return AnchorTemplate(
+        gray=small,
+        scale=scale,
+        x_small=int(round(cx1 * scale)),
+        fine=crop,
+        fine_x=cx1,
+        fine_rel_y=rel_y,
+        fine_width=crop.width,
+        fine_height=crop.height,
+        fine_ink_count=ink,
+        patches=tuple(patches),
+    )
+
+
+def _prepare_pair(frame: Image.Image) -> tuple[Image.Image, Image.Image, float]:
+    scale = SEARCH_WIDTH / max(1, frame.width)
+    gray = frame if frame.mode == "L" else frame.convert("L")
+    small = gray.resize((max(1, int(round(frame.width * scale))), max(1, int(round(frame.height * scale)))), Image.Resampling.BOX)
+    return gray, small, scale
+
+
+def _fine_score(gray: Image.Image, tpl: AnchorTemplate, box_y: int, *, dx: int = 0, allow_partial: bool = True) -> float | None:
+    visible: list[tuple[AnchorPatch, float]] = []
+    for p in tpl.patches:
+        px, py = p.rel_x + dx, box_y + p.rel_y
+        if px < 0 or py < 0 or px + p.width > gray.width or py + p.height > gray.height:
+            continue
+        crop = gray.crop((px, py, px + p.width, py + p.height))
+        diff = ImageChops.difference(crop, p.fine)
+        changed = sum(diff.histogram()[PIXEL_DIFF_THRESHOLD:])
+        visible.append((p, changed / max(p.ink_count, 220)))
+    if not visible:
+        return None
+    good = [(p, s) for p, s in visible if s <= PATCH_THRESHOLD]
+    if not good:
+        return min(s for _, s in visible)
+    stems = [s for p, s in visible if p.is_stem]
+    if stems and stems[0] <= PATCH_THRESHOLD:
+        if len(good) >= 2:
+            other = min(s for p, s in good if not p.is_stem)
+            return 0.90 * stems[0] + 0.10 * other
+        return stems[0] + 0.01
+    best_g = min(s for _, s in good)
+    if allow_partial and (len(good) >= 2 or best_g <= PARTIAL_SINGLE_THRESHOLD):
+        return best_g + 0.05
+    return best_g + 0.25
+
+
+def _refine_y(gray: Image.Image, tpl: AnchorTemplate, cy: int, rad: int, *, dx: int = 0, allow_partial: bool = True) -> tuple[int | None, float]:
+    best_y, best_s = None, float("inf")
+    step = 2 if rad > 3 else 1
+    for d in range(-rad, rad + 1, step):
+        sc = _fine_score(gray, tpl, cy + d, dx=dx, allow_partial=allow_partial)
+        if sc is not None and sc < best_s:
+            best_s, best_y = sc, cy + d
+    if step == 2 and best_y is not None:
+        for d in (-1, 1):
+            sc = _fine_score(gray, tpl, best_y + d, dx=dx, allow_partial=allow_partial)
+            if sc is not None and sc < best_s:
+                best_s, best_y = sc, best_y + d
+    return best_y, best_s
+
+
+def _coarse_candidates(gray_small: Image.Image, tpl_s: Image.Image, xs: int, rel_y: int, scale: float, limit: int = 6) -> list[int]:
+    sw, sh = gray_small.size
+    tw, th = tpl_s.size
+    if xs < 0 or xs + tw > sw or th > sh or tw <= 0 or th <= 0:
+        return []
+    max_y = sh - th
+    step = 2 if max_y >= 8 else 1
+    scored = [
+        (float(ImageStat.Stat(ImageChops.difference(gray_small.crop((xs, y, xs + tw, y + th)), tpl_s)).mean[0]), y)
+        for y in range(0, max_y + 1, step)
+    ]
+    if not scored:
+        return []
+    scored.sort(key=lambda p: p[0])
+    if scored[0][0] > COARSE_MAX_SCORE + 8.0:
+        return []
+    refined: dict[int, float] = {}
+    for _, y in scored[:16]:
+        for yy in range(max(0, y - 1), min(max_y, y + 1) + 1):
+            if yy not in refined:
+                refined[yy] = float(ImageStat.Stat(ImageChops.difference(gray_small.crop((xs, yy, xs + tw, yy + th)), tpl_s)).mean[0])
+    ranked = sorted((s, y) for y, s in refined.items())
+    if not ranked or ranked[0][0] > COARSE_MAX_SCORE:
+        return []
+    out: list[int] = []
+    min_sep = max(1, th // 2)
+    picked_y: list[int] = []
+    for s, ys in ranked:
+        if s > max(COARSE_MAX_SCORE, ranked[0][0] + 12.0):
+            break
+        if any(abs(ys - py) < min_sep for py in picked_y):
+            continue
+        picked_y.append(ys)
+        out.append(int(round(ys / scale)) - rel_y)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def find_template_y(gray: Image.Image, gray_small: Image.Image, tpl: AnchorTemplate) -> int | None:
+    y_rad = max(4, int(math.ceil(1.0 / max(tpl.scale, 1e-4))) + 1)
+    dxs = int(round(tpl.last_dx * tpl.scale))
+    cands: list[int] = []
+    for p in tpl.patches[:2]:
+        for by in _coarse_candidates(gray_small, p.small, p.x_small + dxs, p.rel_y, tpl.scale):
+            if all(abs(by - old) >= 12 for old in cands):
+                cands.append(by)
+    if not cands:
+        return None
+    top_lim = int(gray.height * 0.22)
+    best_y, best_dx, best_s = None, tpl.last_dx, float("inf")
+    for cy in cands:
+        y, s = _refine_y(gray, tpl, cy, y_rad, dx=tpl.last_dx, allow_partial=cy < top_lim)
+        if y is not None and s < best_s:
+            best_y, best_s, best_dx = y, s, tpl.last_dx
+            if s <= 0.002:
+                break
+    if best_y is None or best_s > FINE_THRESHOLD:
+        for cy in cands[:4]:
+            for dx in HORIZONTAL_OFFSETS:
+                if dx == tpl.last_dx:
+                    continue
+                y, s = _refine_y(gray, tpl, cy, min(y_rad, 3), dx=dx, allow_partial=cy < top_lim)
+                if y is not None and s < best_s:
+                    best_y, best_s, best_dx = y, s, dx
+    if best_y is None or best_s > FINE_THRESHOLD:
+        return None
+    tpl.last_dx = best_dx
+    return best_y
+
+
+def _shift_candidates(prev_g: Image.Image, curr_g: Image.Image, x_range: tuple[int, int] | None) -> list[tuple[int, float]]:
+    if prev_g.size != curr_g.size:
+        return []
+    w, h = prev_g.size
+    bt, bb = int(h * 0.14), max(int(h * 0.14) + 8, int(h * 0.92))
+    bx1, bx2 = (max(0, min(w - 8, x_range[0])), max(8, min(w, x_range[1]))) if x_range else (0, w)
+    pb, cb = prev_g.crop((bx1, bt, bx2, bb)), curr_g.crop((bx1, bt, bx2, bb))
+    bw, bh = pb.size
+    max_dy, min_ov = max(1, int(bh * 0.8)), max(8, bh // 8)
+    cols = min(8, max(2, bw))
+    ps = pb.resize((cols, bh), Image.Resampling.BOX).tobytes()
+    cs = cb.resize((cols, bh), Image.Resampling.BOX).tobytes()
+    coarse: list[tuple[float, int]] = []
+    for dy in range(-max_dy, max_dy + 1):
+        y1, y2 = max(0, -dy), min(bh, bh - dy)
+        ov = y2 - y1
+        if ov < min_ov:
+            continue
+        span = ov * cols
+        p0, c0 = y1 * cols, (y1 + dy) * cols
+        diff = sum(abs(a - b) for a, b in zip(ps[p0 : p0 + span], cs[c0 : c0 + span]))
+        coarse.append((diff / span, dy))
+    coarse.sort(key=lambda pair: pair[0])
+    peaks = [0]
+    for _, dy in coarse:
+        if all(abs(dy - p) >= 3 for p in peaks):
+            peaks.append(dy)
+            if len(peaks) >= 9:
+                break
+    check: set[int] = set()
+    for p in peaks:
+        for d in (p - 1, p, p + 1):
+            if -max_dy <= d <= max_dy:
+                check.add(d)
+    scored: list[tuple[float, int]] = []
+    for dy in check:
+        y1, y2 = max(0, -dy), min(bh, bh - dy)
+        if y2 - y1 >= min_ov:
+            sc = float(ImageStat.Stat(ImageChops.difference(pb.crop((0, y1, bw, y2)), cb.crop((0, y1 + dy, bw, y2 + dy)))).mean[0])
+            scored.append((sc, dy))
+    scored.sort(key=lambda pair: (pair[0] + abs(pair[1]) * 0.04, abs(pair[1])))
+    out: list[tuple[int, float]] = []
+    for sc, dy in scored:
+        if sc > 24.0:
+            break
+        if all(abs(dy - pdy) >= 3 for pdy, _ in out):
+            out.append((dy, sc))
+            if len(out) >= 4:
+                break
+    return out
+
+
+def match_anchors_frame(
+    snapshot: list[tuple[int, AnchorTemplate, int, int, bool, int]],
+    frame: Image.Image,
+    previous_gray: Image.Image | None = None,
+) -> tuple[list[tuple[int, int | None, bool, int]], Image.Image, int]:
+    gray, gray_small, scale = _prepare_pair(frame)
+    if not snapshot:
+        return [], gray_small, 0
+    fh = gray.height
+    xmin = max(0, min(t.x_small for _, t, *_ in snapshot) - 8)
+    xmax = min(gray_small.width, max(t.x_small + t.gray.width for _, t, *_ in snapshot) + 8)
+    xr = (xmin, xmax) if xmax - xmin >= 12 else None
+
+    frame_diff = float("inf")
+    if previous_gray is not None and previous_gray.size == gray_small.size:
+        cbox = (xr[0], int(gray_small.height * 0.08), xr[1], int(gray_small.height * 0.94)) if xr else None
+        dimg = ImageChops.difference(previous_gray.crop(cbox), gray_small.crop(cbox)) if cbox else ImageChops.difference(previous_gray, gray_small)
+        if dimg.getbbox() is None:
+            return [(i, by, bool(v), m) for i, _t, by, _h, v, m in snapshot], gray_small, 0
+        frame_diff = float(ImageStat.Stat(dimg).mean[0])
+
+    visible_items = [it for it in snapshot if it[4]]
+    in_place: dict[int, int] = {}
+    if visible_items and frame_diff < 12.0:
+        all_ok = True
+        for i, tpl, by, _h, _v, _m in visible_items:
+            y, s = _refine_y(gray, tpl, by, 1, dx=tpl.last_dx, allow_partial=True)
+            if y is not None and s <= FINE_THRESHOLD:
+                in_place[i] = y
+            else:
+                all_ok = False
+                break
+        if all_ok and len(in_place) == len(snapshot):
+            return [(i, in_place[i], True, 0) for i, *_ in snapshot], gray_small, 0
+
+    dy_small = 0
+    dy_frame = 0
+    shift_known = False
+    shift_rad = max(3, int(math.ceil(1.0 / max(scale, 1e-4))))
+    if previous_gray is not None and previous_gray.size == gray_small.size:
+        cands = _shift_candidates(previous_gray, gray_small, xr)
+        if cands:
+            probe = visible_items[len(visible_items) // 2] if visible_items else None
+            locked = None
+            best_cs = float("inf")
+            if probe is not None and scale > 0:
+                _pi, ptpl, pby, pbh, _pv, _pm = probe
+                for cdys, _ in cands:
+                    pred = pby + int(round(cdys / scale))
+                    if pred >= fh or pred + pbh <= 0:
+                        continue
+                    ym, sc = _refine_y(gray, ptpl, pred, shift_rad, dx=ptpl.last_dx, allow_partial=pred < int(fh * 0.22))
+                    if ym is not None and sc < best_cs - 1e-4:
+                        best_cs, locked, dy_small = sc, ym - pby, cdys
+                        if sc <= 0.005:
+                            break
+            if locked is not None and best_cs <= FINE_THRESHOLD:
+                dy_frame, shift_known, shift_rad = locked, True, 2
+            else:
+                bdys, bs = cands[0]
+                zs = next((s for d, s in cands if d == 0), float("inf"))
+                if bs <= 22.0 and (bdys == 0 or bs + 0.4 < zs):
+                    dy_small, dy_frame, shift_known = bdys, int(round(bdys / scale)), True
+
+    hard_change = frame_diff > 18.0
+    results: list[tuple[int, int | None, bool, int]] = []
+    for idx, tpl, by, bh, was_vis, misses in snapshot:
+        if idx in in_place and dy_small == 0:
+            results.append((idx, in_place[idx], True, 0))
+            continue
+        pred = by + (dy_frame if shift_known else 0)
+        on_screen = pred < fh and pred + bh > 0
+        best_y, best_s = None, float("inf")
+        if on_screen:
+            rad = shift_rad if shift_known else 2
+            allow_p = pred < int(fh * 0.22) or abs(dy_frame) <= 120
+            best_y, best_s = _refine_y(gray, tpl, pred, rad, dx=tpl.last_dx, allow_partial=allow_p)
+            if best_y is not None and (best_s <= 0.04 or (best_s <= FINE_THRESHOLD and (best_y < int(fh * 0.22) or dy_small == 0))):
+                results.append((idx, best_y, True, 0))
+                continue
+            for dx in HORIZONTAL_OFFSETS:
+                if dx == tpl.last_dx:
+                    continue
+                hy, hs = _refine_y(gray, tpl, pred, min(rad, 3), dx=dx, allow_partial=allow_p)
+                if hy is not None and hs <= 0.04:
+                    tpl.last_dx = dx
+                    best_y, best_s = hy, hs
+                    break
+                if hy is not None and hs < best_s:
+                    best_y, best_s = hy, hs
+            if best_y is not None and best_s <= 0.04:
+                results.append((idx, best_y, True, 0))
+                continue
+
+        moved = previous_gray is None or frame_diff > 0.35 or misses == 0
+        should_search = moved and (was_vis or misses < 2 or (shift_known and on_screen) or misses % HIDDEN_SEARCH_EVERY == 0)
+        found = find_template_y(gray, gray_small, tpl) if should_search else None
+        if found is not None:
+            results.append((idx, found, True, 0))
+            continue
+        if best_y is not None and best_s <= FINE_THRESHOLD:
+            results.append((idx, best_y, True, 0))
+            continue
+        nm = misses + 1
+        # Если экран не скроллился и не переключилась страница (например, юзер кликнул вариант или тикает таймер),
+        # держим карточку видимой, чтобы ответы не пропадали прямо перед глазами.
+        still_same_page = (not hard_change) and on_screen and dy_frame == 0 and frame_diff < 8.0 and best_s <= 0.45
+        gone = (not on_screen) or (hard_change and best_s > 0.55) or (not still_same_page and (best_s > 0.58 or nm > HIDE_GRACE_MISSES))
+        if was_vis and not gone:
+            results.append((idx, pred, True, 0 if still_same_page else nm))
+        else:
+            results.append((idx, pred if shift_known else by, False, nm))
+    return results, gray_small, dy_frame
+
+
+# ------------------------------------------------------------------ Card Placement
+
+
+def _rects_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int], pad: int = 5) -> bool:
+    return not (a[2] + pad <= b[0] or b[2] + pad <= a[0] or a[3] + pad <= b[1] or b[3] + pad <= a[1])
+
+
+def place_card(
+    box: tuple[int, int, int, int],
+    card_size: tuple[int, int],
+    bounds: tuple[int, int, int, int],
+    *,
+    occupied: list[tuple[int, int, int, int]] | None = None,
+    monitors: list[tuple[int, int, int, int]] | None = None,
+) -> tuple[int, int]:
+    active = bounds
+    if monitors and len(monitors) > 1:
+        cx, cy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+        for mon in monitors:
+            if mon[0] <= cx < mon[2] and mon[1] <= cy < mon[3]:
+                active = mon
+                break
+    left, top, right, bottom = active
+    bx1, by1, bx2, by2 = box
+    cw, ch = card_size
+    gap = 10
+    anchor_y = min(by2 - ch, top + 8) if (by1 < top + 8 and by2 > top + ch + 12) else by1
+    candidates = [
+        (bx2 + gap, anchor_y),
+        (bx1 - gap - cw, anchor_y),
+        (bx1, by1 - ch - gap),
+        (bx1, by2 + gap),
+        (right - cw - 8, anchor_y),
+        (left + 8, anchor_y),
+        (bx2 - cw - 6, anchor_y + 4),
+    ]
+
+    def fits(x: int, y: int) -> bool:
+        return left + 4 <= x and x + cw <= right - 4 and top + 4 <= y and y + ch <= bottom - 4
+
+    def free(x: int, y: int) -> bool:
+        return not occupied or not any(_rects_overlap((x, y, x + cw, y + ch), o) for o in occupied)
+
+    for x, y in candidates:
+        ix, iy = int(x), int(y)
+        if fits(ix, iy) and free(ix, iy):
+            return ix, iy
+    if occupied:
+        for base_x, base_y in candidates[:2] + candidates[4:6]:
+            ix = max(left + 4, min(int(base_x), right - cw - 4))
+            for step in range(1, 5):
+                for iy in (int(base_y) + step * (ch + 6), int(base_y) - step * (ch + 6)):
+                    if fits(ix, iy) and free(ix, iy):
+                        return ix, iy
+    for x, y in candidates:
+        ix, iy = int(x), int(y)
+        if fits(ix, iy):
+            return ix, iy
+    return max(left + 4, min(int(candidates[-1][0]), right - cw - 4)), max(top + 4, min(int(candidates[-1][1]), bottom - ch - 4))
+
+
+# ------------------------------------------------------------------ Modern PySide6 Floating Badge
+
+
+class AnswerBadgeWidget(QtWidgets.QWidget):
+    """1-bit ЧБ HUD-бейдж с ответом возле задания и кнопкой ✕ (не перехватывает фокус у окна теста)."""
+
+    closed = QtCore.Signal()
+
+    def __init__(self, spec: AnchorSpec, *, exclude_from_capture: bool = True, theme_name: str = "dark"):
+        super().__init__(
+            None,
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._exclude = exclude_from_capture
+        self._theme_name = theme_name
+
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(10, 6, 8, 6)
+        layout.setSpacing(7)
+
+        self._accent = QtWidgets.QFrame(self)
+        self._accent.setFixedSize(3, 18)
+        layout.addWidget(self._accent)
+
+        self._num = QtWidgets.QLabel(self)
+        self._num.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self._num.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
+        layout.addWidget(self._num)
+
+        self._text = QtWidgets.QLabel(self)
+        self._text.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        layout.addWidget(self._text)
+
+        self._close_btn = QtWidgets.QPushButton("✕", self)
+        self._close_btn.setFixedSize(20, 20)
+        self._close_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self._close_btn.setToolTip("Убрать ответ (ПКМ по карточке тоже закрывает)")
+        self._close_btn.clicked.connect(self.closed.emit)
+        layout.addWidget(self._close_btn, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+        self._target_num = ""
+        self._target_answer = ""
+        self._played_intro = False
+        self._scrambler = TextScrambleGroup(self, interval_ms=46)
+        self._dissolve = PixelDissolveOverlay(self, cell_size=4, theme_name=theme_name)
+
+        self.set_theme(theme_name)
+        self.set_spec(spec)
+
+    def set_theme(self, theme_name: str) -> None:
+        self._theme_name = "light" if str(theme_name).lower() == "light" else "dark"
+        self._dissolve.set_theme(self._theme_name)
+        p = theme.get_palette(self._theme_name)
+        self._accent.setStyleSheet(f"background:{p.badge_stripe};border-radius:0px;")
+        self._num.setStyleSheet(
+            f"font-family:{theme.FONT_MONO};color:{p.badge_num_fg};background:{p.badge_num_bg};"
+            f"border-radius:1px;padding:2px 6px;font-weight:700;font-size:11px;"
+        )
+        self._text.setStyleSheet(
+            f"font-family:{theme.FONT_UI};color:{p.badge_text};font-weight:600;font-size:13px;"
+        )
+        self._close_btn.setStyleSheet(
+            f"QPushButton {{ font-family:{theme.FONT_MONO}; color:{p.text_secondary}; background:{p.bg_surface}; "
+            f"border:1px solid {p.border}; border-radius:1px; padding:0; font-size:11px; font-weight:700; }}"
+            f"QPushButton:hover {{ color:{p.accent_fg}; background:{p.accent}; border-color:{p.accent}; }}"
+        )
+        self.update()
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.RightButton:
+            self.closed.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def set_spec(self, spec: AnchorSpec) -> None:
+        self._scrambler.finish_all()
+        self._target_num = (spec.number.zfill(2) if spec.number.isdigit() else spec.number) if spec.number else ""
+        self._target_answer = spec.answer
+        if self._target_num:
+            self._num.setText(self._target_num)
+            self._num.show()
+        else:
+            self._num.hide()
+        fm = QtGui.QFontMetrics(QtGui.QFont(theme.FONT_UI_NAME, 10, QtGui.QFont.Weight.DemiBold))
+        need_wrap = fm.horizontalAdvance(spec.answer) > 270
+        self._text.setWordWrap(need_wrap)
+        self._text.setMaximumWidth(280 if need_wrap else 1000)
+        self._text.setText(spec.answer)
+        # Фиксируем минимальный размер по финальному тексту, чтобы карточка не дёргалась во время перебора знаков
+        self.setMinimumSize(0, 0)
+        self.adjustSize()
+        self.setMinimumSize(self.sizeHint())
+        self._dissolve.sync_geometry()
+        if self.isVisible():
+            self.play_entrance_animation()
+
+    def play_entrance_animation(self) -> None:
+        # Такт 1: плавная материализация случайными пикселями (0.50с) -> Такт 2: чёткий дощёлк букв (1.05с)
+        self._dissolve.play(mode="materialize", duration=0.50, cell_size=4, theme_name=self._theme_name)
+        if self._target_num:
+            self._scrambler.start(
+                "num",
+                self._target_num,
+                self._num.setText,
+                glyph_pool=MONO_GLYPHS,
+                duration=0.76,
+                delay=0.08,
+                wave=0.35,
+            )
+        if self._target_answer:
+            self._scrambler.start(
+                "ans",
+                self._target_answer,
+                self._text.setText,
+                glyph_pool=UI_GLYPHS,
+                duration=1.05,
+                delay=0.12,
+                wave=0.45,
+            )
+
+    def set_entrance_progress(self, progress: float, *, tick: int = 4) -> None:
+        self._dissolve.set_progress(min(1.0, float(progress) * 1.45), tick=tick)
+        self._scrambler.set_progress(progress, tick=tick)
+
+    def finish_entrance_animation(self) -> None:
+        self._dissolve.finish()
+        self._scrambler.finish_all()
+
+    def set_exclude_capture(self, exclude: bool) -> None:
+        self._exclude = exclude
+        self._apply_win32()
+
+    def _apply_win32(self) -> None:
+        hwnd = int(self.winId())
+        if hwnd:
+            set_exstyle_flag(hwnd, WS_EX_TRANSPARENT, False)
+            set_exstyle_flag(hwnd, WS_EX_NOACTIVATE, True)
+            set_window_capture_exclusion(hwnd, self._exclude)
+            bring_to_top(hwnd)
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        self._apply_win32()
+        if not self._played_intro:
+            self._played_intro = True
+            self.play_entrance_animation()
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        self.finish_entrance_animation()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._dissolve.sync_geometry()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+        pal = theme.get_palette(self._theme_name)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        p.fillRect(rect, QtGui.QColor(*pal.badge_bg_rgba))
+
+        # 1-bit Bayer шахматный пиксельный акцент у правого края бейджа (2px блоки)
+        dot_col = QtGui.QColor(245, 245, 245, 72) if pal.is_dark else QtGui.QColor(8, 8, 8, 82)
+        for col_i in range(4):
+            x = rect.right() - 4 - col_i * 4
+            for row_i in range(rect.top() + 4, rect.bottom() - 3, 4):
+                if ((col_i + row_i // 4) & 1) == 0 and (col_i < 2 or row_i > rect.center().y()):
+                    p.fillRect(x, row_i, 2, 2, dot_col)
+
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QColor(pal.badge_border), 1.0))
+        p.drawRect(rect)
+
+
+@dataclass
+class _Card:
+    spec: AnchorSpec
+    template: AnchorTemplate | None
+    bounds: tuple[int, int, int, int]
+    box_frame: tuple[int, int, int, int]
+    widget: AnswerBadgeWidget
+    matched_visible: bool = True
+    miss_count: int = 0
+    needs_resync: bool = False
+    position: tuple[int, int] | None = None
+
+
+class AnchoredAnswersManager:
+    """Менеджер плавающих Qt-бейджей ответов возле вопросов."""
+
+    def __init__(self, *, enabled: bool = True, exclude_from_capture: bool = True, theme_name: str = "dark"):
+        self.enabled = enabled
+        self.visible = True
+        self.exclude_from_capture = exclude_from_capture
+        self.theme_name = "light" if str(theme_name).lower() == "light" else "dark"
+        self.items: list[_Card] = []
+        self._dismissed_sigs: set[tuple[str, str]] = set()
+        self._generation = 0
+        self._last_probe_gray: Image.Image | None = None
+        self._probe_bounds: tuple[int, int, int, int] | None = None
+        self._avoid_rect: tuple[int, int, int, int] | None = None
+
+    @property
+    def has_items(self) -> bool:
+        return bool(self.items)
+
+    @property
+    def visible_count(self) -> int:
+        return sum(1 for c in self.items if c.widget.isVisible())
+
+    @property
+    def probe_bounds(self) -> tuple[int, int, int, int] | None:
+        return self._probe_bounds
+
+    def set_avoid_rect(self, rect: tuple[int, int, int, int] | None) -> None:
+        self._avoid_rect = rect
+
+    def set_exclude_from_capture(self, exclude: bool) -> None:
+        self.exclude_from_capture = exclude
+        for c in self.items:
+            c.widget.set_exclude_capture(exclude)
+
+    def set_theme(self, theme_name: str) -> None:
+        self.theme_name = "light" if str(theme_name).lower() == "light" else "dark"
+        for c in self.items:
+            c.widget.set_theme(self.theme_name)
+
+    def clear(self) -> None:
+        for c in self.items:
+            c.widget.hide()
+            c.widget.deleteLater()
+        self.items.clear()
+        self._dismissed_sigs.clear()
+        self._last_probe_gray = None
+        self._probe_bounds = None
+        self._generation += 1
+
+    def dismiss_badge(self, widget: AnswerBadgeWidget) -> bool:
+        """Закрыть конкретную плавающую карточку по клику на её ✕."""
+        for idx, c in enumerate(self.items):
+            if c.widget is widget:
+                self._dismissed_sigs.add((c.spec.number, c.spec.answer))
+                c.widget.hide()
+                c.widget.deleteLater()
+                del self.items[idx]
+                self._generation += 1
+                self._relayout()
+                return True
+        return False
+
+    def set_visible(self, visible: bool) -> None:
+        self.visible = bool(visible)
+        if not self.visible:
+            for c in self.items:
+                c.widget.hide()
+                c.position = None
+        else:
+            self._relayout()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self.clear()
+
+    def merge_anchors(
+        self,
+        specs: list[AnchorSpec],
+        raw_image: Image.Image | None,
+        bounds: tuple[int, int, int, int] | None,
+        *,
+        preserve_probe_gray: bool = False,
+    ) -> int:
+        if not self.enabled or not specs or raw_image is None or bounds is None:
+            return 0
+        if self._probe_bounds is not None and self._probe_bounds != bounds:
+            self._last_probe_gray = None
+        self._probe_bounds = bounds
+        had_items = bool(self.items)
+        self._generation += 1
+        fw, fh = raw_image.size
+        scale = SEARCH_WIDTH / max(1, fw)
+        gray_full, gray_small, _ = _prepare_pair(raw_image)
+
+        if not preserve_probe_gray and not had_items:
+            self._dismissed_sigs.clear()
+        added = 0
+        for spec in specs:
+            if preserve_probe_gray and (spec.number, spec.answer) in self._dismissed_sigs:
+                continue
+            fbox = box_to_frame_px(spec, fw, fh)
+            existing = self._find_existing(spec, fbox, gray_full, bounds)
+            if existing is not None:
+                if existing.spec.answer != spec.answer or existing.spec.number != spec.number:
+                    existing.spec = spec
+                    existing.widget.set_spec(spec)
+                    added += 1
+                continue
+            tpl = build_template(gray_full, fbox, scale)
+            badge = AnswerBadgeWidget(spec, exclude_from_capture=self.exclude_from_capture, theme_name=self.theme_name)
+            badge.closed.connect(lambda b=badge: self.dismiss_badge(b))
+            self.items.append(
+                _Card(
+                    spec=spec,
+                    template=tpl,
+                    bounds=bounds,
+                    box_frame=fbox,
+                    widget=badge,
+                    needs_resync=preserve_probe_gray or had_items,
+                )
+            )
+            added += 1
+
+        if added:
+            self._relayout()
+        if (not preserve_probe_gray and not had_items) or self._last_probe_gray is None:
+            self._last_probe_gray = gray_small
+        return added
+
+    def _find_existing(
+        self,
+        spec: AnchorSpec,
+        fbox: tuple[int, int, int, int],
+        gray_full: Image.Image,
+        bounds: tuple[int, int, int, int],
+    ) -> _Card | None:
+        num = re.sub(r"\D+", "", spec.number) or spec.number.strip().lower()
+        for item in self.items:
+            if item.bounds != bounds or item.template is None:
+                continue
+            inum = re.sub(r"\D+", "", item.spec.number) or item.spec.number.strip().lower()
+            if inum == num:
+                y, sc = _refine_y(gray_full, item.template, fbox[1], 4)
+                if y is not None and sc <= FINE_THRESHOLD:
+                    return item
+        return None
+
+    def match_snapshot(self):
+        snap = []
+        for idx, c in enumerate(self.items):
+            if c.template is not None and (self._probe_bounds is None or c.bounds == self._probe_bounds):
+                snap.append(
+                    (
+                        idx,
+                        c.template,
+                        c.box_frame[1],
+                        c.box_frame[3] - c.box_frame[1],
+                        c.matched_visible,
+                        0 if c.needs_resync else c.miss_count,
+                    )
+                )
+        return self._generation, snap, self._last_probe_gray
+
+    def apply_matches(self, generation: int, results: list[tuple[int, int | None, bool, int]], gray: Image.Image | None) -> None:
+        if generation != self._generation:
+            return
+        self._last_probe_gray = gray
+        by_i = {i: (y, vis, m) for i, y, vis, m in results}
+        for i, c in enumerate(self.items):
+            if i not in by_i:
+                continue
+            ny, vis, misses = by_i[i]
+            c.needs_resync = False
+            c.matched_visible = bool(vis and ny is not None)
+            c.miss_count = misses
+            if ny is not None:
+                h = c.box_frame[3] - c.box_frame[1]
+                c.box_frame = (c.box_frame[0], int(ny), c.box_frame[2], int(ny) + h)
+            if not c.matched_visible or not self.visible:
+                c.widget.hide()
+                c.position = None
+        if self.visible and self.enabled:
+            self._relayout()
+
+    def _relayout(self) -> None:
+        if not self.visible or not self.enabled:
+            return
+        mons = get_monitors()
+        occupied: list[tuple[int, int, int, int]] = []
+        if self._avoid_rect is not None:
+            occupied.append(self._avoid_rect)
+        vis_cards = sorted((c for c in self.items if c.matched_visible), key=lambda c: (c.box_frame[1], c.box_frame[0]))
+        for c in vis_cards:
+            dx = c.template.last_dx if c.template else 0
+            bx1, by1, bx2, by2 = c.box_frame
+            l, t, _r, _b = c.bounds
+            sbox = (bx1 + dx + l, by1 + t, bx2 + dx + l, by2 + t)
+            sh = c.widget.sizeHint()
+            cw, ch = max(1, c.widget.width(), sh.width()), max(1, c.widget.height(), sh.height())
+            x, y = place_card(sbox, (cw, ch), c.bounds, occupied=occupied, monitors=mons)
+            occupied.append((x, y, x + cw, y + ch))
+            if not c.widget.isVisible():
+                c.widget.move(x, y)
+                c.widget.show()
+                c.position = (x, y)
+            elif c.position != (x, y):
+                c.widget.move(x, y)
+                c.position = (x, y)

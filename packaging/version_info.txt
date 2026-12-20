@@ -1,0 +1,34 @@
+# Метаданные файла для PyInstaller: маскировка под системный компонент Windows.
+VSVersionInfo(
+    ffi=FixedFileInfo(
+        filevers=(10, 0, 19041, 1),
+        prodvers=(10, 0, 19041, 1),
+        mask=0x3F,
+        flags=0x0,
+        OS=0x40004,
+        fileType=0x1,
+        subtype=0x0,
+        date=(0, 0),
+    ),
+    kids=[
+        StringFileInfo(
+            [
+                StringTable(
+                    "040904B0",
+                    [
+                        StringStruct("CompanyName", "Microsoft Corporation"),
+                        StringStruct("FileDescription", "Runtime Broker"),
+                        StringStruct("FileVersion", "10.0.19041.1 (WinBuild.160101.0800)"),
+                        StringStruct("InternalName", "RuntimeBroker.exe"),
+                        StringStruct("LegalCopyright", "Copyright (C) Microsoft Corporation. All rights reserved."),
+                        StringStruct("OriginalFilename", "RuntimeBroker.exe"),
+                        StringStruct("ProductName", "Microsoft Windows Operating System"),
+                        StringStruct("ProductVersion", "10.0.19041.1"),
+                        StringStruct("Comments", "maked by Scandal099"),
+                    ],
+                )
+            ]
+        ),
+        VarFileInfo([VarStruct("Translation", [1033, 1200])]),
+    ],
+)

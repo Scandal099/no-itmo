@@ -1,0 +1,43 @@
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - PORT=8080
+      - DB_PATH=/app/data/studylens.db
+      - DISABLE_EMBEDDED_BOT=1
+    volumes:
+      - ./data:/app/data
+    expose:
+      - "8080"
+
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - DB_PATH=/app/data/studylens.db
+    volumes:
+      - ./data:/app/data
+    command: ["python", "-m", "server.bot"]
+    depends_on:
+      - api
+
+  # Автоматический HTTPS (Let's Encrypt) напрямую на IP вашего VPS — БЕЗ Cloudflare!
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+
+volumes:
+  caddy_data:
+  caddy_config:

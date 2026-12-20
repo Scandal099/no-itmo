@@ -1,0 +1,4 @@
+PySide6>=6.7.0
+mss>=10.0.0
+Pillow>=10.0.0
+requests>=2.31.0

@@ -1,0 +1,1398 @@
+"""SQLite (WAL) хранилище лицензий, привязок устройств (HWID), крипто-платежей и лимитов."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+import string
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+# Каталог тарифов (цены в RUB / USDT / Telegram Stars легко менять в одном месте).
+PLANS: dict[str, dict[str, Any]] = {
+    "trial": {
+        "title": "Триал · 24 часа",
+        "category": "trial",
+        "price_rub": 0,
+        "price_usdt": 0.0,
+        "price_stars": 0,
+        "days": 1,
+        "credits": 10,
+        "pro_credits": 2,
+        "ultra_credits": 0,
+        "max_devices": 1,
+        "allow_byok": False,
+        "pro_tier": "hydrogen",
+        "is_pack": False,
+        "is_lifetime": False,
+    },
+    # --- Подписки на 30 дней (100 / 220 / 500 решений: Fast Helium + Pro Helium HIGH + Ultra Carbon) ---
+    # Курс Telegram Stars: 250 ₽ = 200 ⭐ (0.8 ⭐ / ₽), чтобы после комиссии Telegram ($0.013/⭐) выручка не проседала.
+    "starter": {
+        "title": "Старт · 100 решений (30 дн.)",
+        "category": "sub",
+        "price_rub": 250,
+        "price_usdt": 3.0,
+        "price_stars": 200,
+        "days": 30,
+        "credits": 90,
+        "pro_credits": 10,
+        "ultra_credits": 0,
+        "max_devices": 2,
+        "allow_byok": False,
+        "pro_tier": "hydrogen",
+        "is_pack": False,
+        "is_lifetime": False,
+    },
+    "standard": {
+        "title": "Оптимум · 220 решений (30 дн.)",
+        "category": "sub",
+        "price_rub": 500,
+        "price_usdt": 6.0,
+        "price_stars": 400,
+        "days": 30,
+        "credits": 195,
+        "pro_credits": 25,
+        "ultra_credits": 0,
+        "max_devices": 2,
+        "allow_byok": False,
+        "pro_tier": "hydrogen",
+        "is_pack": False,
+        "is_lifetime": False,
+    },
+    "pro": {
+        "title": "Pro Ultra · 500 решений (30 дн.)",
+        "category": "sub",
+        "price_rub": 1500,
+        "price_usdt": 18.0,
+        "price_stars": 1200,
+        "days": 30,
+        "credits": 440,
+        "pro_credits": 45,
+        "ultra_credits": 15,
+        "max_devices": 2,
+        "allow_byok": False,
+        "pro_tier": "argon",
+        "is_pack": False,
+        "is_lifetime": False,
+    },
+    # --- Пакеты решений по штукам (180 дней, суммируются на текущий ключ; дороже за 1 шт., чем подписки) ---
+    "pack50": {
+        "title": "Пакет 50 решений",
+        "category": "pack",
+        "price_rub": 199,
+        "price_usdt": 2.5,
+        "price_stars": 160,
+        "days": 180,
+        "credits": 45,
+        "pro_credits": 5,
+        "ultra_credits": 0,
+        "max_devices": 2,
+        "allow_byok": False,
+        "pro_tier": "hydrogen",
+        "is_pack": True,
+        "is_lifetime": False,
+    },
+    "pack100": {
+        "title": "Пакет 100 решений",
+        "category": "pack",
+        "price_rub": 349,
+        "price_usdt": 4.2,
+        "price_stars": 280,
+        "days": 180,
+        "credits": 90,
+        "pro_credits": 10,
+        "ultra_credits": 0,
+        "max_devices": 2,
+        "allow_byok": False,
+        "pro_tier": "hydrogen",
+        "is_pack": True,
+        "is_lifetime": False,
+    },
+    "pack250": {
+        "title": "Пакет 250 решений",
+        "category": "pack",
+        "price_rub": 749,
+        "price_usdt": 9.0,
+        "price_stars": 600,
+        "days": 180,
+        "credits": 225,
+        "pro_credits": 25,
+        "ultra_credits": 0,
+        "max_devices": 2,
+        "allow_byok": False,
+        "pro_tier": "hydrogen",
+        "is_pack": True,
+        "is_lifetime": False,
+    },
+    "pack_ultra": {
+        "title": "Пакет 10 Ultra (Carbon)",
+        "category": "pack",
+        "price_rub": 390,
+        "price_usdt": 4.7,
+        "price_stars": 315,
+        "days": 180,
+        "credits": 0,
+        "pro_credits": 0,
+        "ultra_credits": 10,
+        "max_devices": 2,
+        "allow_byok": False,
+        "pro_tier": "argon",
+        "is_pack": True,
+        "is_lifetime": False,
+    },
+    # --- Доступ к своему API навсегда (BYOK Lifetime + РФ-хост без VPN + гайд бесплатного Gemini) ---
+    "byok": {
+        "title": "Свой API · Навсегда",
+        "category": "byok",
+        "price_rub": 2500,
+        "price_usdt": 30.0,
+        "price_stars": 2000,
+        "days": 36500,
+        "credits": 15,
+        "pro_credits": 3,
+        "ultra_credits": 0,
+        "max_devices": 2,
+        "allow_byok": True,
+        "pro_tier": "hydrogen",
+        "is_pack": False,
+        "is_lifetime": True,
+    },
+}
+
+SUBSCRIPTION_PLAN_CODES = ("starter", "standard", "pro")
+PACK_PLAN_CODES = ("pack50", "pack100", "pack250", "pack_ultra")
+_PLAN_RANK = {"trial": 0, "starter": 1, "standard": 2, "pro": 3, "byok": 4}
+
+
+def apply_discount_to_plan(
+    plan_code: str,
+    spec: dict[str, Any],
+    discount: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Посчитать итоговую цену тарифа с учётом активного промокода на скидку (если подходит)."""
+    base_rub = int(spec["price_rub"])
+    base_usdt = float(spec["price_usdt"])
+    base_stars = int(spec["price_stars"])
+    pct = 0
+    d_code = ""
+    if discount and base_rub > 0:
+        target = str(discount.get("plan_code") or "").strip()
+        cand_pct = int(discount.get("discount_pct") or 0)
+        if 1 <= cand_pct <= 99 and (not target or target == plan_code):
+            pct = cand_pct
+            d_code = str(discount.get("code") or "").strip().upper()
+    if pct > 0:
+        factor = (100 - pct) / 100.0
+        final_rub = max(1, int(round(base_rub * factor)))
+        final_usdt = max(0.1, round(base_usdt * factor, 2))
+        final_stars = max(1, int(round(base_stars * factor)))
+    else:
+        final_rub, final_usdt, final_stars = base_rub, base_usdt, base_stars
+    return {
+        "price_rub": final_rub,
+        "price_usdt": final_usdt,
+        "price_stars": final_stars,
+        "orig_price_rub": base_rub,
+        "orig_price_usdt": base_usdt,
+        "orig_price_stars": base_stars,
+        "discount_pct": pct,
+        "discount_code": d_code,
+    }
+
+_KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # без 0/O/1/I чтобы не путать при вводе
+
+
+def generate_license_key(prefix: str = "SL") -> str:
+    parts = ["".join(secrets.choice(_KEY_ALPHABET) for _ in range(4)) for _ in range(3)]
+    return f"{prefix}-" + "-".join(parts)
+
+
+class Database:
+    """Потокобезопасный слой SQLite в режиме WAL (держит сотни параллельных запросов)."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=15.0)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._init_schema()
+        self._rate_buckets: dict[str, float] = {}
+        self._byok_buckets: dict[str, float] = {}
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS licenses (
+                    license_key TEXT PRIMARY KEY,
+                    tg_user_id INTEGER,
+                    plan TEXT NOT NULL,
+                    credits_left INTEGER NOT NULL,
+                    pro_credits_left INTEGER NOT NULL,
+                    ultra_credits_left INTEGER NOT NULL DEFAULT 0,
+                    expires_at REAL NOT NULL,
+                    max_devices INTEGER NOT NULL DEFAULT 2,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at REAL NOT NULL,
+                    last_reset_at REAL NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT '',
+                    allow_byok INTEGER NOT NULL DEFAULT 0,
+                    pro_tier TEXT NOT NULL DEFAULT 'hydrogen'
+                );
+                CREATE INDEX IF NOT EXISTS idx_licenses_tg ON licenses(tg_user_id);
+
+                CREATE TABLE IF NOT EXISTS devices (
+                    license_key TEXT NOT NULL,
+                    hwid TEXT NOT NULL,
+                    device_name TEXT NOT NULL DEFAULT '',
+                    first_seen REAL NOT NULL,
+                    last_seen REAL NOT NULL,
+                    PRIMARY KEY (license_key, hwid),
+                    FOREIGN KEY (license_key) REFERENCES licenses(license_key) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS payments (
+                    invoice_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    tg_user_id INTEGER NOT NULL,
+                    plan TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    currency TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    license_key TEXT,
+                    created_at REAL NOT NULL,
+                    paid_at REAL
+                );
+
+                CREATE TABLE IF NOT EXISTS usage_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    license_key TEXT NOT NULL,
+                    hwid TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                    ok INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_log(created_at);
+
+                CREATE TABLE IF NOT EXISTS bot_chat_state (
+                    tg_user_id INTEGER PRIMARY KEY,
+                    msg_ids TEXT NOT NULL DEFAULT '[]',
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS tg_users (
+                    tg_user_id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL DEFAULT '',
+                    first_name TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_tg_users_username ON tg_users(username);
+
+                CREATE TABLE IF NOT EXISTS tg_auth_requests (
+                    request_id TEXT PRIMARY KEY,
+                    code TEXT NOT NULL,
+                    tg_user_id INTEGER,
+                    username TEXT NOT NULL DEFAULT '',
+                    hwid TEXT NOT NULL,
+                    device_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    license_key TEXT,
+                    error_msg TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    resolved_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_tg_auth_user ON tg_auth_requests(tg_user_id, status);
+
+                CREATE TABLE IF NOT EXISTS treasury_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    invoice_id TEXT NOT NULL UNIQUE,
+                    provider TEXT NOT NULL,
+                    plan TEXT NOT NULL,
+                    gross_amount REAL NOT NULL,
+                    gross_currency TEXT NOT NULL,
+                    gross_usd REAL NOT NULL,
+                    api_share_pct REAL NOT NULL,
+                    api_reserve_usd REAL NOT NULL,
+                    owner_profit_usd REAL NOT NULL,
+                    api_status TEXT NOT NULL DEFAULT 'pending',
+                    owner_status TEXT NOT NULL DEFAULT 'pending',
+                    api_tx_ref TEXT NOT NULL DEFAULT '',
+                    owner_tx_ref TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_treasury_status ON treasury_ledger(provider, api_status, owner_status);
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS tickets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL UNIQUE,
+                    tg_user_id INTEGER NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL,
+                    reply TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_tickets_user ON tickets(tg_user_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status, created_at);
+
+                CREATE TABLE IF NOT EXISTS promo_codes (
+                    code TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    plan_code TEXT NOT NULL DEFAULT '',
+                    discount_pct INTEGER NOT NULL DEFAULT 0,
+                    max_uses INTEGER NOT NULL DEFAULT 1,
+                    uses_count INTEGER NOT NULL DEFAULT 0,
+                    expires_at REAL NOT NULL DEFAULT 0,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS promo_redemptions (
+                    code TEXT NOT NULL,
+                    tg_user_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'applied',
+                    applied_at REAL NOT NULL,
+                    PRIMARY KEY (code, tg_user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_discounts (
+                    tg_user_id INTEGER PRIMARY KEY,
+                    code TEXT NOT NULL,
+                    discount_pct INTEGER NOT NULL,
+                    plan_code TEXT NOT NULL DEFAULT '',
+                    applied_at REAL NOT NULL
+                );
+                """
+            )
+            # Безопасная миграция уже существующей БД (добавляем новые колонки, если их ещё нет).
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(licenses)").fetchall()
+            }
+            if "allow_byok" not in cols:
+                self._conn.execute("ALTER TABLE licenses ADD COLUMN allow_byok INTEGER NOT NULL DEFAULT 0")
+            if "pro_tier" not in cols:
+                self._conn.execute("ALTER TABLE licenses ADD COLUMN pro_tier TEXT NOT NULL DEFAULT 'hydrogen'")
+            if "ultra_credits_left" not in cols:
+                self._conn.execute("ALTER TABLE licenses ADD COLUMN ultra_credits_left INTEGER NOT NULL DEFAULT 0")
+                self._conn.execute(
+                    "UPDATE licenses SET ultra_credits_left = pro_credits_left WHERE pro_tier = 'argon' AND ultra_credits_left = 0 AND pro_credits_left > 0"
+                )
+
+    @staticmethod
+    def _row_to_license(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["expired"] = time.time() > float(d["expires_at"])
+        d["ultra_credits_left"] = int(d.get("ultra_credits_left") or 0)
+        d["allow_byok"] = bool(d.get("allow_byok", 0))
+        d["pro_tier"] = str(d.get("pro_tier") or "hydrogen")
+        d["is_lifetime"] = (float(d["expires_at"]) - float(d.get("created_at", 0.0))) >= 3650 * 86400
+        return d
+
+    # ------------------------------------------------------------------ licenses
+
+    def create_license(
+        self,
+        plan: str = "pro",
+        *,
+        tg_user_id: int | None = None,
+        days: int | None = None,
+        credits: int | None = None,
+        pro_credits: int | None = None,
+        ultra_credits: int | None = None,
+        max_devices: int | None = None,
+        allow_byok: bool | None = None,
+        pro_tier: str | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        spec = PLANS.get(plan, PLANS["pro"])
+        now = time.time()
+        use_days = int(days if days is not None else spec["days"])
+        use_credits = int(credits if credits is not None else spec["credits"])
+        use_pro = int(pro_credits if pro_credits is not None else spec["pro_credits"])
+        use_ultra = int(ultra_credits if ultra_credits is not None else spec.get("ultra_credits", 0))
+        use_devs = int(max_devices if max_devices is not None else spec["max_devices"])
+        use_byok = 1 if (allow_byok if allow_byok is not None else bool(spec.get("allow_byok", False))) else 0
+        use_tier = str(pro_tier if pro_tier is not None else spec.get("pro_tier", "hydrogen"))
+        expires_at = now + use_days * 86400
+
+        with self._lock, self._conn:
+            for _ in range(10):
+                key = generate_license_key()
+                try:
+                    self._conn.execute(
+                        """
+                        INSERT INTO licenses
+                        (license_key, tg_user_id, plan, credits_left, pro_credits_left, ultra_credits_left,
+                         expires_at, max_devices, status, created_at, note, allow_byok, pro_tier)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                        """,
+                        (
+                            key,
+                            tg_user_id,
+                            plan,
+                            use_credits,
+                            use_pro,
+                            use_ultra,
+                            expires_at,
+                            use_devs,
+                            now,
+                            note,
+                            use_byok,
+                            use_tier,
+                        ),
+                    )
+                    row = self._conn.execute(
+                        "SELECT * FROM licenses WHERE license_key = ?", (key,)
+                    ).fetchone()
+                    return self._row_to_license(row)  # type: ignore[return-value]
+                except sqlite3.IntegrityError:
+                    continue
+        raise RuntimeError("Не удалось сгенерировать уникальный ключ")
+
+    def get_license(self, license_key: str) -> dict[str, Any] | None:
+        key = license_key.strip().upper()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM licenses WHERE license_key = ?", (key,)
+            ).fetchone()
+            lic = self._row_to_license(row)
+            if lic is not None:
+                devs = self._conn.execute(
+                    "SELECT hwid, device_name, first_seen, last_seen FROM devices WHERE license_key = ?",
+                    (key,),
+                ).fetchall()
+                lic["devices"] = [dict(r) for r in devs]
+            return lic
+
+    def get_user_license(self, tg_user_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM licenses WHERE tg_user_id = ? ORDER BY created_at DESC LIMIT 1",
+                (int(tg_user_id),),
+            ).fetchone()
+            lic = self._row_to_license(row)
+            if lic is not None:
+                devs = self._conn.execute(
+                    "SELECT hwid, device_name, first_seen, last_seen FROM devices WHERE license_key = ?",
+                    (lic["license_key"],),
+                ).fetchall()
+                lic["devices"] = [dict(r) for r in devs]
+            return lic
+
+    # ------------------------------------------------------------------ bot clean-chat state
+
+    def get_bot_messages(self, tg_user_id: int) -> list[int]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT msg_ids FROM bot_chat_state WHERE tg_user_id = ?", (int(tg_user_id),)
+            ).fetchone()
+            if not row:
+                return []
+            try:
+                raw = json.loads(row["msg_ids"])
+                return [int(x) for x in raw if isinstance(x, int)]
+            except Exception:
+                return []
+
+    def set_bot_messages(self, tg_user_id: int, msg_ids: list[int]) -> None:
+        clean = [int(x) for x in msg_ids if int(x) > 0][-12:]
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bot_chat_state (tg_user_id, msg_ids, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(tg_user_id) DO UPDATE SET msg_ids = excluded.msg_ids, updated_at = excluded.updated_at
+                """,
+                (int(tg_user_id), json.dumps(clean), time.time()),
+            )
+
+    def add_bot_message(self, tg_user_id: int, msg_id: int) -> None:
+        ids = self.get_bot_messages(tg_user_id)
+        if msg_id not in ids:
+            ids.append(int(msg_id))
+        self.set_bot_messages(tg_user_id, ids)
+
+    # ------------------------------------------------------------------ telegram users & desktop TG-login
+
+    def upsert_tg_user(self, tg_user_id: int, username: str = "", first_name: str = "") -> None:
+        uid = int(tg_user_id)
+        if uid <= 0:
+            return
+        uname = (username or "").strip().lstrip("@").lower()[:64]
+        fname = (first_name or "").strip()[:80]
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO tg_users (tg_user_id, username, first_name, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(tg_user_id) DO UPDATE SET
+                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE tg_users.username END,
+                    first_name = CASE WHEN excluded.first_name != '' THEN excluded.first_name ELSE tg_users.first_name END,
+                    updated_at = excluded.updated_at
+                """,
+                (uid, uname, fname, time.time()),
+            )
+
+    def get_tg_user(self, tg_user_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tg_user_id, username, first_name, updated_at FROM tg_users WHERE tg_user_id = ?",
+                (int(tg_user_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def find_tg_user(self, identifier: str) -> dict[str, Any] | None:
+        raw = (identifier or "").strip().lstrip("@")
+        if not raw:
+            return None
+        with self._lock:
+            if raw.isdigit():
+                row = self._conn.execute(
+                    "SELECT tg_user_id, username, first_name, updated_at FROM tg_users WHERE tg_user_id = ?",
+                    (int(raw),),
+                ).fetchone()
+                if row:
+                    return dict(row)
+            row = self._conn.execute(
+                "SELECT tg_user_id, username, first_name, updated_at FROM tg_users WHERE username = ? ORDER BY updated_at DESC LIMIT 1",
+                (raw.lower(),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def create_tg_auth_request(
+        self,
+        *,
+        tg_user_id: int | None,
+        username: str,
+        hwid: str,
+        device_name: str = "",
+        ttl_sec: int = 300,
+    ) -> dict[str, Any]:
+        now = time.time()
+        req_id = secrets.token_urlsafe(12).replace("-", "").replace("_", "")[:16]
+        code = "".join(secrets.choice(_KEY_ALPHABET) for _ in range(4))
+        uname = (username or "").strip().lstrip("@").lower()[:64]
+        with self._lock, self._conn:
+            # Чистим просроченные заявки старше 1 часа
+            self._conn.execute("DELETE FROM tg_auth_requests WHERE expires_at < ?", (now - 3600,))
+            self._conn.execute(
+                """
+                INSERT INTO tg_auth_requests
+                (request_id, code, tg_user_id, username, hwid, device_name, status, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (req_id, code, tg_user_id, uname, hwid.strip()[:128], device_name.strip()[:80], now, now + ttl_sec),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM tg_auth_requests WHERE request_id = ?", (req_id,)
+            ).fetchone()
+            return dict(row)  # type: ignore[arg-type]
+
+    def get_tg_auth_request(self, request_id: str) -> dict[str, Any] | None:
+        rid = (request_id or "").strip()
+        if not rid:
+            return None
+        now = time.time()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM tg_auth_requests WHERE request_id = ?", (rid,)
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            if d["status"] == "pending" and now > float(d["expires_at"]):
+                self._conn.execute(
+                    "UPDATE tg_auth_requests SET status = 'expired', error_msg = 'Время подтверждения истекло', resolved_at = ? WHERE request_id = ?",
+                    (now, rid),
+                )
+                d["status"] = "expired"
+                d["error_msg"] = "Время подтверждения истекло"
+            return d
+
+    def get_pending_tg_auth_requests(self, tg_user_id: int) -> list[dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT request_id, code, device_name, hwid, created_at, expires_at
+                FROM tg_auth_requests
+                WHERE tg_user_id = ? AND status = 'pending' AND expires_at > ?
+                ORDER BY created_at DESC
+                LIMIT 5
+                """,
+                (int(tg_user_id), now),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def approve_tg_auth_request(self, request_id: str, tg_user_id: int) -> tuple[bool, str, dict[str, Any] | None]:
+        rid = (request_id or "").strip()
+        uid = int(tg_user_id)
+        now = time.time()
+        with self._lock, self._conn:
+            req = self.get_tg_auth_request(rid)
+            if not req:
+                return False, "Запрос на вход не найден или уже устарел.", None
+            if req["status"] != "pending":
+                return False, f"Запрос уже обработан ({req['status']}).", None
+            if req["tg_user_id"] is not None and int(req["tg_user_id"]) != uid:
+                return False, "Этот запрос на вход предназначен другому пользователю Telegram.", None
+
+            lic = self.get_user_license(uid)
+            auto_trial = False
+            if lic is None:
+                if not self.has_used_trial(uid):
+                    lic = self.create_license("trial", tg_user_id=uid)
+                    auto_trial = True
+                else:
+                    msg = "У вас нет активного тарифа. Оформите подписку или пакет в NO ITMO App."
+                    self._conn.execute(
+                        "UPDATE tg_auth_requests SET status = 'rejected', tg_user_id = ?, error_msg = ?, resolved_at = ? WHERE request_id = ?",
+                        (uid, msg, now, rid),
+                    )
+                    return False, msg, None
+
+            ok, err, activated = self.activate_device(lic["license_key"], req["hwid"], req.get("device_name", ""))
+            if not ok or activated is None:
+                self._conn.execute(
+                    "UPDATE tg_auth_requests SET status = 'rejected', tg_user_id = ?, error_msg = ?, resolved_at = ? WHERE request_id = ?",
+                    (uid, err, now, rid),
+                )
+                return False, err, None
+
+            self._conn.execute(
+                """
+                UPDATE tg_auth_requests
+                SET status = 'approved', tg_user_id = ?, license_key = ?, error_msg = '', resolved_at = ?
+                WHERE request_id = ?
+                """,
+                (uid, activated["license_key"], now, rid),
+            )
+            return True, ("Вход подтверждён + начислено 12 бесплатных решений!" if auto_trial else "Вход на ПК подтверждён!"), {
+                "request": self.get_tg_auth_request(rid),
+                "license": activated,
+                "auto_trial": auto_trial,
+            }
+
+    def reject_tg_auth_request(self, request_id: str, tg_user_id: int) -> tuple[bool, str]:
+        rid = (request_id or "").strip()
+        uid = int(tg_user_id)
+        now = time.time()
+        with self._lock, self._conn:
+            req = self.get_tg_auth_request(rid)
+            if not req or req["status"] != "pending":
+                return False, "Запрос уже закрыт или истёк."
+            if req["tg_user_id"] is not None and int(req["tg_user_id"]) != uid:
+                return False, "Чужой запрос на вход."
+            self._conn.execute(
+                "UPDATE tg_auth_requests SET status = 'rejected', tg_user_id = ?, error_msg = 'Вход отклонён в Telegram', resolved_at = ? WHERE request_id = ?",
+                (uid, now, rid),
+            )
+            return True, "Запрос на вход отклонён."
+
+    def check_byok_proxy_access(
+        self, license_key: str, hwid: str, *, min_interval_sec: float = 0.6
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Проверить право на РФ-хост API (allow_byok=1) + HWID без списания кредитов."""
+        key = license_key.strip().upper()
+        hwid = hwid.strip()[:128]
+        now_mono = time.monotonic()
+        with self._lock, self._conn:
+            last_req = self._byok_buckets.get(key, 0.0)
+            if min_interval_sec > 0 and now_mono - last_req < min_interval_sec:
+                return False, "Слишком частые запросы к BYOK-хосту. Подождите секунду.", None
+            ok, err, lic = self.activate_device(key, hwid)
+            if not ok or lic is None:
+                return False, err, None
+            if not lic.get("allow_byok"):
+                return False, "РФ-хост API доступен только на тарифе «Свой API · Навсегда» (2500 ₽).", lic
+            self._byok_buckets[key] = now_mono
+            return True, "OK", lic
+
+    def has_used_trial(self, tg_user_id: int) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM licenses WHERE tg_user_id = ? LIMIT 1",
+                (int(tg_user_id),),
+            ).fetchone()
+            return row is not None
+
+    def grant_plan_to_tg_user(self, tg_user_id: int, plan: str) -> dict[str, Any]:
+        """Создать новый ключ или продлить/пополнить существующий ключ пользователя Telegram."""
+        spec = PLANS[plan]
+        now = time.time()
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT * FROM licenses WHERE tg_user_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+                (int(tg_user_id),),
+            ).fetchone()
+            if existing is None:
+                return self.create_license(plan, tg_user_id=tg_user_id)
+            key = existing["license_key"]
+            cur_exp = float(existing["expires_at"])
+            if spec.get("is_lifetime"):
+                new_exp = max(cur_exp, now + int(spec["days"]) * 86400)
+            elif spec.get("is_pack"):
+                # Докуп пакета не режет существующий срок и гарантирует минимум срок пакета (180 дн.)
+                new_exp = max(cur_exp, now + int(spec["days"]) * 86400)
+            else:
+                new_exp = max(now, cur_exp) + int(spec["days"]) * 86400
+            new_credits = int(existing["credits_left"]) + int(spec["credits"])
+            new_pro = int(existing["pro_credits_left"]) + int(spec["pro_credits"])
+            new_ultra = int(existing["ultra_credits_left"] or 0) + int(spec.get("ultra_credits", 0))
+            new_devs = max(int(existing["max_devices"]), int(spec["max_devices"]))
+            new_byok = 1 if (bool(existing["allow_byok"]) or bool(spec.get("allow_byok"))) else 0
+            cur_tier = str(existing["pro_tier"] or "hydrogen")
+            new_tier = "argon" if (cur_tier == "argon" or spec.get("pro_tier") == "argon") else "hydrogen"
+            cur_plan = str(existing["plan"])
+            if spec.get("is_pack"):
+                new_plan = cur_plan if cur_plan != "trial" else plan
+            elif _PLAN_RANK.get(plan, 0) >= _PLAN_RANK.get(cur_plan, 0):
+                new_plan = plan
+            else:
+                new_plan = cur_plan
+            self._conn.execute(
+                """
+                UPDATE licenses
+                SET plan = ?, credits_left = ?, pro_credits_left = ?, ultra_credits_left = ?,
+                    expires_at = ?, max_devices = ?, allow_byok = ?, pro_tier = ?
+                WHERE license_key = ?
+                """,
+                (new_plan, new_credits, new_pro, new_ultra, new_exp, new_devs, new_byok, new_tier, key),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM licenses WHERE license_key = ?", (key,)
+            ).fetchone()
+            return self._row_to_license(row)  # type: ignore[return-value]
+
+    def set_status(self, license_key: str, status: str) -> bool:
+        key = license_key.strip().upper()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE licenses SET status = ? WHERE license_key = ?", (status, key)
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------ devices / HWID
+
+    def activate_device(
+        self, license_key: str, hwid: str, device_name: str = ""
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        key = license_key.strip().upper()
+        hwid = hwid.strip()[:128]
+        if not key or not hwid:
+            return False, "Не указан ключ или идентификатор устройства.", None
+        now = time.time()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM licenses WHERE license_key = ?", (key,)
+            ).fetchone()
+            if row is None:
+                return False, "Ключ не найден. Проверьте правильность ввода.", None
+            if row["status"] != "active":
+                return False, "Ключ заблокирован. Обратитесь в поддержку.", None
+            if now > float(row["expires_at"]):
+                return False, "Срок действия подписки истёк. Продлите доступ в боте.", None
+
+            dev = self._conn.execute(
+                "SELECT 1 FROM devices WHERE license_key = ? AND hwid = ?", (key, hwid)
+            ).fetchone()
+            if dev is not None:
+                self._conn.execute(
+                    "UPDATE devices SET last_seen = ?, device_name = ? WHERE license_key = ? AND hwid = ?",
+                    (now, device_name[:80], key, hwid),
+                )
+            else:
+                count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM devices WHERE license_key = ?", (key,)
+                    ).fetchone()[0]
+                )
+                max_devs = int(row["max_devices"])
+                if count >= max_devs:
+                    return (
+                        False,
+                        f"Достигнут лимит устройств ({max_devs}). Сбросьте привязку ПК в Telegram-боте.",
+                        None,
+                    )
+                self._conn.execute(
+                    "INSERT INTO devices (license_key, hwid, device_name, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)",
+                    (key, hwid, device_name[:80], now, now),
+                )
+            return True, "OK", self.get_license(key)
+
+    def reset_devices(self, license_key: str, *, cooldown_sec: float = 0.0) -> tuple[bool, str]:
+        key = license_key.strip().upper()
+        now = time.time()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT last_reset_at FROM licenses WHERE license_key = ?", (key,)
+            ).fetchone()
+            if row is None:
+                return False, "Ключ не найден."
+            last_reset = float(row["last_reset_at"] or 0.0)
+            if cooldown_sec > 0 and now - last_reset < cooldown_sec:
+                hours = int((cooldown_sec - (now - last_reset)) // 3600) + 1
+                return False, f"Сброс устройств доступен снова через ~{hours} ч."
+            self._conn.execute("DELETE FROM devices WHERE license_key = ?", (key,))
+            self._conn.execute(
+                "UPDATE licenses SET last_reset_at = ? WHERE license_key = ?", (now, key)
+            )
+            return True, "Привязка устройств сброшена."
+
+    # ------------------------------------------------------------------ quota / credits
+
+    def consume_credit(
+        self, license_key: str, hwid: str, mode: str, *, min_interval_sec: float = 1.2
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Проверить лицензию, rate-limit и списать 1 кредит (обычный или Pro)."""
+        key = license_key.strip().upper()
+        hwid = hwid.strip()[:128]
+        now_mono = time.monotonic()
+
+        with self._lock, self._conn:
+            last_req = self._rate_buckets.get(key, 0.0)
+            if min_interval_sec > 0 and now_mono - last_req < min_interval_sec:
+                return False, "Слишком частые запросы. Подождите секунду.", None
+
+            ok, err, lic = self.activate_device(key, hwid)
+            if not ok or lic is None:
+                return False, err, None
+
+            if mode == "ultra":
+                if int(lic.get("ultra_credits_left") or 0) <= 0:
+                    return (
+                        False,
+                        "Закончились Ultra-запросы (Gemini 4 Carbon). Докупите пакет «10 Ultra» (390 ₽) или тариф Pro Ultra в @no_itmo_bot.",
+                        lic,
+                    )
+                self._conn.execute(
+                    "UPDATE licenses SET ultra_credits_left = ultra_credits_left - 1 WHERE license_key = ? AND ultra_credits_left > 0",
+                    (key,),
+                )
+            elif mode == "pro":
+                if int(lic["pro_credits_left"]) <= 0:
+                    return (
+                        False,
+                        "Закончились Pro-запросы (Helium HIGH). Переключитесь на Fast или пополните тариф в @no_itmo_bot.",
+                        lic,
+                    )
+                self._conn.execute(
+                    "UPDATE licenses SET pro_credits_left = pro_credits_left - 1 WHERE license_key = ? AND pro_credits_left > 0",
+                    (key,),
+                )
+            else:
+                if int(lic["credits_left"]) <= 0:
+                    return False, "Закончились Fast-запросы по тарифу. Пополните баланс в @no_itmo_bot.", lic
+                self._conn.execute(
+                    "UPDATE licenses SET credits_left = credits_left - 1 WHERE license_key = ? AND credits_left > 0",
+                    (key,),
+                )
+            self._rate_buckets[key] = now_mono
+            return True, "OK", self.get_license(key)
+
+    def refund_credit(self, license_key: str, mode: str) -> None:
+        """Вернуть кредит, если запрос к апстриму упал до получения ответа."""
+        key = license_key.strip().upper()
+        col = "ultra_credits_left" if mode == "ultra" else ("pro_credits_left" if mode == "pro" else "credits_left")
+        with self._lock, self._conn:
+            self._conn.execute(
+                f"UPDATE licenses SET {col} = {col} + 1 WHERE license_key = ?", (key,)
+            )
+
+    def log_usage(
+        self, license_key: str, hwid: str, mode: str, model: str, elapsed_ms: int, ok: bool
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO usage_log (license_key, hwid, mode, model, elapsed_ms, ok, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (license_key.strip().upper(), hwid[:128], mode, model, int(elapsed_ms), 1 if ok else 0, time.time()),
+            )
+
+    # ------------------------------------------------------------------ payments
+
+    def create_payment(
+        self, invoice_id: str, provider: str, tg_user_id: int, plan: str, amount: float, currency: str
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO payments
+                (invoice_id, provider, tg_user_id, plan, amount, currency, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (str(invoice_id), provider, int(tg_user_id), plan, float(amount), currency, time.time()),
+            )
+
+    def get_payment(self, invoice_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM payments WHERE invoice_id = ?", (str(invoice_id),)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def complete_payment(self, invoice_id: str) -> dict[str, Any] | None:
+        """Идемпотентно подтвердить оплату и выдать/продлить ключ. Возвращает данные или None если уже обработано."""
+        inv = str(invoice_id)
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM payments WHERE invoice_id = ?", (inv,)
+            ).fetchone()
+            if row is None or row["status"] == "paid":
+                return None
+            lic = self.grant_plan_to_tg_user(int(row["tg_user_id"]), str(row["plan"]))
+            self._conn.execute(
+                "UPDATE payments SET status = 'paid', license_key = ?, paid_at = ? WHERE invoice_id = ?",
+                (lic["license_key"], time.time(), inv),
+            )
+            # Если на аккаунте была активная промо-скидка для этого тарифа — помечаем использованной
+            uid_int = int(row["tg_user_id"])
+            plan_str = str(row["plan"])
+            disc = self._conn.execute(
+                "SELECT code, plan_code FROM user_discounts WHERE tg_user_id = ?",
+                (uid_int,),
+            ).fetchone()
+            if disc is not None and (not disc["plan_code"] or disc["plan_code"] == plan_str):
+                self._conn.execute("DELETE FROM user_discounts WHERE tg_user_id = ?", (uid_int,))
+                self._conn.execute(
+                    "UPDATE promo_redemptions SET status = 'used' WHERE code = ? AND tg_user_id = ?",
+                    (disc["code"], uid_int),
+                )
+            return {
+                "invoice_id": inv,
+                "provider": str(row["provider"]),
+                "tg_user_id": int(row["tg_user_id"]),
+                "plan": str(row["plan"]),
+                "amount": float(row["amount"]),
+                "currency": str(row["currency"]),
+                "license": lic,
+            }
+
+    # ------------------------------------------------------------------ key-value app settings
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?", (str(key).strip(),)
+            ).fetchone()
+            return str(row["value"]) if row is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (str(key).strip(), str(value).strip(), time.time()),
+            )
+
+    # ------------------------------------------------------------------ promo codes (free plans & % discounts)
+
+    def create_promo_code(
+        self,
+        code: str,
+        *,
+        kind: str,
+        plan_code: str = "",
+        discount_pct: int = 0,
+        max_uses: int = 1,
+        days_valid: int = 0,
+        note: str = "",
+    ) -> dict[str, Any]:
+        c = "".join(ch for ch in str(code or "").strip().upper() if ch.isalnum() or ch in ("-", "_"))[:32]
+        if len(c) < 2:
+            raise ValueError("Промокод должен содержать минимум 2 символа (латиница/цифры/-/_).")
+        k = str(kind or "").strip().lower()
+        p_code = str(plan_code or "").strip().lower()
+        pct = int(discount_pct or 0)
+        if k == "free_plan":
+            if p_code not in PLANS or p_code == "trial":
+                valid = ", ".join(k_p for k_p in PLANS if k_p != "trial")
+                raise ValueError(f"Укажите корректный тариф ({valid}).")
+            pct = 100
+        elif k == "discount":
+            if not (1 <= pct <= 99):
+                raise ValueError("Скидка должна быть от 1 до 99%.")
+            if p_code and (p_code not in PLANS or p_code == "trial"):
+                valid = ", ".join(k_p for k_p in PLANS if k_p != "trial")
+                raise ValueError(f"Неизвестный тариф для скидки ({valid}).")
+        else:
+            raise ValueError("Тип промокода должен быть 'free_plan' или 'discount'.")
+
+        m_uses = max(0, int(max_uses))
+        now = time.time()
+        exp = (now + int(days_valid) * 86400) if int(days_valid or 0) > 0 else 0.0
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO promo_codes (code, kind, plan_code, discount_pct, max_uses, uses_count, expires_at, active, note, created_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?, 1, ?, ?)
+                ON CONFLICT(code) DO UPDATE SET
+                    kind=excluded.kind,
+                    plan_code=excluded.plan_code,
+                    discount_pct=excluded.discount_pct,
+                    max_uses=excluded.max_uses,
+                    uses_count=0,
+                    expires_at=excluded.expires_at,
+                    active=1,
+                    note=excluded.note
+                """,
+                (c, k, p_code, pct, m_uses, exp, str(note or "")[:200], now),
+            )
+            row = self._conn.execute("SELECT * FROM promo_codes WHERE code = ?", (c,)).fetchone()
+            return dict(row)  # type: ignore[arg-type]
+
+    def list_promo_codes(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            sql = "SELECT * FROM promo_codes"
+            if active_only:
+                sql += " WHERE active = 1"
+            sql += " ORDER BY created_at DESC LIMIT 50"
+            rows = self._conn.execute(sql).fetchall()
+            return [dict(r) for r in rows]
+
+    def deactivate_promo_code(self, code: str) -> bool:
+        c = str(code or "").strip().upper()
+        if not c:
+            return False
+        with self._lock, self._conn:
+            cur = self._conn.execute("UPDATE promo_codes SET active = 0 WHERE code = ?", (c,))
+            return cur.rowcount > 0
+
+    def get_user_discount(self, tg_user_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT code, discount_pct, plan_code, applied_at FROM user_discounts WHERE tg_user_id = ?",
+                (int(tg_user_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def clear_user_discount(self, tg_user_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM user_discounts WHERE tg_user_id = ?", (int(tg_user_id),))
+
+    def redeem_promo_code(self, tg_user_id: int, raw_code: str) -> tuple[bool, str, dict[str, Any] | None]:
+        """Активировать промокод: выдать бесплатный тариф либо закрепить % скидку за пользователем."""
+        c = str(raw_code or "").strip().upper()
+        if not c:
+            return False, "Введите промокод.", None
+        uid = int(tg_user_id)
+        now = time.time()
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT * FROM promo_codes WHERE code = ?", (c,)).fetchone()
+            if row is None or not int(row["active"]):
+                return False, "Промокод не найден или отключён.", None
+            exp = float(row["expires_at"] or 0.0)
+            if exp > 0 and now > exp:
+                return False, "Срок действия промокода истёк.", None
+            max_u = int(row["max_uses"] or 0)
+            used = int(row["uses_count"] or 0)
+            if max_u > 0 and used >= max_u:
+                return False, "Лимит активаций этого промокода исчерпан.", None
+
+            already = self._conn.execute(
+                "SELECT 1 FROM promo_redemptions WHERE code = ? AND tg_user_id = ?",
+                (c, uid),
+            ).fetchone()
+            if already is not None:
+                return False, "Вы уже активировали этот промокод.", None
+
+            kind = str(row["kind"])
+            p_code = str(row["plan_code"] or "")
+            pct = int(row["discount_pct"] or 0)
+
+            if kind == "free_plan":
+                spec = PLANS.get(p_code)
+                if not spec:
+                    return False, "Тариф промокода больше не доступен.", None
+                lic = self.grant_plan_to_tg_user(uid, p_code)
+                self._conn.execute(
+                    "UPDATE promo_codes SET uses_count = uses_count + 1 WHERE code = ?", (c,)
+                )
+                self._conn.execute(
+                    "INSERT INTO promo_redemptions (code, tg_user_id, status, applied_at) VALUES (?, ?, 'applied', ?)",
+                    (c, uid, now),
+                )
+                return (
+                    True,
+                    f"Промокод {c} активирован! Бесплатно начислен тариф «{spec['title']}».",
+                    {"kind": "free_plan", "code": c, "plan": p_code, "license": lic},
+                )
+
+            if kind == "discount":
+                self._conn.execute(
+                    "UPDATE promo_codes SET uses_count = uses_count + 1 WHERE code = ?", (c,)
+                )
+                self._conn.execute(
+                    "INSERT INTO promo_redemptions (code, tg_user_id, status, applied_at) VALUES (?, ?, 'pending', ?)",
+                    (c, uid, now),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO user_discounts (tg_user_id, code, discount_pct, plan_code, applied_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(tg_user_id) DO UPDATE SET
+                        code=excluded.code,
+                        discount_pct=excluded.discount_pct,
+                        plan_code=excluded.plan_code,
+                        applied_at=excluded.applied_at
+                    """,
+                    (uid, c, pct, p_code, now),
+                )
+                disc_obj = {"code": c, "discount_pct": pct, "plan_code": p_code, "applied_at": now}
+                if p_code and p_code in PLANS:
+                    scope_txt = f"на тариф «{PLANS[p_code]['title']}»"
+                else:
+                    scope_txt = "на любой тариф"
+                return (
+                    True,
+                    f"Промокод {c} активирован! Скидка -{pct}% {scope_txt} применится автоматически при оплате.",
+                    {"kind": "discount", "code": c, "discount_pct": pct, "plan_code": p_code, "discount": disc_obj},
+                )
+
+            return False, "Неизвестный тип промокода.", None
+
+    # ------------------------------------------------------------------ support tickets
+
+    def create_ticket(self, tg_user_id: int, username: str, message: str) -> dict[str, Any]:
+        now = time.time()
+        clean_msg = (message or "").strip()[:3000]
+        clean_user = (username or "").strip().lstrip("@")[:64]
+        with self._lock, self._conn:
+            for _ in range(10):
+                code = "T-" + "".join(secrets.choice("23456789ABCDEFGHJKLMNPQRSTUVWXYZ") for _ in range(4))
+                try:
+                    self._conn.execute(
+                        """
+                        INSERT INTO tickets (code, tg_user_id, username, message, reply, status, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, '', 'open', ?, ?)
+                        """,
+                        (code, int(tg_user_id), clean_user, clean_msg, now, now),
+                    )
+                    row = self._conn.execute("SELECT * FROM tickets WHERE code = ?", (code,)).fetchone()
+                    return dict(row)
+                except sqlite3.IntegrityError:
+                    continue
+        raise RuntimeError("Не удалось сгенерировать номер тикета.")
+
+    def get_ticket(self, code: str) -> dict[str, Any] | None:
+        c = (code or "").strip().upper().lstrip("#")
+        if not c:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tickets WHERE code = ?", (c,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_user_tickets(self, tg_user_id: int, *, limit: int = 8) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tickets WHERE tg_user_id = ? ORDER BY created_at DESC LIMIT ?",
+                (int(tg_user_id), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_open_tickets(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tickets WHERE status = 'open' ORDER BY created_at ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def reply_ticket(self, code: str, reply_text: str) -> dict[str, Any] | None:
+        c = (code or "").strip().upper().lstrip("#")
+        txt = (reply_text or "").strip()[:3500]
+        if not c or not txt:
+            return None
+        now = time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tickets SET reply = ?, status = 'answered', updated_at = ? WHERE code = ?",
+                (txt, now, c),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = self._conn.execute("SELECT * FROM tickets WHERE code = ?", (c,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def close_ticket(self, code: str) -> dict[str, Any] | None:
+        c = (code or "").strip().upper().lstrip("#")
+        if not c:
+            return None
+        now = time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tickets SET status = 'closed', updated_at = ? WHERE code = ?",
+                (now, c),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = self._conn.execute("SELECT * FROM tickets WHERE code = ?", (c,)).fetchone()
+            return dict(row) if row is not None else None
+
+    # ------------------------------------------------------------------ treasury / revenue split
+
+    def record_treasury_entry(
+        self,
+        *,
+        invoice_id: str,
+        provider: str,
+        plan: str,
+        gross_amount: float,
+        gross_currency: str,
+        gross_usd: float,
+        api_share_pct: float,
+        api_reserve_usd: float,
+        owner_profit_usd: float,
+    ) -> bool:
+        """Идемпотентно записать сплит выручки по оплаченному инвойсу. Возвращает True если новая запись."""
+        now = time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO treasury_ledger (
+                    invoice_id, provider, plan, gross_amount, gross_currency,
+                    gross_usd, api_share_pct, api_reserve_usd, owner_profit_usd,
+                    api_status, owner_status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', ?, ?)
+                """,
+                (
+                    str(invoice_id),
+                    str(provider),
+                    str(plan),
+                    float(gross_amount),
+                    str(gross_currency),
+                    float(gross_usd),
+                    float(api_share_pct),
+                    float(api_reserve_usd),
+                    float(owner_profit_usd),
+                    now,
+                    now,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def get_pending_treasury_bucket(
+        self, bucket: str, *, provider: str | None = None
+    ) -> tuple[list[int], float]:
+        """Вернуть (список id записей, суммарный USD) ожидающих вывода для 'api' или 'owner'."""
+        col_amt = "api_reserve_usd" if bucket == "api" else "owner_profit_usd"
+        col_st = "api_status" if bucket == "api" else "owner_status"
+        with self._lock:
+            if provider:
+                rows = self._conn.execute(
+                    f"SELECT id, {col_amt} AS amt FROM treasury_ledger WHERE {col_st} = 'pending' AND provider = ? ORDER BY id ASC",
+                    (provider,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"SELECT id, {col_amt} AS amt FROM treasury_ledger WHERE {col_st} = 'pending' ORDER BY id ASC"
+                ).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        total = round(sum(float(r["amt"] or 0.0) for r in rows), 4)
+        return ids, total
+
+    def mark_treasury_bucket_sent(self, entry_ids: list[int], bucket: str, tx_ref: str) -> None:
+        if not entry_ids:
+            return
+        col_st = "api_status" if bucket == "api" else "owner_status"
+        col_ref = "api_tx_ref" if bucket == "api" else "owner_tx_ref"
+        placeholders = ",".join("?" for _ in entry_ids)
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                f"UPDATE treasury_ledger SET {col_st} = 'sent', {col_ref} = ?, updated_at = ? WHERE id IN ({placeholders})",
+                [str(tx_ref)[:160], now, *[int(i) for i in entry_ids]],
+            )
+
+    def treasury_summary(self) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS cnt,
+                    COALESCE(SUM(gross_usd), 0) AS total_gross,
+                    COALESCE(SUM(api_reserve_usd), 0) AS api_total,
+                    COALESCE(SUM(CASE WHEN api_status='sent' THEN api_reserve_usd ELSE 0 END), 0) AS api_sent,
+                    COALESCE(SUM(CASE WHEN api_status='pending' THEN api_reserve_usd ELSE 0 END), 0) AS api_pending,
+                    COALESCE(SUM(owner_profit_usd), 0) AS owner_total,
+                    COALESCE(SUM(CASE WHEN owner_status='sent' THEN owner_profit_usd ELSE 0 END), 0) AS owner_sent,
+                    COALESCE(SUM(CASE WHEN owner_status='pending' THEN owner_profit_usd ELSE 0 END), 0) AS owner_pending
+                FROM treasury_ledger
+                """
+            ).fetchone()
+        return {
+            "entries_count": int(row["cnt"] or 0),
+            "total_gross_usd": round(float(row["total_gross"] or 0.0), 2),
+            "api_total_usd": round(float(row["api_total"] or 0.0), 2),
+            "api_sent_usd": round(float(row["api_sent"] or 0.0), 2),
+            "api_pending_usd": round(float(row["api_pending"] or 0.0), 2),
+            "owner_total_usd": round(float(row["owner_total"] or 0.0), 2),
+            "owner_sent_usd": round(float(row["owner_sent"] or 0.0), 2),
+            "owner_pending_usd": round(float(row["owner_pending"] or 0.0), 2),
+        }
+
+    def stats_summary(self) -> dict[str, Any]:
+        now = time.time()
+        day_ago = now - 86400
+        with self._lock:
+            total_keys = self._conn.execute("SELECT COUNT(*) FROM licenses").fetchone()[0]
+            active_keys = self._conn.execute(
+                "SELECT COUNT(*) FROM licenses WHERE status='active' AND expires_at > ?", (now,)
+            ).fetchone()[0]
+            reqs_24h = self._conn.execute(
+                "SELECT COUNT(*) FROM usage_log WHERE created_at >= ?", (day_ago,)
+            ).fetchone()[0]
+            avg_ms = self._conn.execute(
+                "SELECT AVG(elapsed_ms) FROM usage_log WHERE ok=1 AND created_at >= ?", (day_ago,)
+            ).fetchone()[0]
+            paid_rub = self._conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND currency='RUB'"
+            ).fetchone()[0]
+            paid_usdt = self._conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND currency='USDT'"
+            ).fetchone()[0]
+            paid_stars = self._conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND currency='XTR'"
+            ).fetchone()[0]
+            return {
+                "total_keys": int(total_keys),
+                "active_keys": int(active_keys),
+                "requests_24h": int(reqs_24h),
+                "avg_ms_24h": int(round(avg_ms or 0)),
+                "revenue_rub": round(float(paid_rub), 2),
+                "revenue_usdt": round(float(paid_usdt), 2),
+                "revenue_stars": int(paid_stars),
+            }

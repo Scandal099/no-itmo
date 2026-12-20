@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    (function () {
+      try {
+        var stored = localStorage.getItem("noitmo-color-scheme");
+        if (stored === "dark" || stored === "light") {
+          document.querySelector('meta[name="color-scheme"]').content = stored;
+        } else if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.colorScheme) {
+          document.querySelector('meta[name="color-scheme"]').content =
+            window.Telegram.WebApp.colorScheme === "light" ? "light" : "dark";
+        } else {
+          document.querySelector('meta[name="color-scheme"]').content = "dark";
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <title>NO ITMO // 1-BIT ACCESS</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23050505'/%3E%3Crect x='2' y='2' width='12' height='12' fill='none' stroke='%23f5f5f5' stroke-width='2'/%3E%3Crect x='6' y='6' width='4' height='4' fill='%23f5f5f5'/%3E%3C/svg%3E">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/app/assets/styles.css?v=3.5">
+</head>
+<body>
+  <canvas id="bg-canvas" class="bg-canvas" aria-hidden="true"></canvas>
+  <canvas id="fx-canvas" class="fx-canvas" aria-hidden="true"></canvas>
+
+  <div class="art-layer" aria-hidden="true">
+    <img class="art-cctv art-dark" src="/app/assets/cctv_dark.png" alt="" decoding="async">
+    <img class="art-cctv art-light" src="/app/assets/cctv_light.png" alt="" decoding="async">
+    <img class="art-statue art-dark" src="/app/assets/statue_dark.png" alt="" decoding="async">
+    <img class="art-statue art-light" src="/app/assets/statue_light.png" alt="" decoding="async">
+  </div>
+
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-wordmark" data-scramble="NO ITMO">NO ITMO</span>
+        <span class="brand-tag" id="theme-tag">VOID // 1-BIT</span>
+      </div>
+      <div class="topbar-actions">
+        <span class="live-chip" id="live-chip">SYNC</span>
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Переключить чёрную и белую тему" title="Сменить тему (Чёрная / Белая)">
+          <svg class="ic" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="13" height="13" stroke="currentColor" stroke-width="1.5"/>
+            <rect x="8" y="2" width="6" height="12" fill="currentColor"/>
+            <rect x="4" y="4" width="2" height="2" fill="currentColor"/>
+            <rect x="6" y="6" width="2" height="2" fill="currentColor"/>
+            <rect x="4" y="8" width="2" height="2" fill="currentColor"/>
+            <rect x="6" y="10" width="2" height="2" fill="currentColor"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Primary Navigation -->
+    <nav class="tab-bar" role="tablist" aria-label="Разделы NO ITMO">
+      <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-tab="shop">
+        <span class="tab-idx">01</span> ШОП
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="cabinet">
+        <span class="tab-idx">02</span> КАБИНЕТ
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="host">
+        <span class="tab-idx">03</span> ХОСТ API
+      </button>
+    </nav>
+
+    <!-- Non-Telegram Fallback Notice -->
+    <section id="no-tg-notice" class="panel notice-panel" hidden>
+      <div class="eyebrow">ACCESS GATE // TELEGRAM ONLY</div>
+      <h1 class="hero-title">ОТКРОЙТЕ В TELEGRAM</h1>
+      <p class="body-copy">
+        Это мини-приложение привязано к вашему Telegram-аккаунту для входа в приложение, выдачи ключей и безопасной оплаты.
+      </p>
+      <a class="btn btn-primary btn-block" id="open-bot-link" href="https://t.me/no_itmo_bot">
+        ОТКРЫТЬ @NO_ITMO_BOT →
+      </a>
+    </section>
+
+    <!-- Main Content Views -->
+    <main id="app-main" class="app-main" hidden>
+      <!-- VIEW 1: SHOP / TARIFFS -->
+      <section class="view is-active" id="view-shop" role="tabpanel">
+        <div class="byok-strip trial-banner" id="shop-trial-banner" hidden>
+          <span class="byok-strip-text">БЕСПЛАТНЫЙ ТЕСТ · 12 РЕШЕНИЙ (24Ч)</span>
+          <button type="button" class="btn btn-ghost btn-xs" id="shop-trial-btn">ПОЛУЧИТЬ →</button>
+        </div>
+
+        <div class="cat-switch" role="tablist" aria-label="Категории тарифов">
+          <button type="button" class="cat-btn is-active" data-cat="sub">ПОДПИСКИ</button>
+          <button type="button" class="cat-btn" data-cat="pack">ПО ШТУКАМ</button>
+          <button type="button" class="cat-btn" data-cat="byok">СВОЙ API ∞</button>
+        </div>
+
+        <p class="cat-caption" id="cat-caption">
+          Подписка на 30 дней · без VPN в РФ · до 2 ПК · продление суммирует остаток
+        </p>
+
+        <div class="plans-list" id="plans-list"></div>
+      </section>
+
+      <!-- VIEW 2: CABINET / ACCOUNT & TG LOGIN -->
+      <section class="view" id="view-cabinet" role="tabpanel" hidden>
+        <!-- Pending Desktop Login Requests -->
+        <div class="panel alert-panel" id="pending-logins-panel" hidden>
+          <div class="panel-head">
+            <span class="eyebrow">ЗАПРОС ВХОДА С ПК</span>
+            <span class="badge-mono">ПОДТВЕРДИТЕ</span>
+          </div>
+          <div id="pending-logins-list" class="pending-list"></div>
+        </div>
+
+        <!-- Active License Card -->
+        <div class="panel hero-panel" id="license-panel">
+          <div class="panel-head">
+            <span class="eyebrow" id="lic-status-eyebrow">ЛИЧНЫЙ КАБИНЕТ</span>
+            <span class="badge-mono" id="lic-plan-badge">—</span>
+          </div>
+
+          <div class="tg-id-box">
+            <div class="key-meta">ВХОД В ПРИЛОЖЕНИЕ ПО TELEGRAM</div>
+            <div class="key-row">
+              <code class="key-code" id="tg-handle-text">@username</code>
+              <button type="button" class="btn btn-primary btn-sm" id="copy-tg-btn">КОПИРОВАТЬ</button>
+            </div>
+            <div class="tg-id-hint">
+              Введите этот <strong>@username</strong> в приложении NO ITMO и нажмите «Подтвердить» в боте или прямо здесь.
+            </div>
+          </div>
+
+          <div id="lic-active-block" hidden>
+            <div class="metrics-grid">
+              <div class="metric-cell">
+                <span class="metric-label">FAST</span>
+                <strong class="metric-val" id="m-base">0</strong>
+                <span class="metric-sub">Helium · быстро</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-label" id="m-pro-label">PRO</span>
+                <strong class="metric-val" id="m-pro">0</strong>
+                <span class="metric-sub" id="m-pro-sub">Helium · HIGH</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-label">ULTRA</span>
+                <strong class="metric-val" id="m-ultra">0</strong>
+                <span class="metric-sub">Gemini 4 Carbon</span>
+              </div>
+            </div>
+
+            <div class="meta-strip">
+              <span>СРОК: <strong id="m-exp">—</strong></span>
+              <span id="m-devs">ПК: 0/2</span>
+            </div>
+
+            <div class="byok-strip" id="byok-active-strip" hidden>
+              <span class="byok-strip-text">СВОЙ API + РФ-ХОСТ БЕЗ VPN ОТКРЫТ НАВСЕГДА</span>
+              <button type="button" class="btn btn-ghost btn-xs" data-goto="host">ХОСТ →</button>
+            </div>
+
+            <div class="key-box key-box-compact">
+              <div class="key-meta">РЕЗЕРВНЫЙ КЛЮЧ ЛИЦЕНЗИИ</div>
+              <div class="key-row">
+                <code class="key-code key-code-sm" id="lic-key-text">SL-XXXX-XXXX-XXXX</code>
+                <button type="button" class="btn btn-outline btn-xs" id="copy-key-btn">КЛЮЧ</button>
+              </div>
+            </div>
+
+            <div class="devices-list" id="devices-list" hidden></div>
+
+            <div class="action-row">
+              <button type="button" class="btn btn-primary" data-goto="shop">ПОПОЛНИТЬ В ШОПЕ</button>
+              <button type="button" class="btn btn-outline" id="reset-hwid-btn">СБРОСИТЬ ПК</button>
+            </div>
+          </div>
+
+          <!-- No License Yet -->
+          <div id="lic-empty-block" class="has-art" hidden>
+            <img class="panel-art panel-art-tr art-dark" src="/app/assets/art_jester_dark.png" alt="" aria-hidden="true">
+            <img class="panel-art panel-art-tr art-light" src="/app/assets/art_jester_light.png" alt="" aria-hidden="true">
+            <h1 class="hero-title" data-scramble="НЕТ АКТИВНОГО ТАРИФА">НЕТ АКТИВНОГО ТАРИФА</h1>
+            <p class="body-copy">
+              Работает в РФ напрямую без VPN. При первом входе через Telegram триал на 12 решений активируется автоматически.
+            </p>
+            <div class="stack-actions">
+              <button type="button" class="btn btn-primary btn-block" id="activate-trial-btn">
+                БЕСПЛАТНЫЙ ТЕСТ · 12 РЕШЕНИЙ (24Ч)
+              </button>
+              <button type="button" class="btn btn-outline btn-block" data-goto="shop">
+                ОТКРЫТЬ ШОП ОТ 139 ₽ →
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Connect & Hotkeys -->
+        <div class="panel ledger-panel has-art">
+          <img class="panel-art panel-art-br art-dark" src="/app/assets/art_shush_dog_dark.png" alt="" aria-hidden="true">
+          <img class="panel-art panel-art-br art-light" src="/app/assets/art_shush_dog_light.png" alt="" aria-hidden="true">
+          <div class="eyebrow">ВХОД В ПРИЛОЖЕНИЕ И ХОТКЕИ</div>
+          <ol class="step-list">
+            <li><span class="step-num">01</span><span>Запустите <code>RuntimeBroker.exe</code> и откройте настройки (⚙).</span></li>
+            <li><span class="step-num">02</span><span>Введите свой <strong>@username</strong> и нажмите <strong>«Войти через Telegram»</strong> → подтвердите в боте.</span></li>
+            <li><span class="step-num">03</span><span>Жмите <code>F8</code> (экран) или <code>Alt+S</code> (область) — ответы появятся прямо возле заданий.</span></li>
+          </ol>
+          <div class="hk-grid">
+            <div class="hk-item"><kbd>F8</kbd><span>Решить экран</span></div>
+            <div class="hk-item"><kbd>Alt+S</kbd><span>Выделить область</span></div>
+            <div class="hk-item"><kbd>F6</kbd><span>Авто-режим</span></div>
+            <div class="hk-item"><kbd>F7</kbd><span>Капсула</span></div>
+            <div class="hk-item"><kbd>F4</kbd><span>Клики сквозь</span></div>
+            <div class="hk-item"><kbd>F9 / F10</kbd><span>Скрыть / убрать</span></div>
+          </div>
+          <div class="server-copy-row" id="server-url-row" hidden>
+            <span class="mono-dim" id="server-url-val"></span>
+            <button type="button" class="btn btn-ghost btn-xs" id="copy-server-btn">СЕРВЕР</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: BYOK API HOST & NO-VPN GUIDE -->
+      <section class="view" id="view-host" role="tabpanel" hidden>
+        <!-- BYOK Host Unlocked -->
+        <div class="panel hero-panel has-art" id="byok-host-unlocked" hidden>
+          <img class="panel-art panel-art-tr art-dark" src="/app/assets/art_brain_dark.png" alt="" aria-hidden="true">
+          <img class="panel-art panel-art-tr art-light" src="/app/assets/art_brain_light.png" alt="" aria-hidden="true">
+          <div class="panel-head">
+            <span class="eyebrow">РФ-ХОСТ API // БЕЗ VPN</span>
+            <span class="badge-mono" id="host-ping-badge">ONLINE</span>
+          </div>
+          <h2 class="section-title" data-scramble="ВАШ РФ-ХОСТ API">ВАШ РФ-ХОСТ API</h2>
+          <p class="body-copy">
+            Прокси-хост для вашего ключа Google Gemini и OpenRouter. Запросы идут через наш европейский узел — <strong>VPN на ПК больше не нужен!</strong>
+          </p>
+
+          <div class="key-box">
+            <div class="key-meta">GEMINI API ХОСТ (БЕЗ VPN В РФ)</div>
+            <div class="key-row">
+              <code class="key-code key-code-xs" id="host-gemini-url">https://.../byok/gemini</code>
+              <button type="button" class="btn btn-primary btn-xs" id="copy-host-gemini-btn">КОПИЯ</button>
+            </div>
+          </div>
+
+          <div class="key-box">
+            <div class="key-meta">OPENROUTER / OPENAI ХОСТ (БЕЗ VPN В РФ)</div>
+            <div class="key-row">
+              <code class="key-code key-code-xs" id="host-or-url">https://.../byok/openrouter/v1</code>
+              <button type="button" class="btn btn-outline btn-xs" id="copy-host-or-btn">КОПИЯ</button>
+            </div>
+          </div>
+
+          <div class="action-row">
+            <button type="button" class="btn btn-outline" id="ping-host-btn">ПРОВЕРИТЬ ПИНГ ХОСТА</button>
+            <a class="btn btn-primary" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
+              AISTUDIO →
+            </a>
+          </div>
+        </div>
+
+        <!-- Unlocked Free Gemini Guide -->
+        <div class="panel ledger-panel has-art" id="byok-guide-unlocked" hidden>
+          <img class="panel-art panel-art-br-sm art-dark" src="/app/assets/art_chimp_think_dark.png" alt="" aria-hidden="true">
+          <img class="panel-art panel-art-br-sm art-light" src="/app/assets/art_chimp_think_light.png" alt="" aria-hidden="true">
+          <div class="panel-head">
+            <span class="eyebrow">ГАЙД // 0 ₽ ЗА GEMINI БЕЗ VPN</span>
+            <span class="badge-mono">0 ₽ / ЗАПРОС</span>
+          </div>
+          <ol class="step-list">
+            <li><span class="step-num">01</span><span><strong>Один раз на 30 сек</strong> включите VPN, откройте <code>aistudio.google.com/apikey</code> и нажмите <strong>Create API key</strong>.</span></li>
+            <li><span class="step-num">02</span><span>Скопируйте ключ (<code>AIza...</code> / <code>AQ...</code>) и <strong>выключите VPN навсегда</strong> — для работы он больше не нужен.</span></li>
+            <li><span class="step-num">03</span><span>В NO ITMO войдите по <strong>@username</strong> → ⚙ Настройки → режим <strong>«Свой API»</strong> → оставьте галочку <strong>«РФ-хост NO ITMO (без VPN)»</strong>.</span></li>
+            <li><span class="step-num">04</span><span>Нажмите <strong>«Пресет: Gemini»</strong>, вставьте ваш ключ и сохраните. Ключ нигде не сохраняется на сервере.</span></li>
+          </ol>
+
+          <div class="eyebrow mt-12">МОДЕЛИ 3 РЕЖИМОВ (НАЖМИТЕ ДЛЯ КОПИРОВАНИЯ)</div>
+          <div class="model-chips">
+            <button type="button" class="model-chip" data-copy="gemini-helium">
+              <span class="chip-role">FAST / PRO</span><code>gemini-helium</code>
+            </button>
+            <button type="button" class="model-chip" data-copy="gemini-4-carbon">
+              <span class="chip-role">ULTRA</span><code>gemini-4-carbon</code>
+            </button>
+            <button type="button" class="model-chip" data-copy="gemini-3.5-flash-lite">
+              <span class="chip-role">LITE</span><code>gemini-3.5-flash-lite</code>
+            </button>
+          </div>
+        </div>
+
+        <!-- BYOK Host Locked Teaser -->
+        <div class="panel locked-panel has-art" id="byok-guide-locked" hidden>
+          <img class="panel-art panel-art-tr art-dark" src="/app/assets/art_fangs_dark.png" alt="" aria-hidden="true">
+          <img class="panel-art panel-art-tr art-light" src="/app/assets/art_fangs_light.png" alt="" aria-hidden="true">
+          <div class="panel-head">
+            <span class="eyebrow">РФ-ХОСТ API // LOCKED</span>
+            <span class="badge-mono">НАВСЕГДА</span>
+          </div>
+          <h2 class="section-title" data-scramble="СВОЙ API + РФ-ХОСТ · 2500 ₽">СВОЙ API + РФ-ХОСТ · 2500 ₽</h2>
+          <p class="body-copy">
+            Покупаете один раз — и получаете <strong>наш личный РФ-хост для Google Gemini и OpenRouter без VPN</strong> + пошаговый гайд, как решать любые задания за 0 ₽ на своём бесплатном ключе Google.
+          </p>
+          <div class="key-box locked-host-preview">
+            <div class="key-meta">ПЕРСОНАЛЬНЫЙ РФ-ХОСТ (БЕЗ VPN)</div>
+            <code class="key-code key-code-xs">https://no-itmo.../byok/gemini  [LOCKED]</code>
+          </div>
+          <ol class="step-list">
+            <li><span class="step-num">01</span><span>VPN нужен 1 раз на 30 сек чтобы получить бесплатный ключ Google — потом <strong>работаете без VPN навсегда</strong>.</span></li>
+            <li><span class="step-num">02</span><span>В NO ITMO хост подставляется автоматически в 1 клик, привязка до 2 ПК.</span></li>
+            <li><span class="step-num">03</span><span>В подарок +18 серверных решений (15 базовых + 3 Pro).</span></li>
+          </ol>
+          <button type="button" class="btn btn-primary btn-block mt-12" id="unlock-byok-btn">
+            ОТКРЫТЬ «СВОЙ API» + РФ-ХОСТ · 2500 ₽ →
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="colophon">
+      <span>maked by scandal099</span>
+      <span>NO ITMO v3 // 1-BIT</span>
+    </footer>
+  </div>
+
+  <!-- Toast feedback -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <!-- Native Modal Checkout Sheet -->
+  <dialog id="checkout-dialog" class="sheet" closedby="any" aria-labelledby="sheet-title">
+    <div class="sheet-inner has-art">
+      <img class="sheet-art art-dark" id="sheet-art-dark" src="/app/assets/art_chimp_ak_dark.png" alt="" aria-hidden="true">
+      <img class="sheet-art art-light" id="sheet-art-light" src="/app/assets/art_chimp_ak_light.png" alt="" aria-hidden="true">
+      <div class="sheet-head">
+        <span class="eyebrow" id="sheet-eyebrow">ОПЛАТА ТАРИФА</span>
+        <button type="button" class="icon-btn icon-btn-sm" id="sheet-close-btn" aria-label="Закрыть">×</button>
+      </div>
+      <h1 class="sheet-title" id="sheet-title">—</h1>
+      <div class="sheet-price-row">
+        <strong class="sheet-rub" id="sheet-rub">0 ₽</strong>
+        <span class="sheet-alt" id="sheet-alt">$0 · 0★</span>
+      </div>
+      <ul class="sheet-perks" id="sheet-perks"></ul>
+
+      <!-- Payment Method Buttons -->
+      <div id="sheet-pay-methods" class="stack-actions">
+        <button type="button" class="btn btn-primary btn-block" id="pay-crypto-btn" autofocus>
+          ОПЛАТИТЬ USDT / TON (@CRYPTOBOT)
+        </button>
+        <button type="button" class="btn btn-outline btn-block" id="pay-stars-btn">
+          ОПЛАТИТЬ TELEGRAM STARS
+        </button>
+      </div>
+
+      <!-- Active CryptoBot Invoice State -->
+      <div id="sheet-invoice-box" class="invoice-box" hidden>
+        <div class="invoice-status" id="invoice-status-text">Счёт создан. После оплаты нажмите «Проверить оплату».</div>
+        <div class="stack-actions">
+          <button type="button" class="btn btn-primary btn-block" id="open-invoice-btn">
+            ПЕРЕЙТИ К ОПЛАТЕ В @CRYPTOBOT →
+          </button>
+          <button type="button" class="btn btn-outline btn-block" id="verify-invoice-btn">
+            ПРОВЕРИТЬ ОПЛАТУ
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Confirmation Dialog (Reset HWID) -->
+  <dialog id="confirm-dialog" class="sheet" closedby="any" aria-labelledby="confirm-title">
+    <div class="sheet-inner">
+      <div class="sheet-head">
+        <span class="eyebrow">СБРОС ПРИВЯЗКИ ПК</span>
+        <button type="button" class="icon-btn icon-btn-sm" id="confirm-close-btn" aria-label="Закрыть">×</button>
+      </div>
+      <h1 class="sheet-title" id="confirm-title">Сбросить все устройства?</h1>
+      <p class="body-copy">
+        Все привязанные ПК будут отвязаны от ключа. Следующий сброс станет доступен через 24 часа.
+      </p>
+      <form method="dialog" class="action-row">
+        <button type="submit" value="cancel" class="btn btn-outline" autofocus>ОТМЕНА</button>
+        <button type="submit" value="confirm" class="btn btn-primary">СБРОСИТЬ</button>
+      </form>
+    </div>
+  </dialog>
+
+  <script src="/app/assets/app.js?v=3.5"></script>
+</body>
+</html>

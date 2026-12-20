@@ -1,0 +1,2262 @@
+"""Главное окно StudyLens AI v3: плавающая Command Pill + раскрывающаяся панель с темами Void и Белая инверсия."""
+
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import logging
+import math
+import queue
+import threading
+import time
+from typing import Any
+
+from PIL import Image
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from . import theme
+from .anchors import AnchoredAnswersManager, match_anchors_frame, parse_anchors
+from .api_client import APIError, fetch_profile, stream_solve, warmup_connection
+from .art_backdrop import BackdropAnimator, draw_brand_mark, draw_hud_reticle
+from .capture import close_thread_mss, grab_screen_scoped, make_signature, prepare_capture, signature_diff
+from .config import (
+    APP_BRAND,
+    DEFAULT_HOTKEYS,
+    STEALTH_TITLE,
+    is_configured,
+    load_config,
+    normalize_config,
+    save_config,
+)
+from .hotkeys import HotkeyThread, build_bindings
+from .markdown_render import (
+    is_in_thinking_phase,
+    render_answer_html,
+    render_error_html,
+    render_placeholder_html,
+    strip_service_blocks,
+)
+from .pixel_fx import (
+    PIXEL_GLYPHS,
+    UI_GLYPHS,
+    PixelDissolveOverlay,
+    TextScrambleGroup,
+    ease_out_cubic,
+    scramble_answer_lines,
+    scramble_trailing_text,
+)
+from .prompts import SUBJECT_LABELS
+from .settings_dialog import SettingsDialog
+from .snip_overlay import SnipOverlay
+from .winapi import (
+    WS_EX_TRANSPARENT,
+    apply_capture_stealth,
+    get_cursor_pos,
+    set_exstyle_flag,
+    virtual_screen_bounds,
+)
+
+log = logging.getLogger("v3.ui")
+
+PILL_HEIGHT = 48
+MIN_EXPANDED_W = 616
+MIN_EXPANDED_H = 372
+RESIZE_MARGIN = 8
+CORNER_MARGIN = 16
+
+
+class _Bridge(QtCore.QObject):
+    """Потокобезопасный мост фоновых потоков в главный Qt event loop."""
+
+    hotkey = QtCore.Signal(str)
+    solve_started = QtCore.Signal(int, str, object, tuple, bytes, object, tuple)
+    solve_meta = QtCore.Signal(int, dict)
+    solve_chunk = QtCore.Signal(int, str)
+    solve_done = QtCore.Signal(int, str, float)
+    solve_error = QtCore.Signal(int, str, str)
+    anchor_result = QtCore.Signal(int, object, object, int)
+    auto_probe = QtCore.Signal(object, object, object)
+    profile_loaded = QtCore.Signal(dict)
+
+
+class _BrandMarkWidget(QtWidgets.QWidget):
+    """Геометрический фирменный знак StudyLens (адаптируется под Void / Invert)."""
+
+    def __init__(self, theme_name: str = "dark", parent=None):
+        super().__init__(parent)
+        self.setFixedSize(18, 18)
+        self._theme = theme_name
+        self._working = False
+
+    def set_state(self, theme_name: str, working: bool = False) -> None:
+        self._theme = theme_name
+        self._working = working
+        self.update()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        draw_brand_mark(p, QtCore.QRectF(1, 1, 16, 16), theme.get_palette(self._theme), working=self._working)
+
+
+class _ThemeToggleButton(QtWidgets.QPushButton):
+    """Кнопка 1-клик инверсии темы с идеально чётким векторным символом контраста."""
+
+    def __init__(self, theme_name: str = "dark", parent=None):
+        super().__init__("", parent)
+        self.setFixedSize(26, 28)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._theme = theme_name
+        self._hovered = False
+
+    def set_theme(self, theme_name: str) -> None:
+        self._theme = theme_name
+        self.setToolTip(
+            "Переключить на Белую инверсию (Invert / Stipple)"
+            if theme_name == "dark"
+            else "Переключить на Чёрную тему (Void / Spectrogram)"
+        )
+        self.update()
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+        pal = theme.get_palette(self._theme)
+        r = self.rect().adjusted(1, 1, -1, -1)
+        if self._hovered:
+            p.setBrush(theme.qcolor(pal.bg_hover))
+            p.setPen(QtGui.QPen(theme.qcolor(pal.border_strong), 1.0))
+        else:
+            p.setBrush(theme.qcolor(pal.bg_surface))
+            p.setPen(QtGui.QPen(theme.qcolor(pal.border), 1.0))
+        p.drawRect(r)
+
+        # 1-bit пиксельная иконка инверсии (левая половина — сплошная, правая — Bayer-шахматка 2x2)
+        ink = theme.qcolor(pal.text_primary)
+        x0, y0 = 7, 8
+        p.setPen(QtGui.QPen(ink, 1.0))
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.drawRect(x0, y0, 11, 11)
+        if pal.is_dark:
+            p.fillRect(x0 + 1, y0 + 1, 5, 10, ink)
+            for ry in range(y0 + 1, y0 + 11, 2):
+                for rx in range(x0 + 6, x0 + 11, 2):
+                    if ((rx + ry) // 2) % 2 == 0:
+                        p.fillRect(rx, ry, 2, 2, ink)
+        else:
+            p.fillRect(x0 + 6, y0 + 1, 5, 10, ink)
+            for ry in range(y0 + 1, y0 + 11, 2):
+                for rx in range(x0 + 1, x0 + 6, 2):
+                    if ((rx + ry) // 2) % 2 == 0:
+                        p.fillRect(rx, ry, 2, 2, ink)
+
+
+class _SettingsIconButton(QtWidgets.QPushButton):
+    """Чёткая 1-bit пиксельная кнопка настроек (квадратные слайдеры на 2px сетке)."""
+
+    def __init__(self, theme_name: str = "dark", parent=None):
+        super().__init__("", parent)
+        self.setFixedSize(26, 28)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._theme = theme_name
+        self._hovered = False
+
+    def set_theme(self, theme_name: str) -> None:
+        self._theme = theme_name
+        self.update()
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+        pal = theme.get_palette(self._theme)
+        if self._hovered:
+            p.setBrush(theme.qcolor(pal.bg_hover))
+            p.setPen(QtGui.QPen(theme.qcolor(pal.border), 1.0))
+            p.drawRect(self.rect().adjusted(1, 1, -1, -1))
+        ink = theme.qcolor(pal.text_primary if self._hovered else pal.text_secondary)
+        bg = theme.qcolor(pal.bg_base)
+        for y, kx in ((8, 15), (13, 9), (18, 14)):
+            p.fillRect(7, y + 1, 12, 2, ink)
+            p.fillRect(kx, y, 4, 4, bg)
+            p.setPen(QtGui.QPen(ink, 1.0))
+            p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+            p.drawRect(kx, y, 3, 3)
+
+
+class _TelemetryStrip(QtWidgets.QWidget):
+    """Тонкая строка HUD-телеметрии (0.000 · [  ■  ] · VOID // H4) в эстетике TouchDesigner."""
+
+    def __init__(self, theme_name: str = "dark", parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(16)
+        self._theme = theme_name
+        self._elapsed = 0.0
+        self._phase = 0.5
+        self._active = False
+        self._mode = "fast"
+        self._tag_override: str | None = None
+
+    def current_tag(self) -> str:
+        pal = theme.get_palette(self._theme)
+        mode_tag = {"fast": "FAST", "pro": "PRO", "ultra": "ULTRA"}.get(self._mode, "FAST")
+        theme_tag = "VOID" if pal.is_dark else "INVERT"
+        return f"{theme_tag} // {mode_tag}"
+
+    def set_state(
+        self,
+        *,
+        theme_name: str | None = None,
+        elapsed: float | None = None,
+        phase: float | None = None,
+        active: bool | None = None,
+        mode: str | None = None,
+        tag_override: str | None = None,
+        clear_tag_override: bool = False,
+    ) -> None:
+        if theme_name is not None:
+            self._theme = theme_name
+        if elapsed is not None:
+            self._elapsed = max(0.0, float(elapsed))
+        if phase is not None:
+            self._phase = max(0.0, min(1.0, float(phase)))
+        if active is not None:
+            self._active = bool(active)
+        if mode is not None:
+            self._mode = mode
+        if clear_tag_override:
+            self._tag_override = None
+        elif tag_override is not None:
+            self._tag_override = tag_override
+        self.update()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+        pal = theme.get_palette(self._theme)
+        w, h = self.width(), self.height()
+
+        # Пиксельный пунктирный разделитель (вместо сплошной тонкой линии)
+        dot_col = QtGui.QColor(pal.border_strong)
+        dot_col.setAlpha(155)
+        for x in range(0, w - 1, 4):
+            p.fillRect(x, 0, 2, 1, dot_col)
+
+        font_num = QtGui.QFont(theme.FONT_MONO_NAME, 8)
+        p.setFont(font_num)
+        p.setPen(QtGui.QColor(pal.hud_ink if self._active else pal.hud_subtle))
+
+        p.drawText(
+            QtCore.QRect(2, 2, 86, h - 2),
+            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            f"{self._elapsed:0.3f}",
+        )
+
+        rw, rh = 44.0, 4.0
+        rx = (w - rw) / 2.0
+        ry = (h - rh) / 2.0 + 1.0
+        draw_hud_reticle(p, QtCore.QRectF(rx, ry, rw, rh), self._phase, pal, active=self._active)
+
+        p.setFont(QtGui.QFont(theme.FONT_PIXEL_NAME, 9))
+        p.drawText(
+            QtCore.QRect(w - 150, 2, 148, h - 2),
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            self._tag_override if self._tag_override is not None else self.current_tag(),
+        )
+
+
+class OverlayWindow(QtWidgets.QWidget):
+    """Плавающая капсула StudyLens AI с мгновенным переключением Чёрная (Void) / Белая инверсия (Invert)."""
+
+    def __init__(self, cfg: dict[str, Any] | None = None):
+        super().__init__(
+            None,
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool,
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setWindowTitle(STEALTH_TITLE)
+        theme.load_bundled_fonts()
+
+        self.cfg = normalize_config(cfg if cfg is not None else load_config())
+        self._theme_name = self.cfg["ui"].get("theme", "dark")
+        self._closing = False
+        self._applying_collapse = False
+        self._collapsed = bool(self.cfg["ui"].get("collapsed", True))
+        self._click_through = bool(self.cfg["ui"].get("click_through", False))
+        self._transparent_active = False
+        self._expanded_w = max(MIN_EXPANDED_W, int(self.cfg["ui"].get("w", 604)))
+        self._expanded_h = max(MIN_EXPANDED_H, int(self.cfg["ui"].get("h", 556)))
+        self._auto_enabled = bool(self.cfg.get("auto_enabled", False))
+        self._license_info: dict[str, Any] | None = None
+        self._last_status_text = "Готов · F8 — решить"
+        self._last_status_state = "idle"
+        self._last_error: tuple[str, str] | None = None
+        self._last_elapsed = 0.0
+
+        self._gen = 0
+        self._cancel_event: threading.Event | None = None
+        self._busy = False
+        self._solve_started_at = 0.0
+        self._current_mode = self.cfg.get("solve_mode", "fast")
+        self._raw_answer = ""
+        self._last_answer = ""
+        self._last_model = ""
+        self._last_rendered_clean = ""
+        self._stream_braces = 0
+        self._stream_anchor_sigs: set[tuple] = set()
+        self._stream_anchors_merged = False
+
+        self._last_jpeg: bytes | None = None
+        self._last_dims: tuple[int, int] | None = None
+        self._last_raw_image: Image.Image | None = None
+        self._last_bounds: tuple[int, int, int, int] | None = None
+        self._last_solved_sig: Image.Image | None = None
+        self._pending_sig: Image.Image | None = None
+        self._cooldown_until = 0.0
+        self._next_auto_at = 0.0
+
+        self._history: list[dict[str, str]] = []
+        self._history_idx = -1
+        self._drag_offset: QtCore.QPoint | None = None
+        self._resize_origin: tuple[QtCore.QPoint, QtCore.QRect, QtCore.Qt.Edge] | None = None
+        self._hotkey_thread: HotkeyThread | None = None
+        self._settings_dlg: SettingsDialog | None = None
+        self.setMouseTracking(True)
+
+        self._anchor_req_q: queue.Queue[tuple | None] = queue.Queue(maxsize=1)
+        self._anchor_probe_busy = False
+        self._anchor_delay_ms = 90
+        self._anchor_worker: threading.Thread | None = None
+        self._auto_probe_busy = False
+
+        self._bridge = _Bridge()
+        self._bridge.hotkey.connect(self._on_hotkey)
+        self._bridge.solve_started.connect(self._on_solve_started)
+        self._bridge.solve_meta.connect(self._on_solve_meta)
+        self._bridge.solve_chunk.connect(self._on_solve_chunk)
+        self._bridge.solve_done.connect(self._on_solve_done)
+        self._bridge.solve_error.connect(self._on_solve_error)
+        self._bridge.anchor_result.connect(self._on_anchor_result)
+        self._bridge.auto_probe.connect(self._on_auto_probe)
+        self._bridge.profile_loaded.connect(self._on_profile_loaded)
+
+        self._anchors = AnchoredAnswersManager(
+            enabled=bool(self.cfg.get("anchors_enabled", True)),
+            exclude_from_capture=bool(self.cfg["ui"].get("exclude_from_capture", True)),
+            theme_name=self._theme_name,
+        )
+        self._snip = SnipOverlay(
+            theme_name=self._theme_name,
+            exclude_from_capture=bool(self.cfg["ui"].get("exclude_from_capture", True)),
+        )
+        self._snip.region_selected.connect(self._on_snip_selected)
+        self._snip.cancelled.connect(self._on_snip_cancelled)
+
+        self._status_timer = QtCore.QTimer(self)
+        self._status_timer.setInterval(120)
+        self._status_timer.timeout.connect(self._tick_working_timer)
+
+        self._render_timer = QtCore.QTimer(self)
+        self._render_timer.setInterval(45)
+        self._render_timer.timeout.connect(self._flush_stream_render)
+
+        self._anchor_timer = QtCore.QTimer(self)
+        self._anchor_timer.setSingleShot(True)
+        self._anchor_timer.timeout.connect(self._tick_anchors)
+
+        self._auto_timer = QtCore.QTimer(self)
+        self._auto_timer.setInterval(max(450, int(float(self.cfg.get("auto_interval", 1.2)) * 1000)))
+        self._auto_timer.timeout.connect(self._tick_auto)
+
+        self._auto_ui_timer = QtCore.QTimer(self)
+        self._auto_ui_timer.setInterval(200)
+        self._auto_ui_timer.timeout.connect(self._tick_auto_countdown)
+
+        self._click_timer = QtCore.QTimer(self)
+        self._click_timer.setInterval(18)
+        self._click_timer.timeout.connect(self._tick_click_through)
+
+        self._save_timer = QtCore.QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(450)
+        self._save_timer.timeout.connect(self._save_now)
+
+        # Живая 24 FPS анимация ЧБ-фона (автоматически ставится на паузу в трее)
+        self._bg_anim = BackdropAnimator(count=76, seed=2026)
+        self._anim_timer = QtCore.QTimer(self)
+        self._anim_timer.setInterval(42)
+        self._anim_timer.timeout.connect(self._tick_backdrop_anim)
+
+        # 1-bit пиксельное появление и случайный перебор символов -> буква
+        self._scrambler = TextScrambleGroup(self, interval_ms=48)
+        self._stream_tick = 0
+        self._answer_decode_target = ""
+        self._answer_decode_started = 0.0
+        self._answer_decode_dur = 0.88
+        self._answer_decode_tick = 0
+        self._answer_decode_timer = QtCore.QTimer(self)
+        self._answer_decode_timer.setInterval(48)
+        self._answer_decode_timer.timeout.connect(self._tick_answer_decode)
+
+        self._tray: QtWidgets.QSystemTrayIcon | None = None
+        self._build_ui()
+        self._sync_history_button()
+        self._dissolve = PixelDissolveOverlay(self, cell_size=6, theme_name=self._theme_name)
+        self._build_tray()
+        self._apply_opacity()
+        self._init_position()
+        self._apply_collapsed_state(initial=True)
+        self.apply_theme(self._theme_name, save=False)
+        self._render_idle()
+
+    # ================================================================== UI
+
+    def _build_ui(self) -> None:
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(10, 7, 10, 8)
+        outer.setSpacing(6)
+
+        # ---------- Верхняя капсула (Command Pill) — без иконки лого, только пиксельный вордмарк OBSERVER
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(5)
+
+        self.brand_lbl = QtWidgets.QLabel(APP_BRAND)
+        self.brand_lbl.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.brand_lbl.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.brand_lbl.installEventFilter(self)
+        top.addWidget(self.brand_lbl)
+
+        top.addStretch(1)
+
+        # Сегментный переключатель режимов: Fast / H4 / Pro
+        self.mode_seg = QtWidgets.QFrame()
+        seg_lay = QtWidgets.QHBoxLayout(self.mode_seg)
+        seg_lay.setContentsMargins(2, 2, 2, 2)
+        seg_lay.setSpacing(2)
+        self._mode_btns: dict[str, QtWidgets.QPushButton] = {}
+        for code, label, bw, tip in (
+            ("fast", "Fast", 38, "Fast · Gemini Helium быстро (3–5с)"),
+            ("pro", "Pro", 34, "Pro · Gemini Helium глубокое мышление HIGH"),
+            ("ultra", "Ultra", 44, "Ultra · Gemini 4 Carbon флагман (матан/код/ГОСТ)"),
+        ):
+            btn = QtWidgets.QPushButton(label)
+            btn.setToolTip(tip)
+            btn.setFixedSize(bw, 24)
+            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, m=code: self.set_solve_mode(m))
+            seg_lay.addWidget(btn)
+            self._mode_btns[code] = btn
+        top.addWidget(self.mode_seg)
+
+        self.solve_btn = QtWidgets.QPushButton("Решить F8")
+        self.solve_btn.setProperty("variant", "primary")
+        self.solve_btn.setFixedSize(86, 28)
+        self.solve_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.solve_btn.clicked.connect(self.solve_now)
+        top.addWidget(self.solve_btn)
+
+        self.snip_btn = QtWidgets.QPushButton("Зона")
+        self.snip_btn.setToolTip("Выделить область экрана мышкой (Alt+S)")
+        self.snip_btn.setFixedSize(44, 28)
+        self.snip_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.snip_btn.clicked.connect(self.start_snip)
+        top.addWidget(self.snip_btn)
+
+        self.auto_btn = QtWidgets.QPushButton("Авто")
+        self.auto_btn.setToolTip("Авто-режим с таймером и отслеживанием экрана (F6)")
+        self.auto_btn.setFixedSize(56, 28)
+        self.auto_btn.clicked.connect(self.toggle_auto)
+        top.addWidget(self.auto_btn)
+
+        self.theme_btn = _ThemeToggleButton(self._theme_name)
+        self.theme_btn.clicked.connect(self.toggle_theme)
+        top.addWidget(self.theme_btn)
+
+        self.collapse_btn = QtWidgets.QPushButton("▾")
+        self.collapse_btn.setProperty("variant", "ghost")
+        self.collapse_btn.setToolTip("Свернуть / развернуть панель (F7)")
+        self.collapse_btn.setFixedSize(26, 28)
+        self.collapse_btn.clicked.connect(self.toggle_collapse)
+        top.addWidget(self.collapse_btn)
+
+        self.settings_btn = _SettingsIconButton(self._theme_name)
+        self.settings_btn.setToolTip("Настройки, темы и лицензия")
+        self.settings_btn.clicked.connect(self.open_settings)
+        top.addWidget(self.settings_btn)
+
+        self.hide_btn = QtWidgets.QPushButton("—")
+        self.hide_btn.setProperty("variant", "ghost")
+        self.hide_btn.setToolTip("Скрыть окно (F9 — вернуть)")
+        self.hide_btn.setFixedSize(24, 28)
+        self.hide_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.hide_btn.clicked.connect(self.hide_to_tray)
+        top.addWidget(self.hide_btn)
+
+        self.close_btn = QtWidgets.QPushButton("✕")
+        self.close_btn.setProperty("variant", "danger_ghost")
+        self.close_btn.setToolTip("Закрыть приложение (Ctrl+Shift+Q)")
+        self.close_btn.setFixedSize(26, 28)
+        self.close_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.close_btn.clicked.connect(self.quit_app)
+        top.addWidget(self.close_btn)
+
+        outer.addLayout(top)
+
+        # ---------- Раскрываемая рабочая область
+        self.workspace = QtWidgets.QWidget()
+        ws = QtWidgets.QVBoxLayout(self.workspace)
+        ws.setContentsMargins(0, 1, 0, 0)
+        ws.setSpacing(6)
+
+        self.telemetry = _TelemetryStrip(self._theme_name)
+        self.telemetry.installEventFilter(self)
+        ws.addWidget(self.telemetry)
+
+        # Строка статуса и утилит
+        st = QtWidgets.QHBoxLayout()
+        st.setSpacing(5)
+        self.status_lbl = QtWidgets.QLabel("Готов · F8 — решить")
+        self.status_lbl.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.status_lbl.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        self.status_lbl.installEventFilter(self)
+        st.addWidget(self.status_lbl, 1)
+
+        self.plan_pill = QtWidgets.QLabel("")
+        self.plan_pill.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.plan_pill.hide()
+        st.addWidget(self.plan_pill)
+
+        self.subject_combo = QtWidgets.QComboBox()
+        self.subject_combo.setFixedHeight(24)
+        self.subject_combo.setMaximumWidth(112)
+        for code, lbl in SUBJECT_LABELS.items():
+            self.subject_combo.addItem(lbl, code)
+        idx = self.subject_combo.findData(self.cfg.get("subject", "auto"))
+        self.subject_combo.setCurrentIndex(max(0, idx))
+        self.subject_combo.currentIndexChanged.connect(self._on_subject_changed)
+        st.addWidget(self.subject_combo)
+
+        self.click_btn = QtWidgets.QPushButton("F4")
+        self.click_btn.setToolTip("Клики сквозь текст ответа (F4)")
+        self.click_btn.setFixedSize(28, 24)
+        self.click_btn.clicked.connect(self.toggle_click_through)
+        st.addWidget(self.click_btn)
+
+        self.history_btn = QtWidgets.QPushButton("История ▾")
+        self.history_btn.setProperty("variant", "ghost")
+        self.history_btn.setFixedHeight(24)
+        self.history_btn.setToolTip("Открыть список прошлых ответов")
+        self.history_btn.clicked.connect(self._open_history_menu)
+        st.addWidget(self.history_btn)
+
+        self.prev_btn = QtWidgets.QPushButton("‹")
+        self.prev_btn.setProperty("variant", "ghost")
+        self.prev_btn.setFixedSize(22, 24)
+        self.prev_btn.setToolTip("Предыдущий ответ")
+        self.prev_btn.clicked.connect(self._history_prev)
+        st.addWidget(self.prev_btn)
+
+        self.next_btn = QtWidgets.QPushButton("›")
+        self.next_btn.setProperty("variant", "ghost")
+        self.next_btn.setFixedSize(22, 24)
+        self.next_btn.setToolTip("Следующий ответ")
+        self.next_btn.clicked.connect(self._history_next)
+        st.addWidget(self.next_btn)
+
+        self.clear_btn = QtWidgets.QPushButton("✕ Ответы")
+        self.clear_btn.setProperty("variant", "danger_ghost")
+        self.clear_btn.setFixedHeight(24)
+        self.clear_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.clear_btn.setToolTip("Убрать ответы и все плавающие карточки (F10)")
+        self.clear_btn.clicked.connect(self.clear_answer)
+        st.addWidget(self.clear_btn)
+        ws.addLayout(st)
+
+        # Область ответа (HTML)
+        self.viewer = QtWidgets.QTextBrowser()
+        self.viewer.setOpenExternalLinks(False)
+        self.viewer.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.viewer.setStyleSheet("background:transparent;border:none;padding:2px;")
+        ws.addWidget(self.viewer, 1)
+
+        # Быстрые чипы действий
+        self.chips_row = QtWidgets.QWidget()
+        chips = QtWidgets.QHBoxLayout(self.chips_row)
+        chips.setContentsMargins(0, 0, 0, 0)
+        chips.setSpacing(6)
+        self.recheck_chip = QtWidgets.QPushButton("Перепроверить (Pro)")
+        self.recheck_chip.setProperty("variant", "chip")
+        self.recheck_chip.clicked.connect(self.recheck_pro)
+        self.simpler_chip = QtWidgets.QPushButton("Объясни проще")
+        self.simpler_chip.setProperty("variant", "chip")
+        self.simpler_chip.clicked.connect(lambda: self._start_followup("Объясни решение максимально просто и по шагам."))
+        self.copy_chip = QtWidgets.QPushButton("Копировать ответ")
+        self.copy_chip.setProperty("variant", "chip")
+        self.copy_chip.clicked.connect(self.copy_answer)
+        self.close_ans_chip = QtWidgets.QPushButton("✕ Убрать")
+        self.close_ans_chip.setProperty("variant", "chip")
+        self.close_ans_chip.setToolTip("Закрыть текущий ответ и все карточки возле заданий (F10)")
+        self.close_ans_chip.clicked.connect(self.clear_answer)
+        chips.addWidget(self.recheck_chip)
+        chips.addWidget(self.simpler_chip)
+        chips.addWidget(self.copy_chip)
+        chips.addWidget(self.close_ans_chip)
+        chips.addStretch()
+        self.chips_row.hide()
+        ws.addWidget(self.chips_row)
+
+        # Нижнее поле уточнения + ручка размера
+        bottom = QtWidgets.QHBoxLayout()
+        bottom.setSpacing(6)
+        self.followup_edit = QtWidgets.QLineEdit()
+        self.followup_edit.setPlaceholderText("Уточнить по снимку… (Enter)")
+        self.followup_edit.returnPressed.connect(self._submit_followup)
+        bottom.addWidget(self.followup_edit, 1)
+
+        self.send_btn = QtWidgets.QPushButton("→")
+        self.send_btn.setProperty("variant", "primary")
+        self.send_btn.setFixedSize(34, 30)
+        self.send_btn.clicked.connect(self._submit_followup)
+        bottom.addWidget(self.send_btn)
+        ws.addLayout(bottom)
+
+        # Тонкая нижняя подпись автора + ручка изменения размера
+        sig_row = QtWidgets.QHBoxLayout()
+        sig_row.setContentsMargins(2, 0, 0, 0)
+        sig_row.setSpacing(4)
+        self.credit_lbl = QtWidgets.QLabel("maked by scandal099")
+        self.credit_lbl.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.credit_lbl.installEventFilter(self)
+        sig_row.addWidget(self.credit_lbl)
+        sig_row.addStretch(1)
+
+        self.grip = QtWidgets.QLabel("◢")
+        self.grip.setFixedSize(24, 18)
+        self.grip.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignBottom)
+        self.grip.setToolTip("Потяните за угол или любой край окна, чтобы изменить размер")
+        self.grip.installEventFilter(self)
+        sig_row.addWidget(self.grip)
+        ws.addLayout(sig_row)
+
+        outer.addWidget(self.workspace, 1)
+
+    def _make_tray_icon(self) -> QtGui.QIcon:
+        pm = QtGui.QPixmap(24, 24)
+        pm.fill(QtCore.Qt.GlobalColor.transparent)
+        p = QtGui.QPainter(pm)
+        draw_brand_mark(p, QtCore.QRectF(2, 2, 20, 20), theme.get_palette(self._theme_name))
+        p.end()
+        return QtGui.QIcon(pm)
+
+    def _build_tray(self) -> None:
+        if not self.cfg["ui"].get("tray_icon", False):
+            self._tray = None
+            return
+        if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QtWidgets.QSystemTrayIcon(self._make_tray_icon(), self)
+        tray.setToolTip(STEALTH_TITLE)
+        menu = QtWidgets.QMenu()
+        menu.addAction("Показать / скрыть (F9)", self.toggle_visible)
+        menu.addAction("Решить экран (F8)", self.solve_now)
+        menu.addAction("Выделить область (Alt+S)", self.start_snip)
+        menu.addAction("Сменить тему (Void / Invert)", self.toggle_theme)
+        menu.addSeparator()
+        menu.addAction("Настройки и аккаунт", self.open_settings)
+        menu.addAction("Выход", self.quit_app)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self.toggle_visible()
+            if reason == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger
+            else None
+        )
+        tray.show()
+        self._tray = tray
+
+    # ================================================================== Dual Theme Engine
+
+    def toggle_theme(self) -> None:
+        prev_dark = self._theme_name == "dark"
+        nxt = "light" if prev_dark else "dark"
+        self.apply_theme(nxt, save=True)
+        if not self._busy:
+            lbl = "Тема: Чёрная (Void / 1-Bit)" if nxt == "dark" else "Тема: Белая инверсия (Invert / 1-Bit)"
+            self._set_status(lbl, "idle", animate=False)
+        if self.isVisible():
+            self.play_entrance_animation(mode="swap", swap_from_dark=prev_dark, scramble_answer=bool(self._last_answer))
+
+    def apply_theme(self, theme_name: str, *, save: bool = True) -> None:
+        saved_size = self.size()
+        self._theme_name = "light" if str(theme_name).lower() == "light" else "dark"
+        self.cfg["ui"]["theme"] = self._theme_name
+        self._dissolve.set_theme(self._theme_name)
+        p = theme.get_palette(self._theme_name)
+
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(theme.build_global_qss(self._theme_name))
+
+        self.brand_lbl.setStyleSheet(
+            f"font-family:{theme.FONT_PIXEL};color:{p.text_primary};font-size:16px;font-weight:700;letter-spacing:1.8px;"
+        )
+        # Фиксируем ширину под финальный вордмарк, чтобы кнопки в шапке не дёргались при переборе знаков
+        brand_fm = QtGui.QFontMetrics(QtGui.QFont(theme.FONT_PIXEL_NAME, 12, QtGui.QFont.Weight.Bold))
+        self.brand_lbl.setMinimumWidth(max(92, brand_fm.horizontalAdvance(APP_BRAND) + 18))
+        self.mode_seg.setStyleSheet(
+            f"QFrame {{ background:{p.bg_elevated}; border:1px solid {p.border}; border-radius:2px; }}"
+        )
+        self.solve_btn.setStyleSheet(
+            f"QPushButton {{ font-family:{theme.FONT_PIXEL}; background:{p.accent}; color:{p.accent_fg}; border:1px solid {p.accent}; border-radius:2px; "
+            f"padding:0 8px; font-size:13px; font-weight:500; }}"
+            f"QPushButton:hover {{ background:{p.accent_hover}; border-color:{p.accent_hover}; }}"
+        )
+        self.snip_btn.setStyleSheet(
+            f"QPushButton {{ font-family:{theme.FONT_PIXEL}; background:{p.bg_surface}; color:{p.text_primary}; "
+            f"border:1px solid {p.border}; border-radius:2px; padding:0 5px; font-size:12px; font-weight:500; }}"
+            f"QPushButton:hover {{ background:{p.bg_hover}; border-color:{p.border_strong}; }}"
+        )
+        self.plan_pill.setStyleSheet(
+            f"font-family:{theme.FONT_MONO};background:{p.signal_bg};color:{p.text_primary};"
+            f"border:1px solid {p.border};border-radius:1px;padding:1px 7px;font-size:10px;font-weight:700;"
+        )
+        self.subject_combo.setStyleSheet(
+            f"QComboBox {{ font-family:{theme.FONT_UI}; background:{p.bg_surface}; border:1px solid {p.border}; "
+            f"border-radius:2px; padding:1px 6px; font-size:11px; color:{p.text_secondary}; }}"
+        )
+        self.credit_lbl.setStyleSheet(
+            f"font-family:{theme.FONT_PIXEL};color:{p.text_muted};background:transparent;"
+            f"font-size:10px;letter-spacing:0.8px;"
+        )
+        self.credit_lbl.setMinimumWidth(148)
+        self.grip.setStyleSheet(f"color:{p.text_muted};font-size:10px;")
+
+        self.theme_btn.set_theme(self._theme_name)
+        self.settings_btn.set_theme(self._theme_name)
+        self.telemetry.set_state(
+            theme_name=self._theme_name,
+            elapsed=self._last_elapsed,
+            active=self._busy,
+            mode=self.cfg.get("solve_mode", "fast"),
+        )
+        self._sync_mode_buttons()
+        self._sync_auto_button()
+        self._sync_click_button()
+        self._set_status(self._last_status_text, self._last_status_state)
+        self._anchors.set_theme(self._theme_name)
+        self._snip.set_theme(self._theme_name)
+        if self._tray is not None:
+            self._tray.setIcon(self._make_tray_icon())
+
+        # Перерисовываем текущий HTML под новую тему
+        if self._last_error is not None:
+            self.viewer.setHtml(render_error_html(self._last_error[0], self._last_error[1], self._theme_name))
+        elif self._busy and self._raw_answer:
+            self.viewer.setHtml(render_answer_html(self._raw_answer, self._theme_name))
+        elif self._busy:
+            self.viewer.setHtml(
+                render_placeholder_html("Решаю задачу…", "Снимок отправлен в модель, ответ появится через 1–3 сек.", self._theme_name)
+            )
+        elif self._last_answer:
+            self.viewer.setHtml(render_answer_html(self._last_answer, self._theme_name))
+        else:
+            self._render_idle()
+
+        self._sync_hotkey_labels()
+        if save:
+            self._schedule_save()
+        if self.isVisible() and saved_size.width() >= MIN_EXPANDED_W and self.size() != saved_size:
+            self.resize(saved_size)
+        self.update()
+
+    def _sync_hotkey_labels(self) -> None:
+        hk_solve = str(self.cfg.get("hotkeys", {}).get("solve", "F8") or "F8").strip()
+        hk_snip = str(self.cfg.get("hotkeys", {}).get("snip", "Alt+S") or "Alt+S").strip()
+        short_map = {"MouseMid": "СКМ", "Mouse4": "M4", "Mouse5": "M5"}
+        short_s = short_map.get(hk_solve, hk_solve)
+        btn_txt = f"Решить {short_s}" if len(short_s) <= 3 else "Решить"
+        self.solve_btn.setText(btn_txt)
+        self.solve_btn.setToolTip(f"Решить активное окно ({hk_solve})")
+        self.snip_btn.setToolTip(f"Выделить область мышкой ({hk_snip})")
+
+    # ================================================================== Pixel Reveal & Text Scramble FX
+
+    def _idle_copy(self) -> tuple[str, str]:
+        if not is_configured(self.cfg):
+            return (
+                f"Добро пожаловать в {APP_BRAND}",
+                "Откройте Настройки, чтобы ввести ключ из Telegram-бота\n"
+                "или подключить свой API-ключ (OpenRouter / Gemini).",
+            )
+        hk_s = self.cfg["hotkeys"].get("solve", "F8")
+        hk_sn = self.cfg["hotkeys"].get("snip", "Alt+S")
+        return (
+            f"Нажмите {hk_s} или «Решить»",
+            f"{hk_sn} — выделить конкретную задачу мышкой\n"
+            "Кнопка контраста сверху мгновенно переключает Чёрную (Void) и Белую инверсию (Invert)",
+        )
+
+    def _start_answer_decode(self, final_text: str, *, duration: float = 0.92) -> None:
+        self._scrambler.cancel("idle_title")
+        self._stop_answer_decode(render_final=False)
+        if not final_text:
+            return
+        self._answer_decode_target = final_text
+        self._answer_decode_dur = max(0.20, float(duration))
+        self._answer_decode_started = time.monotonic()
+        self._answer_decode_tick = 1
+        self._render_answer_decode_frame(0.14)
+        if not self._answer_decode_timer.isActive():
+            self._answer_decode_timer.start()
+
+    def _render_answer_decode_frame(self, progress: float) -> None:
+        if not self._answer_decode_target:
+            return
+        sb = self.viewer.verticalScrollBar()
+        prev_val = sb.value()
+        if progress >= 1.0:
+            self.viewer.setHtml(render_answer_html(self._answer_decode_target, self._theme_name))
+        else:
+            scrambled = scramble_answer_lines(
+                self._answer_decode_target,
+                progress,
+                self._answer_decode_tick,
+                glyph_pool=UI_GLYPHS,
+            )
+            self.viewer.setHtml(render_answer_html(scrambled, self._theme_name))
+        sb.setValue(0 if not self._last_rendered_clean else prev_val)
+
+    def _tick_answer_decode(self) -> None:
+        if not self._answer_decode_target or self._busy or not self.isVisible():
+            self._stop_answer_decode(render_final=bool(self._answer_decode_target and not self._busy))
+            return
+        self._answer_decode_tick += 1
+        raw = (time.monotonic() - self._answer_decode_started) / self._answer_decode_dur
+        if raw >= 1.0:
+            self._stop_answer_decode(render_final=True)
+            return
+        # Начинаем с 0.18 -> 1.0, чтобы структура ответа считывалась сразу, а буквы хрустко дощёлкивались
+        p = 0.18 + 0.82 * ease_out_cubic(raw)
+        self._render_answer_decode_frame(p)
+
+    def _stop_answer_decode(self, *, render_final: bool = True) -> None:
+        self._answer_decode_timer.stop()
+        target = self._answer_decode_target
+        self._answer_decode_target = ""
+        if render_final and target and not self._busy:
+            sb = self.viewer.verticalScrollBar()
+            prev_val = sb.value()
+            self.viewer.setHtml(render_answer_html(target, self._theme_name))
+            sb.setValue(prev_val)
+
+    def play_entrance_animation(
+        self,
+        *,
+        mode: str = "materialize",
+        swap_from_dark: bool | None = None,
+        scramble_answer: bool = False,
+        duration: float | None = None,
+    ) -> None:
+        """Запустить 2-тактную анимацию: случайная сборка пикселей -> чёткий перебор знаков в буквы."""
+        if self._closing:
+            return
+        is_pill = self._collapsed
+        cell = 4 if is_pill else 6
+        if duration is None:
+            # Такт 1: пиксели собираются плавно (~0.78с), затем текст чисто дешифруется из знаков в буквы
+            dur = (0.62 if is_pill else 0.78) if mode == "materialize" else 0.56
+        else:
+            dur = max(0.14, float(duration))
+
+        self._dissolve.play(
+            mode=mode,
+            duration=dur,
+            cell_size=cell,
+            theme_name=self._theme_name,
+            swap_from_dark=swap_from_dark,
+        )
+        self._scrambler.start(
+            "brand",
+            APP_BRAND,
+            self.brand_lbl.setText,
+            glyph_pool=PIXEL_GLYPHS,
+            duration=1.35 if not is_pill else 1.05,
+            delay=0.12,
+            wave=0.38,
+        )
+        if not is_pill:
+            self._scrambler.start(
+                "credit",
+                "maked by scandal099",
+                self.credit_lbl.setText,
+                glyph_pool=PIXEL_GLYPHS,
+                duration=1.50,
+                delay=0.22,
+                wave=0.42,
+            )
+            if self._last_status_text and not self._busy:
+                self._scrambler.start(
+                    "status",
+                    self._last_status_text,
+                    self.status_lbl.setText,
+                    glyph_pool=UI_GLYPHS,
+                    duration=1.15,
+                    delay=0.18,
+                    wave=0.48,
+                )
+            tag_target = self.telemetry.current_tag()
+            self._scrambler.start(
+                "telemetry_tag",
+                tag_target,
+                lambda s: self.telemetry.set_state(
+                    tag_override=None if s == tag_target else s,
+                    clear_tag_override=(s == tag_target),
+                ),
+                glyph_pool=PIXEL_GLYPHS,
+                duration=1.10,
+                delay=0.18,
+                wave=0.40,
+            )
+            if not self._busy and self._last_error is None:
+                if scramble_answer and self._last_answer:
+                    self._start_answer_decode(self._last_answer, duration=1.20)
+                elif not self._last_answer:
+                    title, subtitle = self._idle_copy()
+
+                    def _set_idle_title(s: str, sub: str = subtitle) -> None:
+                        if self._busy or self._last_answer or self._last_error is not None:
+                            return
+                        self.viewer.setHtml(render_placeholder_html(s, sub, self._theme_name))
+
+                    self._scrambler.start(
+                        "idle_title",
+                        title,
+                        _set_idle_title,
+                        glyph_pool=PIXEL_GLYPHS,
+                        duration=1.28,
+                        delay=0.22,
+                        wave=0.45,
+                    )
+
+    def set_entrance_progress(self, progress: float, *, tick: int = 4) -> None:
+        """Выставить точный кадр [0..1] 2-тактной анимации (пиксели завершаются раньше, текст дощёлкивается чисто)."""
+        p = max(0.0, min(1.0, float(progress)))
+        self._dissolve.set_progress(min(1.0, p * 1.65), tick=tick)
+        self._scrambler.set_progress(p, tick=tick)
+        if self._answer_decode_target:
+            self._answer_decode_timer.stop()
+            self._answer_decode_tick = tick
+            if p >= 1.0:
+                self._stop_answer_decode(render_final=True)
+            else:
+                self._render_answer_decode_frame(p)
+
+    def finish_entrance_animation(self) -> None:
+        """Мгновенно завершить анимацию появления и зафиксировать финальный текст."""
+        self._dissolve.finish()
+        self._scrambler.finish_all()
+        self._stop_answer_decode(render_final=bool(self._answer_decode_target and not self._busy))
+        self.telemetry.set_state(clear_tag_override=True)
+
+    # ================================================================== Paint / Live Animation / Drag / Resize
+
+    def _tick_backdrop_anim(self) -> None:
+        if self._closing or not self.isVisible():
+            return
+        self._bg_anim.step(0.042, working=self._busy)
+        if not self._collapsed and not self._busy:
+            # Нежное дыхание HUD-прицела даже в покое
+            idle_phase = 0.5 + 0.14 * math.sin(self._bg_anim.t * 0.9)
+            self.telemetry.set_state(phase=idle_phase)
+        self.update()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+        pal = theme.get_palette(self._theme_name)
+        kind = "pill" if self._collapsed else "panel"
+        self._bg_anim.paint(
+            p,
+            self.width(),
+            self.height(),
+            theme_name=self._theme_name,
+            kind=kind,
+            radius=2.0,
+            working=self._busy,
+        )
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QColor(pal.border_strong), 1.0))
+        p.drawRect(rect)
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        apply_capture_stealth(self, bool(self.cfg["ui"].get("exclude_from_capture", True)))
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+        self._sync_click_timer()
+        self._update_avoid_rect()
+        self.play_entrance_animation(mode="materialize", scramble_answer=bool(self._last_answer))
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        self._anim_timer.stop()
+        self.finish_entrance_animation()
+        super().hideEvent(event)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if not self._closing:
+            self.quit_app()
+        event.accept()
+
+    def moveEvent(self, event: QtGui.QMoveEvent) -> None:
+        super().moveEvent(event)
+        self._update_avoid_rect()
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if not self._collapsed and not self._applying_collapse:
+            self._expanded_w = max(MIN_EXPANDED_W, self.width())
+            self._expanded_h = max(MIN_EXPANDED_H, self.height())
+        self._dissolve.sync_geometry()
+        self._update_avoid_rect()
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.key() == QtCore.Qt.Key.Key_Escape and self._busy:
+            self._cancel_active()
+            self._set_status("Отменено", "idle")
+            return
+        super().keyPressEvent(event)
+
+    def _resize_edges_at(self, pos: QtCore.QPointF) -> QtCore.Qt.Edge:
+        """Определить край/угол окна для 8-стороннего ресайза (в свёрнутой плашке — только левый/правый край)."""
+        x, y = pos.x(), pos.y()
+        w, h = float(self.width()), float(self.height())
+        edges = QtCore.Qt.Edge(0)
+        if self._collapsed:
+            if x <= RESIZE_MARGIN:
+                edges |= QtCore.Qt.Edge.LeftEdge
+            elif x >= w - RESIZE_MARGIN:
+                edges |= QtCore.Qt.Edge.RightEdge
+            return edges
+        if x <= RESIZE_MARGIN or (x <= CORNER_MARGIN and (y <= CORNER_MARGIN or y >= h - CORNER_MARGIN)):
+            edges |= QtCore.Qt.Edge.LeftEdge
+        elif x >= w - RESIZE_MARGIN or (x >= w - CORNER_MARGIN and (y <= CORNER_MARGIN or y >= h - CORNER_MARGIN)):
+            edges |= QtCore.Qt.Edge.RightEdge
+        if y <= RESIZE_MARGIN or (y <= CORNER_MARGIN and (x <= CORNER_MARGIN or x >= w - CORNER_MARGIN)):
+            edges |= QtCore.Qt.Edge.TopEdge
+        elif y >= h - RESIZE_MARGIN or (y >= h - CORNER_MARGIN and (x <= CORNER_MARGIN or x >= w - CORNER_MARGIN)):
+            edges |= QtCore.Qt.Edge.BottomEdge
+        return edges
+
+    def _update_edge_cursor(self, _pos: QtCore.QPointF) -> None:
+        # Оставляем обычную стрелку Windows — никакой ладони и никаких стрелок ресайза
+        self.unsetCursor()
+
+    def _begin_native_move(self, global_pos: QtCore.QPoint) -> None:
+        self.finish_entrance_animation()
+        self._drag_offset = global_pos - self.frameGeometry().topLeft()
+
+    def _begin_native_resize(self, edges: QtCore.Qt.Edge, global_pos: QtCore.QPoint) -> None:
+        if not edges:
+            return
+        self.finish_entrance_animation()
+        self._resize_origin = (global_pos, QtCore.QRect(self.geometry()), edges)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            edges = self._resize_edges_at(event.position())
+            if edges:
+                self._begin_native_resize(edges, event.globalPosition().toPoint())
+                event.accept()
+                return
+            if event.position().y() <= PILL_HEIGHT + 18:
+                self._begin_native_move(event.globalPosition().toPoint())
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._resize_origin is not None:
+            origin_pt, origin_rect, edges = self._resize_origin
+            diff = event.globalPosition().toPoint() - origin_pt
+            g = QtCore.QRect(origin_rect)
+            min_w = MIN_EXPANDED_W
+            min_h = PILL_HEIGHT if self._collapsed else MIN_EXPANDED_H
+            if edges & QtCore.Qt.Edge.RightEdge:
+                g.setRight(g.left() + max(min_w, origin_rect.width() + diff.x()) - 1)
+            if edges & QtCore.Qt.Edge.LeftEdge:
+                nw = max(min_w, origin_rect.width() - diff.x())
+                g.setLeft(origin_rect.right() - nw + 1)
+            if not self._collapsed:
+                if edges & QtCore.Qt.Edge.BottomEdge:
+                    g.setBottom(g.top() + max(min_h, origin_rect.height() + diff.y()) - 1)
+                if edges & QtCore.Qt.Edge.TopEdge:
+                    nh = max(min_h, origin_rect.height() - diff.y())
+                    g.setTop(origin_rect.bottom() - nh + 1)
+            self.setGeometry(g)
+            event.accept()
+            return
+        if self._drag_offset is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        self._update_edge_cursor(event.position())
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._resize_origin is not None:
+            self._resize_origin = None
+            self._remember_geometry()
+            self._update_edge_cursor(event.position())
+            event.accept()
+            return
+        if self._drag_offset is not None:
+            self._drag_offset = None
+            self._remember_geometry()
+            self._update_edge_cursor(event.position())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        if event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier:
+            delta = 0.05 if event.angleDelta().y() > 0 else -0.05
+            op = round(max(0.35, min(1.0, float(self.cfg["ui"]["opacity"]) + delta)), 2)
+            self.cfg["ui"]["opacity"] = op
+            self._apply_opacity()
+            self._schedule_save()
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        etype = event.type()
+        grip = getattr(self, "grip", None)
+        if grip is not None and obj is grip and not self._collapsed:
+            if etype == QtCore.QEvent.Type.MouseButtonPress:
+                me = event  # type: ignore[assignment]
+                if me.button() == QtCore.Qt.MouseButton.LeftButton:
+                    self._begin_native_resize(
+                        QtCore.Qt.Edge.BottomEdge | QtCore.Qt.Edge.RightEdge,
+                        me.globalPosition().toPoint(),
+                    )
+                    return True
+            if etype == QtCore.QEvent.Type.MouseMove and self._resize_origin is not None:
+                me = event  # type: ignore[assignment]
+                origin_pt, origin_rect, _edges = self._resize_origin
+                diff = me.globalPosition().toPoint() - origin_pt
+                nw = max(MIN_EXPANDED_W, origin_rect.width() + diff.x())
+                nh = max(MIN_EXPANDED_H, origin_rect.height() + diff.y())
+                self._expanded_w, self._expanded_h = nw, nh
+                self.resize(nw, nh)
+                return True
+            if etype == QtCore.QEvent.Type.MouseButtonRelease and self._resize_origin is not None:
+                self._resize_origin = None
+                self._remember_geometry()
+                return True
+        elif obj in (
+            getattr(self, "brand_lbl", None),
+            getattr(self, "telemetry", None),
+            getattr(self, "status_lbl", None),
+            getattr(self, "credit_lbl", None),
+        ):
+            if etype == QtCore.QEvent.Type.MouseButtonPress:
+                me = event  # type: ignore[assignment]
+                if me.button() == QtCore.Qt.MouseButton.LeftButton:
+                    self._begin_native_move(me.globalPosition().toPoint())
+                    return True
+            elif etype == QtCore.QEvent.Type.MouseMove and self._drag_offset is not None:
+                me = event  # type: ignore[assignment]
+                self.move(me.globalPosition().toPoint() - self._drag_offset)
+                return True
+            elif etype == QtCore.QEvent.Type.MouseButtonRelease and self._drag_offset is not None:
+                self._drag_offset = None
+                self._remember_geometry()
+                return True
+        return super().eventFilter(obj, event)
+
+    # ================================================================== Geometry & Layout
+
+    def _init_position(self) -> None:
+        l, t, r, b = virtual_screen_bounds()
+        screen = QtGui.QGuiApplication.primaryScreen()
+        sw = screen.availableGeometry().width() if screen else 1920
+        x = self.cfg["ui"].get("x")
+        y = self.cfg["ui"].get("y")
+        if x is None or y is None:
+            x = sw - self._expanded_w - 28
+            y = 32
+        x = max(l - 120, min(int(x), r - 180))
+        y = max(t, min(int(y), b - 60))
+        self.move(x, y)
+
+    def _apply_opacity(self) -> None:
+        self.setWindowOpacity(float(self.cfg["ui"].get("opacity", 0.95)))
+
+    def _apply_collapsed_state(self, *, initial: bool = False) -> None:
+        self._applying_collapse = True
+        try:
+            if self._collapsed:
+                self.workspace.hide()
+                self.collapse_btn.setText("▾")
+                self.setFixedHeight(PILL_HEIGHT)
+                self.setMinimumWidth(MIN_EXPANDED_W)
+                self.setMaximumHeight(PILL_HEIGHT)
+                self.resize(max(MIN_EXPANDED_W, self._expanded_w), PILL_HEIGHT)
+            else:
+                self.setMinimumWidth(MIN_EXPANDED_W)
+                self.setMinimumHeight(MIN_EXPANDED_H)
+                self.setMaximumHeight(1400)
+                self.workspace.show()
+                self.collapse_btn.setText("▴")
+                self.resize(self._expanded_w, self._expanded_h)
+        finally:
+            self._applying_collapse = False
+        self.cfg["ui"]["collapsed"] = self._collapsed
+        self._sync_click_timer()
+        self._update_avoid_rect()
+        self.update()
+        if not initial:
+            self._schedule_save()
+
+    def _remember_geometry(self) -> None:
+        if not self._collapsed:
+            self._expanded_w = max(MIN_EXPANDED_W, self.width())
+            self._expanded_h = max(MIN_EXPANDED_H, self.height())
+        self.cfg["ui"].update(
+            {
+                "x": self.x(),
+                "y": self.y(),
+                "w": self._expanded_w,
+                "h": self._expanded_h,
+                "collapsed": self._collapsed,
+            }
+        )
+        self._schedule_save()
+
+    def _update_avoid_rect(self) -> None:
+        if not self.isVisible() or self._collapsed:
+            self._anchors.set_avoid_rect(None)
+        else:
+            g = self.frameGeometry()
+            self._anchors.set_avoid_rect((g.left(), g.top(), g.right(), g.bottom()))
+
+    # ================================================================== Click-through
+
+    def _sync_click_timer(self) -> None:
+        should_poll = self._click_through and self.isVisible() and not self._collapsed
+        if should_poll:
+            if not self._click_timer.isActive():
+                self._click_timer.start()
+        else:
+            self._click_timer.stop()
+            if self._transparent_active:
+                hwnd = int(self.winId())
+                if hwnd:
+                    set_exstyle_flag(hwnd, WS_EX_TRANSPARENT, False)
+                self._transparent_active = False
+
+    def _tick_click_through(self) -> None:
+        pos = get_cursor_pos()
+        if pos is None:
+            return
+        tl = self.viewer.mapToGlobal(QtCore.QPoint(0, 0))
+        rect = QtCore.QRect(tl, self.viewer.size())
+        inside = rect.contains(pos[0], pos[1])
+        if inside != self._transparent_active:
+            hwnd = int(self.winId())
+            if hwnd:
+                set_exstyle_flag(hwnd, WS_EX_TRANSPARENT, inside)
+            self._transparent_active = inside
+
+    def toggle_click_through(self) -> None:
+        self._click_through = not self._click_through
+        self.cfg["ui"]["click_through"] = self._click_through
+        self._sync_click_button()
+        self._sync_click_timer()
+        self._schedule_save()
+        if not self._busy:
+            self._set_status("Клики сквозь текст: вкл" if self._click_through else "Клики сквозь текст: выкл", "done", animate=True)
+
+    # ================================================================== Mode / Buttons
+
+    def set_solve_mode(self, mode: str) -> None:
+        if mode == "balanced":
+            mode = "fast"
+        if mode not in ("fast", "pro", "ultra"):
+            return
+        self.cfg["solve_mode"] = mode
+        self._sync_mode_buttons()
+        self.telemetry.set_state(mode=mode, clear_tag_override=True)
+        if self.isVisible() and not self._collapsed:
+            tag_target = self.telemetry.current_tag()
+            self._scrambler.start(
+                "telemetry_tag",
+                tag_target,
+                lambda s: self.telemetry.set_state(
+                    tag_override=None if s == tag_target else s,
+                    clear_tag_override=(s == tag_target),
+                ),
+                glyph_pool=PIXEL_GLYPHS,
+                duration=0.60,
+                wave=0.40,
+            )
+        self._schedule_save()
+        names = {"fast": "Fast (Helium)", "pro": "Pro (Helium HIGH)", "ultra": "Ultra (Carbon)"}
+        if not self._busy:
+            self._set_status(f"Режим: {names[mode]}", "idle", animate=True)
+
+    def _sync_mode_buttons(self) -> None:
+        p = theme.get_palette(self._theme_name)
+        cur = self.cfg.get("solve_mode", "fast")
+        if cur == "balanced":
+            cur = "fast"
+        for code, btn in self._mode_btns.items():
+            if code == cur:
+                btn.setStyleSheet(
+                    f"QPushButton {{ font-family:{theme.FONT_PIXEL}; background:{p.seg_active_bg}; color:{p.seg_active_fg}; "
+                    f"border:1px solid {p.seg_active_border}; border-radius:1px; "
+                    f"padding:0; font-size:12px; font-weight:700; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ font-family:{theme.FONT_PIXEL}; background:transparent; color:{p.text_muted}; "
+                    f"border:1px solid transparent; border-radius:1px; "
+                    f"padding:0; font-size:12px; font-weight:500; }}"
+                    f"QPushButton:hover {{ background:{p.bg_hover}; color:{p.text_primary}; }}"
+                )
+
+    def _sync_auto_button(self) -> None:
+        p = theme.get_palette(self._theme_name)
+        if self._auto_enabled:
+            self.auto_btn.setStyleSheet(
+                f"QPushButton {{ font-family:{theme.FONT_PIXEL}; background:{p.seg_active_bg}; color:{p.seg_active_fg}; "
+                f"border:1px solid {p.seg_active_border}; border-radius:2px; padding:0 5px; font-size:12px; font-weight:700; }}"
+            )
+        else:
+            self.auto_btn.setStyleSheet(
+                f"QPushButton {{ font-family:{theme.FONT_PIXEL}; background:{p.bg_surface}; color:{p.text_secondary}; "
+                f"border:1px solid {p.border}; border-radius:2px; padding:0 5px; font-size:12px; font-weight:600; }}"
+                f"QPushButton:hover {{ background:{p.bg_hover}; color:{p.text_primary}; border-color:{p.border_strong}; }}"
+            )
+
+    def _sync_click_button(self) -> None:
+        p = theme.get_palette(self._theme_name)
+        if self._click_through:
+            self.click_btn.setStyleSheet(
+                f"QPushButton {{ font-family:{theme.FONT_PIXEL}; background:{p.accent}; color:{p.accent_fg}; "
+                f"border:1px solid {p.accent}; border-radius:2px; padding:0; font-size:11px; font-weight:700; }}"
+            )
+        else:
+            self.click_btn.setStyleSheet(
+                f"QPushButton {{ font-family:{theme.FONT_PIXEL}; background:{p.bg_surface}; color:{p.text_muted}; "
+                f"border:1px solid {p.border}; border-radius:2px; padding:0; font-size:11px; font-weight:600; }}"
+            )
+
+    def _on_subject_changed(self) -> None:
+        self.cfg["subject"] = self.subject_combo.currentData() or "auto"
+        self._schedule_save()
+
+    def _set_status(self, text: str, state: str = "idle", *, animate: bool = False) -> None:
+        self._last_status_text = text
+        self._last_status_state = state
+        p = theme.get_palette(self._theme_name)
+        colors = {
+            "idle": p.text_secondary,
+            "working": p.text_primary,
+            "done": p.signal,
+            "error": p.danger,
+        }
+        tc = colors.get(state, p.text_secondary)
+        self.status_lbl.setStyleSheet(f"color:{tc};font-size:12px;font-weight:{'700' if state != 'idle' else '400'};")
+        self._scrambler.cancel("status")
+        if animate and self.isVisible() and not self._collapsed:
+            self._scrambler.start("status", text, self.status_lbl.setText, glyph_pool=UI_GLYPHS, duration=0.60, wave=0.52)
+        else:
+            self.status_lbl.setText(text)
+
+    def _render_idle(self) -> None:
+        self._last_error = None
+        if not is_configured(self.cfg):
+            self._set_status("Активируйте ключ или API в настройках ⚙", "error")
+            self.viewer.setHtml(
+                render_placeholder_html(
+                    f"Добро пожаловать в {APP_BRAND}",
+                    "Откройте Настройки, чтобы ввести ключ из Telegram-бота\n"
+                    "или подключить свой API-ключ (OpenRouter / Gemini).",
+                    self._theme_name,
+                )
+            )
+            return
+        hk_s = self.cfg["hotkeys"].get("solve", "F8")
+        hk_sn = self.cfg["hotkeys"].get("snip", "Alt+S")
+        self._set_status(f"Готов · {hk_s} — решить · {hk_sn} — область", "idle")
+        self.viewer.setHtml(
+            render_placeholder_html(
+                f"Нажмите {hk_s} или «Решить»",
+                f"{hk_sn} — выделить конкретную задачу мышкой\n"
+                "Кнопка контраста сверху мгновенно переключает Чёрную (Void) и Белую инверсию (Invert)",
+                self._theme_name,
+            )
+        )
+
+    # ================================================================== Solve pipeline
+
+    def _cancel_active(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+            self._cancel_event = None
+        self._busy = False
+        self._status_timer.stop()
+        self._render_timer.stop()
+        self._scrambler.cancel("idle_title")
+        self._stop_answer_decode(render_final=False)
+        self.telemetry.set_state(active=False, phase=0.5)
+
+    def solve_now(self) -> None:
+        self._trigger_solve(region_bounds=None, mode_override=None)
+
+    def start_snip(self) -> None:
+        if self._closing:
+            return
+        if not is_configured(self.cfg):
+            self.open_settings()
+            return
+        self._anchors.set_visible(False)
+        self.hide()
+        QtCore.QTimer.singleShot(80, self._snip.start)
+
+    def _on_snip_selected(self, l: int, t: int, r: int, b: int) -> None:
+        self.show()
+        self._anchors.set_visible(True)
+        self._trigger_solve(region_bounds=(l, t, r, b), mode_override=None)
+
+    def _on_snip_cancelled(self) -> None:
+        self.show()
+        self._anchors.set_visible(True)
+
+    def recheck_pro(self) -> None:
+        if self._closing or self._last_jpeg is None:
+            self.solve_now()
+            return
+        self._launch(
+            solve_mode="pro",
+            reuse_jpeg=self._last_jpeg,
+            reuse_dims=self._last_dims,
+            followup_question="Перепроверь все задания на этом снимке независимо и исправь, если прошлый ответ был неверен.",
+            previous_answer=self._last_answer or None,
+        )
+
+    def _submit_followup(self) -> None:
+        q = self.followup_edit.text().strip()
+        if not q:
+            return
+        self.followup_edit.clear()
+        self._start_followup(q)
+
+    def _start_followup(self, question: str) -> None:
+        if not is_configured(self.cfg):
+            self.open_settings()
+            return
+        self._launch(
+            solve_mode=self.cfg.get("solve_mode", "fast"),
+            reuse_jpeg=self._last_jpeg,
+            reuse_dims=self._last_dims,
+            followup_question=question,
+            previous_answer=self._last_answer or None,
+        )
+
+    def _trigger_solve(
+        self,
+        *,
+        region_bounds: tuple[int, int, int, int] | None,
+        mode_override: str | None,
+        pre_image: Image.Image | None = None,
+        pre_bounds: tuple[int, int, int, int] | None = None,
+        pre_sig: Image.Image | None = None,
+    ) -> None:
+        if self._closing:
+            return
+        if not is_configured(self.cfg):
+            self.open_settings()
+            return
+        if not self.isVisible():
+            self.show()
+        if self._collapsed:
+            self._collapsed = False
+            self._apply_collapsed_state()
+        self._launch(
+            solve_mode=mode_override or self.cfg.get("solve_mode", "fast"),
+            region_bounds=region_bounds,
+            pre_image=pre_image,
+            pre_bounds=pre_bounds,
+            pre_sig=pre_sig,
+        )
+
+    def _launch(
+        self,
+        *,
+        solve_mode: str,
+        region_bounds: tuple[int, int, int, int] | None = None,
+        pre_image: Image.Image | None = None,
+        pre_bounds: tuple[int, int, int, int] | None = None,
+        pre_sig: Image.Image | None = None,
+        reuse_jpeg: bytes | None = None,
+        reuse_dims: tuple[int, int] | None = None,
+        followup_question: str | None = None,
+        previous_answer: str | None = None,
+    ) -> None:
+        self._cancel_active()
+        self._gen += 1
+        gen = self._gen
+        cancel = threading.Event()
+        self._cancel_event = cancel
+        self._busy = True
+        self._solve_started_at = time.monotonic()
+        self._last_elapsed = 0.0
+        self._current_mode = solve_mode
+        self._raw_answer = ""
+        self._last_rendered_clean = ""
+        self._last_error = None
+        self._stream_braces = 0
+        self._stream_anchor_sigs = set()
+        self._stream_anchors_merged = False
+        self.chips_row.hide()
+
+        self.telemetry.set_state(elapsed=0.0, active=True, mode=solve_mode)
+        self._set_status("Анализирую задание…", "working")
+        self.viewer.setHtml(
+            render_placeholder_html("Решаю задачу…", "Снимок отправлен в модель, ответ появится через 1–3 сек.", self._theme_name)
+        )
+        self._status_timer.start()
+        self._render_timer.start()
+
+        cfg_snap = copy.deepcopy(self.cfg)
+        threading.Thread(
+            target=self._solve_worker,
+            kwargs={
+                "gen": gen,
+                "cfg": cfg_snap,
+                "solve_mode": solve_mode,
+                "cancel": cancel,
+                "region_bounds": region_bounds,
+                "pre_image": pre_image,
+                "pre_bounds": pre_bounds,
+                "pre_sig": pre_sig,
+                "reuse_jpeg": reuse_jpeg,
+                "reuse_dims": reuse_dims,
+                "followup_question": followup_question,
+                "previous_answer": previous_answer,
+                "started_at": self._solve_started_at,
+            },
+            name=f"v3-solver-{gen}",
+            daemon=True,
+        ).start()
+
+    def _solve_worker(
+        self,
+        *,
+        gen: int,
+        cfg: dict[str, Any],
+        solve_mode: str,
+        cancel: threading.Event,
+        region_bounds: tuple[int, int, int, int] | None,
+        pre_image: Image.Image | None,
+        pre_bounds: tuple[int, int, int, int] | None,
+        pre_sig: Image.Image | None,
+        reuse_jpeg: bytes | None,
+        reuse_dims: tuple[int, int] | None,
+        followup_question: str | None,
+        previous_answer: str | None,
+        started_at: float,
+    ) -> None:
+        try:
+            if reuse_jpeg is not None:
+                jpeg = reuse_jpeg
+                dims = reuse_dims or (0, 0)
+                sig = pre_sig
+                raw_img = None
+                bounds = (0, 0, 0, 0)
+            else:
+                if pre_image is not None and pre_bounds is not None:
+                    raw_img, bounds = pre_image, pre_bounds
+                else:
+                    raw_img, bounds = grab_screen_scoped(
+                        scope=cfg.get("capture_scope", "active_window"),
+                        bounds=region_bounds,
+                    )
+                if cancel.is_set():
+                    return
+                max_side = int(cfg.get("image_max_side", 1536))
+                quality = int(cfg.get("jpeg_quality", 85))
+                cap = prepare_capture(raw_img, bounds, max_side=max_side, quality=quality)
+                jpeg = cap.jpeg
+                dims = (cap.width, cap.height)
+                sig = pre_sig if pre_sig is not None else cap.signature
+
+            if cancel.is_set() or self._closing:
+                return
+            is_followup = bool(followup_question)
+            self._bridge.solve_started.emit(gen, "followup" if is_followup else solve_mode, sig, dims, jpeg, raw_img, bounds)
+
+            for ev_type, payload in stream_solve(
+                cfg,
+                jpeg,
+                mode=solve_mode,
+                subject=cfg.get("subject", "auto"),
+                anchors_enabled=bool(cfg.get("anchors_enabled", True)) and not is_followup,
+                with_explanations=bool(cfg.get("with_explanations", True)),
+                followup_question=followup_question,
+                previous_answer=previous_answer,
+                cancel=cancel,
+            ):
+                if cancel.is_set() or self._closing:
+                    return
+                if ev_type == "meta" and isinstance(payload, dict):
+                    self._bridge.solve_meta.emit(gen, payload)
+                elif ev_type == "delta" and isinstance(payload, str):
+                    self._bridge.solve_chunk.emit(gen, payload)
+
+            if cancel.is_set() or self._closing:
+                return
+            self._bridge.solve_done.emit(gen, "followup" if is_followup else solve_mode, time.monotonic() - started_at)
+        except APIError as exc:
+            if not cancel.is_set() and not self._closing:
+                self._bridge.solve_error.emit(gen, solve_mode, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Ошибка решения")
+            if not cancel.is_set() and not self._closing:
+                self._bridge.solve_error.emit(gen, solve_mode, f"Непредвиденная ошибка: {exc}")
+        finally:
+            close_thread_mss()
+
+    # ------------------------------------------------------------------ Stream slots
+
+    def _tick_working_timer(self) -> None:
+        if not self._busy:
+            return
+        el = max(0.0, time.monotonic() - self._solve_started_at)
+        self._last_elapsed = el
+        phase = 0.5 + 0.45 * math.sin(el * 3.4)
+        self.telemetry.set_state(elapsed=el, phase=phase, active=True)
+        if is_in_thinking_phase(self._raw_answer):
+            self._set_status(f"Проверяю решение…  {el:.1f}с", "working")
+        else:
+            model_short = f" · {self._last_model.split('/')[-1]}" if self._last_model else ""
+            self._set_status(f"Решаю{model_short}…  {el:.1f}с", "working")
+
+    def _on_solve_started(self, gen: int, kind: str, sig: Any, dims: tuple, jpeg: bytes, raw_img: Any, bounds: tuple) -> None:
+        if gen != self._gen:
+            return
+        self._last_jpeg = jpeg
+        if dims and dims != (0, 0):
+            self._last_dims = dims
+        if kind != "followup":
+            self._last_raw_image = raw_img
+            self._last_bounds = bounds if bounds != (0, 0, 0, 0) else None
+            if sig is not None:
+                self._last_solved_sig = sig
+                self._pending_sig = None
+
+    def _on_solve_meta(self, gen: int, meta: dict) -> None:
+        if gen != self._gen:
+            return
+        self._last_model = str(meta.get("model", ""))
+        if "credits_left" in meta:
+            left = int(meta["credits_left"])
+            pro = int(meta.get("pro_credits_left", 0))
+            ultra = int(meta.get("ultra_credits_left", 0))
+            self.plan_pill.setText(f"{left} · P{pro} · U{ultra}" if ultra > 0 else f"{left} · Pro {pro}")
+            self.plan_pill.show()
+        elif self.cfg.get("connection_mode") == "direct":
+            self.plan_pill.setText("BYOK · Свой API")
+            self.plan_pill.show()
+
+    def _on_solve_chunk(self, gen: int, chunk: str) -> None:
+        if gen != self._gen:
+            return
+        self._raw_answer += chunk
+        self._try_merge_stream_anchors()
+
+    def _flush_stream_render(self) -> None:
+        if not self._busy or self._collapsed:
+            return
+        clean = strip_service_blocks(self._raw_answer)
+        if not clean:
+            return
+        self._stream_tick += 1
+        sb = self.viewer.verticalScrollBar()
+        prev_val = sb.value()
+        was_at_top = prev_val == 0
+        # Хвост свежепришедших символов живо декодируется из случайных знаков в реальные буквы
+        live_text = scramble_trailing_text(clean, self._stream_tick, tail_chars=7, glyph_pool=UI_GLYPHS)
+        self.viewer.setHtml(render_answer_html(live_text, self._theme_name))
+        sb.setValue(0 if (was_at_top or not self._last_rendered_clean) else prev_val)
+        self._last_rendered_clean = clean
+
+    def _on_solve_done(self, gen: int, kind: str, elapsed: float) -> None:
+        if gen != self._gen:
+            return
+        self._busy = False
+        self._cancel_event = None
+        self._status_timer.stop()
+        self._render_timer.stop()
+        self._last_elapsed = elapsed
+        self.telemetry.set_state(elapsed=elapsed, phase=0.5, active=False)
+
+        final_text, anchors = parse_anchors(self._raw_answer, image_dims=self._last_dims)
+        if not final_text:
+            self._last_error = ("Пустой ответ", "Попробуйте повторить запрос или сменить режим.")
+            self._set_status("Пустой ответ от модели", "error")
+            self.viewer.setHtml(render_error_html(*self._last_error, self._theme_name))
+            return
+
+        self._last_error = None
+        self._last_answer = final_text
+        self._push_history(final_text)
+        self._last_rendered_clean = final_text
+        self._start_answer_decode(final_text, duration=0.82)
+        self.chips_row.show()
+
+        if kind != "followup":
+            if anchors and self._anchors.enabled:
+                if not self._stream_anchors_merged:
+                    self._anchors.clear()
+                remaining = [
+                    a for a in anchors if (a.number, a.answer, a.x, a.y, a.w, a.h) not in self._stream_anchor_sigs
+                ]
+                if remaining or not self._stream_anchors_merged:
+                    self._anchors.merge_anchors(
+                        remaining if remaining else anchors,
+                        self._last_raw_image,
+                        self._last_bounds,
+                        preserve_probe_gray=self._stream_anchors_merged,
+                    )
+                self._request_anchor_probe()
+            self._last_raw_image = None
+            self._last_bounds = None
+
+        cd = float(self.cfg.get("auto_cooldown", 3.0))
+        self._cooldown_until = time.monotonic() + cd
+        self._next_auto_at = self._cooldown_until
+        cards_str = f" · {len(anchors)} карт." if (kind != "followup" and anchors and self._anchors.enabled) else ""
+        raw_m = self._last_model.split("/")[-1]
+        if "helium" in raw_m.lower():
+            short_m = "Helium"
+        elif "carbon" in raw_m.lower():
+            short_m = "Carbon"
+        elif "argon" in raw_m.lower():
+            short_m = "Argon"
+        elif "hydrogen" in raw_m.lower():
+            short_m = "Hydrogen"
+        elif "flash-lite" in raw_m.lower():
+            short_m = "Flash-Lite"
+        elif "qwen" in raw_m.lower():
+            short_m = "Qwen3-VL"
+        else:
+            short_m = raw_m[:14]
+        model_short = f" · {short_m}" if short_m else ""
+        self._set_status(f"Готово · {elapsed:.1f}с{cards_str}{model_short}", "done", animate=True)
+
+    def _on_solve_error(self, gen: int, _kind: str, message: str) -> None:
+        if gen != self._gen:
+            return
+        self._busy = False
+        self._cancel_event = None
+        self._status_timer.stop()
+        self._render_timer.stop()
+        self.telemetry.set_state(active=False, phase=0.5)
+        self._last_error = ("Не удалось получить ответ", message)
+        self._scrambler.cancel("idle_title")
+        self._set_status("Ошибка запроса", "error", animate=True)
+        self.viewer.setHtml(render_error_html(*self._last_error, self._theme_name))
+        self._cooldown_until = time.monotonic() + max(2.5, float(self.cfg.get("auto_cooldown", 3.0)))
+        self._next_auto_at = self._cooldown_until
+
+    # ================================================================== Anchors & Tracker
+
+    def _try_merge_stream_anchors(self) -> None:
+        if not self._anchors.enabled or self._last_raw_image is None:
+            return
+        upper = self._raw_answer.upper()
+        pos = upper.find("<<<ANCHORS>>>")
+        if pos < 0:
+            return
+        braces = self._raw_answer[pos:].count("}")
+        if braces == 0 or braces == self._stream_braces:
+            return
+        self._stream_braces = braces
+        _, anchors = parse_anchors(self._raw_answer, image_dims=self._last_dims)
+        fresh = [a for a in anchors if (a.number, a.answer, a.x, a.y, a.w, a.h) not in self._stream_anchor_sigs]
+        if not fresh:
+            return
+        for a in fresh:
+            self._stream_anchor_sigs.add((a.number, a.answer, a.x, a.y, a.w, a.h))
+        if not self._stream_anchors_merged:
+            self._anchors.clear()
+        self._anchors.merge_anchors(
+            fresh,
+            self._last_raw_image,
+            self._last_bounds,
+            preserve_probe_gray=self._stream_anchors_merged,
+        )
+        self._stream_anchors_merged = True
+        self._request_anchor_probe()
+
+    def _ensure_anchor_worker(self) -> None:
+        if self._anchor_worker is not None and self._anchor_worker.is_alive():
+            return
+        self._anchor_worker = threading.Thread(target=self._anchor_worker_loop, name="v3-anchors", daemon=True)
+        self._anchor_worker.start()
+
+    def _anchor_worker_loop(self) -> None:
+        try:
+            while not self._closing:
+                task = self._anchor_req_q.get()
+                if task is None or self._closing:
+                    break
+                gen, snap, prev_gray, probe_bounds = task
+                try:
+                    frame, _ = grab_screen_scoped(bounds=probe_bounds)
+                    res, gray, shift = match_anchors_frame(snap, frame, prev_gray)
+                    if not self._closing:
+                        self._bridge.anchor_result.emit(gen, res, gray, shift)
+                except Exception:
+                    if not self._closing:
+                        self._bridge.anchor_result.emit(gen, None, None, 0)
+        finally:
+            close_thread_mss()
+
+    def _request_anchor_probe(self) -> None:
+        if self._closing or self._anchor_probe_busy or not self._anchors.has_items or not self._anchors.visible:
+            return
+        if not self.isVisible() or self._settings_dlg is not None:
+            return
+        gen, snap, prev_gray = self._anchors.match_snapshot()
+        if not snap:
+            return
+        self._ensure_anchor_worker()
+        self._anchor_probe_busy = True
+        try:
+            self._anchor_req_q.put_nowait((gen, snap, prev_gray, self._anchors.probe_bounds))
+        except queue.Full:
+            self._anchor_probe_busy = False
+
+    def _tick_anchors(self) -> None:
+        if self._closing:
+            return
+        self._request_anchor_probe()
+        if not self._anchors.has_items or not self.isVisible():
+            delay = 220
+        elif self._anchors.visible_count == 0:
+            delay = 160
+        else:
+            delay = self._anchor_delay_ms
+        self._anchor_timer.start(delay)
+
+    def _on_anchor_result(self, gen: int, res: Any, gray: Any, shift: int) -> None:
+        self._anchor_probe_busy = False
+        if res is not None:
+            self._anchors.apply_matches(gen, res, gray)
+            self._anchor_delay_ms = 50 if shift != 0 else 90
+
+    # ================================================================== Auto-mode
+
+    def toggle_auto(self) -> None:
+        self._auto_enabled = not self._auto_enabled
+        self.cfg["auto_enabled"] = self._auto_enabled
+        self._pending_sig = None
+        now = time.monotonic()
+        interval = max(0.5, float(self.cfg.get("auto_interval", 1.2)))
+        self._cooldown_until = 0.0
+        self._next_auto_at = now + interval
+        self._auto_timer.setInterval(max(300, int(interval * 1000)))
+        self._sync_auto_button()
+        self._schedule_save()
+        if self._auto_enabled:
+            self._auto_timer.start()
+            self._auto_ui_timer.start()
+            self._tick_auto_countdown()
+        else:
+            self._auto_timer.stop()
+            self._auto_ui_timer.stop()
+            self.auto_btn.setText("Авто")
+            if not self._busy:
+                self._set_status("Авто-режим выключен", "idle", animate=True)
+
+    def _tick_auto_countdown(self) -> None:
+        if not self._auto_enabled or self._closing:
+            self.auto_btn.setText("Авто")
+            return
+        if self._busy:
+            self.auto_btn.setText("Авто …")
+            return
+        now = time.monotonic()
+        mode = str(self.cfg.get("auto_mode", "on_change"))
+        rem_cd = max(0.0, self._cooldown_until - now)
+        rem_next = max(rem_cd, self._next_auto_at - now)
+        secs_btn = max(0, int(math.ceil(rem_next)))
+        self.auto_btn.setText(f"Авто {secs_btn}с" if secs_btn > 0 else "Авто ●")
+        if mode == "timer":
+            self._set_status(f"Авто-таймер · скрин через {rem_next:.1f}с", "done", animate=False)
+        elif rem_cd > 0.05:
+            self._set_status(f"Авто · пауза после ответа {rem_cd:.1f}с", "done", animate=False)
+        elif self._pending_sig is not None:
+            self._set_status("Авто · новое задание, фиксирую…", "done", animate=False)
+        else:
+            self._set_status(f"Авто · проверка через {rem_next:.1f}с", "done", animate=False)
+
+    def _tick_auto(self) -> None:
+        if (
+            self._closing
+            or not self.isVisible()
+            or not self._auto_enabled
+            or self._busy
+            or self._auto_probe_busy
+            or self._settings_dlg is not None
+        ):
+            return
+        now = time.monotonic()
+        if now < self._cooldown_until or not is_configured(self.cfg):
+            return
+        interval = max(0.5, float(self.cfg.get("auto_interval", 1.2)))
+        self._next_auto_at = now + interval
+        self._auto_probe_busy = True
+        scope = self.cfg.get("capture_scope", "active_window")
+        threading.Thread(target=self._auto_probe_worker, args=(scope,), name="v3-auto", daemon=True).start()
+
+    def _auto_probe_worker(self, scope: str) -> None:
+        try:
+            img, bounds = grab_screen_scoped(scope=scope)
+            sig = make_signature(img)
+            if not self._closing:
+                self._bridge.auto_probe.emit(sig, img, bounds)
+        except Exception:
+            if not self._closing:
+                self._bridge.auto_probe.emit(None, None, None)
+        finally:
+            close_thread_mss()
+
+    def _on_auto_probe(self, sig: Any, img: Any, bounds: Any) -> None:
+        self._auto_probe_busy = False
+        if not self.isVisible() or not self._auto_enabled or self._busy or sig is None or img is None:
+            return
+        if str(self.cfg.get("auto_mode", "on_change")) == "timer":
+            self._pending_sig = None
+            self._trigger_solve(region_bounds=None, mode_override=None, pre_image=img, pre_bounds=bounds, pre_sig=sig)
+            return
+        if self._last_solved_sig is None:
+            self._trigger_solve(region_bounds=None, mode_override=None, pre_image=img, pre_bounds=bounds, pre_sig=sig)
+            return
+        if signature_diff(sig, self._last_solved_sig) < float(self.cfg.get("auto_diff_threshold", 3.2)):
+            self._pending_sig = None
+            return
+        if self._pending_sig is not None and signature_diff(sig, self._pending_sig) <= float(
+            self.cfg.get("auto_stable_threshold", 0.8)
+        ):
+            self._pending_sig = None
+            self._trigger_solve(region_bounds=None, mode_override=None, pre_image=img, pre_bounds=bounds, pre_sig=sig)
+            return
+        self._pending_sig = sig
+
+    # ================================================================== History / Copy / Clear
+
+    def _history_preview(self, text: str) -> str:
+        for ln in text.splitlines():
+            s = ln.strip().strip("*#`—- ").strip()
+            if not s or s.lower().startswith(("ответы", "пояснения", "answers")):
+                continue
+            return (s[:44] + "…") if len(s) > 45 else s
+        return text.strip()[:44] or "Ответ"
+
+    def _sync_history_button(self) -> None:
+        n = len(self._history)
+        self.history_btn.setText(f"История ({n}) ▾" if n > 0 else "История ▾")
+        self.history_btn.setEnabled(n > 0)
+
+    def _push_history(self, text: str) -> None:
+        if not text:
+            return
+        if not self._history or self._history[-1]["text"] != text:
+            self._history.append(
+                {
+                    "text": text,
+                    "time": dt.datetime.now().strftime("%H:%M:%S"),
+                    "mode": str(self._current_mode or "fast").upper(),
+                    "preview": self._history_preview(text),
+                }
+            )
+            if len(self._history) > 25:
+                self._history = self._history[-25:]
+        self._history_idx = len(self._history) - 1
+        self._sync_history_button()
+
+    def _open_history_menu(self) -> None:
+        if self._busy or not self._history:
+            return
+        p = theme.get_palette(self._theme_name)
+        menu = QtWidgets.QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background:{p.bg_base}; color:{p.text_primary}; border:1px solid {p.border_strong}; padding:4px; "
+            f"font-family:{theme.FONT_UI}; font-size:12px; }}"
+            f"QMenu::item {{ padding:6px 12px; border-radius:1px; }}"
+            f"QMenu::item:selected {{ background:{p.accent}; color:{p.accent_fg}; }}"
+            f"QMenu::separator {{ height:1px; background:{p.border}; margin:4px 6px; }}"
+        )
+        # Самые свежие ответы сверху
+        for idx in range(len(self._history) - 1, -1, -1):
+            item = self._history[idx]
+            mark = "✓ " if idx == self._history_idx else "   "
+            label = f"{mark}{item['time']} · {item['mode']} · {item['preview']}"
+            act = menu.addAction(label)
+            act.triggered.connect(lambda _c=False, i=idx: self._select_history_index(i))
+        menu.addSeparator()
+        clear_act = menu.addAction("✕ Очистить историю")
+        clear_act.triggered.connect(self._clear_history)
+        apply_capture_stealth(menu, bool(self.cfg["ui"].get("exclude_from_capture", True)))
+        pos = self.history_btn.mapToGlobal(QtCore.QPoint(0, self.history_btn.height() + 2))
+        menu.exec(pos)
+
+    def _select_history_index(self, idx: int) -> None:
+        if self._busy or not (0 <= idx < len(self._history)):
+            return
+        self._history_idx = idx
+        self._show_history_item()
+
+    def _clear_history(self) -> None:
+        self._history.clear()
+        self._history_idx = -1
+        self._sync_history_button()
+        if not self._busy:
+            self._set_status("История очищена", "idle", animate=True)
+
+    def _history_prev(self) -> None:
+        if self._busy or self._history_idx <= 0:
+            return
+        self._history_idx -= 1
+        self._show_history_item()
+
+    def _history_next(self) -> None:
+        if self._busy or self._history_idx < 0 or self._history_idx >= len(self._history) - 1:
+            return
+        self._history_idx += 1
+        self._show_history_item()
+
+    def _show_history_item(self) -> None:
+        item = self._history[self._history_idx]
+        text = item["text"]
+        self._last_error = None
+        self._last_answer = text
+        self._last_rendered_clean = text
+        self._start_answer_decode(text, duration=0.78)
+        self.chips_row.show()
+        self._set_status(
+            f"История {self._history_idx + 1}/{len(self._history)} · {item['time']} ({item['mode']})",
+            "idle",
+            animate=True,
+        )
+
+    def copy_answer(self) -> None:
+        text = strip_service_blocks(self._last_answer or self._raw_answer)
+        if not text:
+            return
+        QtWidgets.QApplication.clipboard().setText(text)
+        if not self._busy:
+            self._set_status("Ответ скопирован в буфер", "done", animate=True)
+
+    def clear_answer(self) -> None:
+        self._cancel_active()
+        self._raw_answer = ""
+        self._last_answer = ""
+        self._last_rendered_clean = ""
+        self._last_error = None
+        self._last_elapsed = 0.0
+        self._last_jpeg = None
+        self._last_raw_image = None
+        self._last_bounds = None
+        self.telemetry.set_state(elapsed=0.0, active=False, phase=0.5)
+        self.chips_row.hide()
+        self._anchors.clear()
+        self._render_idle()
+
+    # ================================================================== Visibility / Settings / Hotkeys
+
+    def toggle_collapse(self) -> None:
+        self._collapsed = not self._collapsed
+        self._apply_collapsed_state()
+        if self.isVisible():
+            self.play_entrance_animation(
+                mode="materialize",
+                scramble_answer=(not self._collapsed and bool(self._last_answer)),
+                duration=0.56 if self._collapsed else 0.88,
+            )
+
+    def hide_to_tray(self) -> None:
+        self._auto_timer.stop()
+        self._auto_ui_timer.stop()
+        self._anchors.set_visible(False)
+        self.hide()
+        self._sync_click_timer()
+
+    def toggle_visible(self) -> None:
+        if self.isVisible():
+            self.hide_to_tray()
+        else:
+            self.show()
+            self._anchors.set_visible(True)
+            if self._auto_enabled and not self._auto_timer.isActive():
+                self._auto_timer.start()
+                self._auto_ui_timer.start()
+            self._sync_click_timer()
+
+    def open_settings(self) -> None:
+        if self._settings_dlg is not None:
+            self._settings_dlg.raise_()
+            return
+        self._anchors.set_visible(False)
+        if self._hotkey_thread is not None:
+            self._hotkey_thread.set_paused(True)
+        dlg = SettingsDialog(self.cfg, self._license_info, parent=self)
+        dlg.settings_saved.connect(self._on_settings_saved)
+        self._settings_dlg = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._settings_dlg = None
+            if self._hotkey_thread is not None:
+                self._hotkey_thread.set_paused(False)
+            if self.isVisible():
+                self._anchors.set_visible(True)
+
+    def _on_settings_saved(self, new_cfg: dict[str, Any], lic: Any) -> None:
+        old_hk = copy.deepcopy(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
+        self.cfg = new_cfg
+        save_config(self.cfg)
+        if isinstance(lic, dict):
+            self._on_profile_loaded(lic)
+        self._apply_opacity()
+        self.apply_theme(self.cfg["ui"].get("theme", "dark"), save=False)
+        self._anchors.set_enabled(bool(self.cfg.get("anchors_enabled", True)))
+        exclude = bool(self.cfg["ui"].get("exclude_from_capture", True))
+        self._anchors.set_exclude_from_capture(exclude)
+        self._snip.set_exclude_capture(exclude)
+        apply_capture_stealth(self, exclude)
+        self._auto_timer.setInterval(max(300, int(float(self.cfg.get("auto_interval", 1.2)) * 1000)))
+        if self.cfg.get("hotkeys") != old_hk:
+            self._restart_hotkeys()
+            self._sync_hotkey_labels()
+        warmup_connection(self.cfg)
+
+    def _on_profile_loaded(self, lic: dict) -> None:
+        self._license_info = lic
+        if self.cfg.get("connection_mode") == "direct" and lic.get("allow_byok"):
+            self.plan_pill.setText("BYOK · Свой API")
+        else:
+            ultra = int(lic.get("ultra_credits_left", 0))
+            self.plan_pill.setText(
+                f"{lic.get('credits_left', 0)} · P{lic.get('pro_credits_left', 0)} · U{ultra}"
+                if ultra > 0
+                else f"{lic.get('credits_left', 0)} · Pro {lic.get('pro_credits_left', 0)}"
+            )
+        self.plan_pill.show()
+
+    def _restart_hotkeys(self) -> None:
+        if self._hotkey_thread is not None:
+            self._hotkey_thread.stop()
+            self._hotkey_thread = None
+        bindings, _errs = build_bindings(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
+        if bindings:
+            self._hotkey_thread = HotkeyThread(bindings, lambda act: self._bridge.hotkey.emit(act))
+            self._hotkey_thread.start()
+            self._hotkey_thread.ready.wait(1.5)
+
+    def _on_hotkey(self, action: str) -> None:
+        if self._closing or self._settings_dlg is not None:
+            return
+        if action == "solve":
+            self.solve_now()
+        elif action == "snip":
+            self.start_snip()
+        elif action == "auto":
+            self.toggle_auto()
+        elif action == "collapse":
+            self.toggle_collapse()
+        elif action == "click_through":
+            self.toggle_click_through()
+        elif action == "toggle":
+            self.toggle_visible()
+        elif action == "clear":
+            self.clear_answer()
+        elif action == "quit":
+            self.quit_app()
+
+    # ================================================================== Lifecycle
+
+    def _schedule_save(self) -> None:
+        if not self._closing:
+            self._save_timer.start()
+
+    def _save_now(self) -> None:
+        try:
+            save_config(self.cfg)
+        except Exception:
+            log.exception("Не удалось сохранить конфиг")
+
+    def start_background(self) -> None:
+        self._restart_hotkeys()
+        self._anchor_timer.start(150)
+        if self._auto_enabled:
+            self._auto_timer.start()
+        if is_configured(self.cfg):
+            warmup_connection(self.cfg)
+            if self.cfg.get("license_key") and self.cfg.get("server_url"):
+                threading.Thread(target=self._refresh_profile_bg, name="v3-profile", daemon=True).start()
+
+    def _refresh_profile_bg(self) -> None:
+        try:
+            lic = fetch_profile(self.cfg["server_url"], self.cfg["license_key"])
+            if lic and not self._closing:
+                self._bridge.profile_loaded.emit(lic)
+        except Exception:
+            pass
+
+    def quit_app(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._cancel_active()
+        self.finish_entrance_animation()
+        self._anim_timer.stop()
+        self._anchor_timer.stop()
+        self._auto_timer.stop()
+        self._click_timer.stop()
+        self._save_now()
+        try:
+            self._anchor_req_q.put_nowait(None)
+        except queue.Full:
+            pass
+        self._anchors.clear()
+        if self._hotkey_thread is not None:
+            self._hotkey_thread.stop()
+        if self._tray is not None:
+            self._tray.hide()
+        QtWidgets.QApplication.quit()

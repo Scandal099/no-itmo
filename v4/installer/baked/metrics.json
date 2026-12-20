@@ -1,0 +1,65 @@
+{
+  "woman_recline": {
+    "w": 363,
+    "h": 204,
+    "muzzle_x": 0.8398,
+    "muzzle_y": 0.1934,
+    "baked_w": 224,
+    "baked_h": 126
+  },
+  "ak_stencil": {
+    "w": 601,
+    "h": 184,
+    "muzzle_x": 0.9917,
+    "muzzle_y": 0.2484,
+    "breech_x": 0.48,
+    "breech_y": 0.24,
+    "baked_w": 256,
+    "baked_h": 78
+  },
+  "woman_kneel": {
+    "w": 668,
+    "h": 804,
+    "muzzle_x": 1.0,
+    "muzzle_y": 0.162,
+    "baked_w": 209,
+    "baked_h": 252
+  },
+  "bullet_rifle": {
+    "w": 228,
+    "h": 99,
+    "baked_w": 34,
+    "baked_h": 7
+  },
+  "bullet_pistol": {
+    "w": 178,
+    "h": 152,
+    "angle_deg": 24.81,
+    "baked_w": 17,
+    "baked_h": 6
+  },
+  "stars_noir": {
+    "baked_w": 47,
+    "baked_h": 288
+  },
+  "stars_zine": {
+    "baked_w": 47,
+    "baked_h": 288
+  },
+  "ak_scribble": {
+    "baked_w": 248,
+    "baked_h": 92
+  },
+  "parental_stamp": {
+    "baked_w": 120,
+    "baked_h": 76
+  },
+  "kitten": {
+    "baked_w": 39,
+    "baked_h": 78
+  },
+  "hamster": {
+    "baked_w": 58,
+    "baked_h": 68
+  }
+}

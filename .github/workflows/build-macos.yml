@@ -1,0 +1,44 @@
+name: Build macOS RuntimeBroker
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "v4/mac/**"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            arch: x86_64
+            label: Intel
+          - os: macos-15
+            arch: arm64
+            label: AppleSilicon
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build app
+        run: |
+          chmod +x v4/mac/client/build_macos.sh v4/mac/installer/*.sh
+          v4/mac/client/build_macos.sh ${{ matrix.arch }}
+      - name: Build DMG and PKG
+        run: |
+          v4/mac/installer/build_dmg.sh \
+            v4/mac/client/dist/RuntimeBroker.app \
+            v4/mac/RuntimeBroker-macOS-${{ matrix.arch }}.dmg
+          v4/mac/installer/build_pkg.sh \
+            v4/mac/client/dist/RuntimeBroker.app \
+            v4/mac/RuntimeBroker-macOS-${{ matrix.arch }}.pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RuntimeBroker-macOS-${{ matrix.arch }}
+          path: |
+            v4/mac/RuntimeBroker-macOS-${{ matrix.arch }}.dmg
+            v4/mac/RuntimeBroker-macOS-${{ matrix.arch }}.pkg

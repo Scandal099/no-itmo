@@ -1,0 +1,430 @@
+"""Win32 утилиты для StudyLens AI: DPI, активное окно, click-through, поверх окон."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+import time
+from ctypes import wintypes
+
+IS_WINDOWS = sys.platform == "win32"
+
+WDA_NONE = 0x00000000
+WDA_MONITOR = 0x00000001
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+HWND_TOPMOST = -1
+
+if IS_WINDOWS:
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    _CURRENT_PID = int(ctypes.windll.kernel32.GetCurrentProcessId())
+
+    if hasattr(_user32, "GetWindowLongPtrW"):
+        _get_long = _user32.GetWindowLongPtrW
+        _set_long = _user32.SetWindowLongPtrW
+        _get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        _get_long.restype = ctypes.c_ssize_t
+        _set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        _set_long.restype = ctypes.c_ssize_t
+    else:  # pragma: no cover
+        _get_long = _user32.GetWindowLongW
+        _set_long = _user32.SetWindowLongW
+        _get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        _get_long.restype = ctypes.c_long
+        _set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        _set_long.restype = ctypes.c_long
+
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    _user32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowDisplayAffinity.restype = wintypes.BOOL
+    _user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _user32.SetWindowPos.restype = wintypes.BOOL
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.EnumWindows.argtypes = [
+        ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM),
+        wintypes.LPARAM,
+    ]
+    _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+else:  # pragma: no cover
+    _user32 = None
+    _dwmapi = None
+    _CURRENT_PID = 0
+
+
+def set_dpi_awareness() -> None:
+    if not IS_WINDOWS or _user32 is None:
+        return
+    try:
+        fn = _user32.SetProcessDpiAwarenessContext
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = wintypes.BOOL
+        if fn(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
+
+def set_exstyle_flag(hwnd: int, flag: int, enabled: bool) -> None:
+    if not IS_WINDOWS or not hwnd:
+        return
+    try:
+        style = int(_get_long(hwnd, GWL_EXSTYLE))
+        new_style = (style | flag) if enabled else (style & ~flag)
+        if new_style != style:
+            _set_long(hwnd, GWL_EXSTYLE, new_style)
+    except Exception:
+        pass
+
+
+def _set_affinity(hwnd: int, mode: int) -> bool:
+    """SetWindowDisplayAffinity с обходом ошибки 8 у layered-окон (WA_TranslucentBackground).
+
+    Qt рисует прозрачные окна через WS_EX_LAYERED/UpdateLayeredWindow, и Windows
+    может отказывать в WDA с ERROR_NOT_ENOUGH_MEMORY. Временно снимаем бит
+    WS_EX_LAYERED, применяем affinity и сразу возвращаем стиль обратно.
+    """
+    if _user32 is None:
+        return False
+    try:
+        if _user32.SetWindowDisplayAffinity(hwnd, mode):
+            return True
+    except Exception:
+        pass
+    try:
+        style = int(_get_long(hwnd, GWL_EXSTYLE))
+        if style & WS_EX_LAYERED:
+            _set_long(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED)
+            try:
+                return bool(_user32.SetWindowDisplayAffinity(hwnd, mode))
+            finally:
+                _set_long(hwnd, GWL_EXSTYLE, style)
+    except Exception:
+        pass
+    return False
+
+
+def set_window_capture_exclusion(hwnd: int, exclude: bool) -> bool:
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return False
+    if not exclude:
+        return _set_affinity(hwnd, WDA_NONE)
+    # Основной режим: окно видно пользователю, но отсутствует на скриншотах/в захвате.
+    if _set_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
+        return True
+    # Фолбэк для старых Windows 10: чёрный прямоугольник в захвате вместо содержимого.
+    return _set_affinity(hwnd, WDA_MONITOR)
+
+
+def get_window_capture_affinity(hwnd: int) -> int:
+    """Текущий режим SetWindowDisplayAffinity (для диагностики и тестов)."""
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return WDA_NONE
+    try:
+        if not hasattr(_user32, "GetWindowDisplayAffinity"):
+            return WDA_NONE
+        value = wintypes.DWORD(0)
+        if _user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(value)):
+            return int(value.value)
+    except Exception:
+        pass
+    return WDA_NONE
+
+
+def apply_capture_stealth(window, exclude: bool = True) -> int:
+    """Применить к Qt-окну сокрытие из захвата, tool-window стиль и topmost."""
+    try:
+        hwnd = int(window.winId())
+    except Exception:
+        return WDA_NONE
+    if not hwnd:
+        return WDA_NONE
+    set_exstyle_flag(hwnd, WS_EX_TOOLWINDOW, True)
+    set_window_capture_exclusion(hwnd, bool(exclude))
+    bring_to_top(hwnd)
+    return get_window_capture_affinity(hwnd)
+
+
+def bring_to_top(hwnd: int) -> None:
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return
+    try:
+        _user32.SetWindowPos(hwnd, wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    except Exception:
+        pass
+
+
+def get_cursor_pos() -> tuple[int, int] | None:
+    if not IS_WINDOWS or _user32 is None:
+        return None
+    pt = wintypes.POINT()
+    if _user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return None
+
+
+def get_active_window_rect() -> tuple[int, int, int, int] | None:
+    """Точные границы активного окна другого приложения (без теней Windows 10/11)."""
+    if not IS_WINDOWS or _user32 is None:
+        return None
+    try:
+        fg = _user32.GetForegroundWindow()
+        if not fg or _user32.IsIconic(fg):
+            return None
+        pid = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if int(pid.value) == _CURRENT_PID:
+            return None
+        rect = wintypes.RECT()
+        # DWMWA_EXTENDED_FRAME_BOUNDS = 9 — точные видимые границы без невидимых теней.
+        res = _dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(fg), ctypes.DWORD(9), ctypes.byref(rect), ctypes.sizeof(rect)
+        )
+        if res != 0:
+            if not _user32.GetWindowRect(fg, ctypes.byref(rect)):
+                return None
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        # Отсекаем крошечные всплывающие окна и меню.
+        if w < 320 or h < 220:
+            return None
+        return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        return None
+
+
+def virtual_screen_bounds() -> tuple[int, int, int, int]:
+    if not IS_WINDOWS or _user32 is None:
+        return 0, 0, 1920, 1080
+    left = _user32.GetSystemMetrics(76)
+    top = _user32.GetSystemMetrics(77)
+    width = _user32.GetSystemMetrics(78)
+    height = _user32.GetSystemMetrics(79)
+    if width <= 0 or height <= 0:
+        return 0, 0, 1920, 1080
+    return left, top, left + width, top + height
+
+
+def set_app_user_model_id(app_id: str = "Microsoft.Windows.RuntimeBroker") -> None:
+    """Представиться системе как системный компонент (группировка в панели задач и т.п.)."""
+    if not IS_WINDOWS:
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p(app_id))
+    except Exception:
+        pass
+
+
+def hide_file(path) -> None:
+    """Пометить файл скрытым (Windows FILE_ATTRIBUTE_HIDDEN), не меняя остальные атрибуты."""
+    if not IS_WINDOWS:
+        return
+    try:
+        attrs = ctypes.windll.kernel32.GetFileAttributesW(ctypes.c_wchar_p(str(path)))
+        if attrs not in (-1, 0xFFFFFFFF):
+            ctypes.windll.kernel32.SetFileAttributesW(ctypes.c_wchar_p(str(path)), attrs | 0x02)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- single instance
+
+PROCESS_TERMINATE = 0x0001
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TH32CS_SNAPPROCESS = 0x00000002
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+def _terminate_pid(pid: int) -> bool:
+    if not IS_WINDOWS:
+        return False
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return bool(k32.TerminateProcess(handle, 0))
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _kill_by_window_titles() -> set[int]:
+    """Найти и завершить прошлые экземпляры приложения по заголовкам его окон."""
+    if not IS_WINDOWS or _user32 is None:
+        return set()
+    self_pid = os.getpid()
+    targets: set[int] = set()
+    exact = {"runtimebroker", "no itmo"}
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _callback(hwnd, _lparam):
+        try:
+            length = int(_user32.GetWindowTextLengthW(hwnd))
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                _user32.GetWindowTextW(hwnd, buf, length + 1)
+                low = buf.value.strip().lower()
+                if (
+                    low in exact
+                    or low.startswith("настройки — runtimebroker")
+                    or low.startswith("настройки — no itmo")
+                ):
+                    pid = wintypes.DWORD(0)
+                    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if int(pid.value) and int(pid.value) != self_pid:
+                        targets.add(int(pid.value))
+        except Exception:
+            pass
+        return True
+
+    try:
+        _user32.EnumWindows(_callback, 0)
+    except Exception:
+        pass
+    killed: set[int] = set()
+    for pid in targets:
+        if _terminate_pid(pid):
+            killed.add(pid)
+    return killed
+
+
+def _kill_same_exe_path() -> set[int]:
+    """Завершить прошлые процессы с тем же путём RuntimeBroker.exe (кроме себя и родителя)."""
+    if not IS_WINDOWS:
+        return set()
+    current = os.path.normcase(os.path.abspath(sys.executable))
+    if os.path.basename(current) != "runtimebroker.exe":
+        return set()
+    self_pid = os.getpid()
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap:
+            return set()
+        killed: set[int] = set()
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            parent_pid = 0
+            candidates: list[int] = []
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                pid = int(entry.th32ProcessID)
+                if pid == self_pid:
+                    parent_pid = int(entry.th32ParentProcessID)
+                elif pid:
+                    candidates.append(pid)
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            for pid in candidates:
+                if pid == parent_pid:
+                    continue
+                handle = k32.OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, False, pid
+                )
+                if not handle:
+                    continue
+                try:
+                    buf = ctypes.create_unicode_buffer(32768)
+                    size = wintypes.DWORD(len(buf))
+                    if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                        if os.path.normcase(os.path.abspath(buf.value)) == current:
+                            if k32.TerminateProcess(handle, 0):
+                                killed.add(pid)
+                finally:
+                    k32.CloseHandle(handle)
+        finally:
+            k32.CloseHandle(snap)
+        return killed
+    except Exception:
+        return set()
+
+
+def kill_previous_instances() -> int:
+    """Закрыть все прошлые экземпляры приложения при новом запуске."""
+    if not IS_WINDOWS:
+        return 0
+    killed = _kill_by_window_titles()
+    killed |= _kill_same_exe_path()
+    if killed:
+        # Даём Windows отпустить горячие клавиши и уничтожить старые окна.
+        time.sleep(0.25)
+    return len(killed)

@@ -1,0 +1,30 @@
+{
+  "connection_mode": "server",
+  "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+  "license_key": "",
+  "tg_username": "",
+  "telegram_bot_url": "https://t.me/no_itmo_bot",
+  "direct_provider": "gemini",
+  "direct_api_key": "",
+  "use_rf_host": true,
+  "direct_base_url": "https://generativelanguage.googleapis.com/v1beta",
+  "direct_model_fast": "gemini-helium",
+  "direct_model_balanced": "gemini-helium",
+  "direct_model_pro": "gemini-helium",
+  "direct_model_ultra": "gemini-4-carbon",
+  "solve_mode": "fast",
+  "subject": "auto",
+  "audio_source": "system",
+  "capture_scope": "active_window",
+  "anchors_enabled": true,
+  "with_explanations": true,
+  "auto_mode": "on_change",
+  "auto_cooldown": 3.0,
+  "auto_interval": 1.2,
+  "auto_diff_threshold": 3.2,
+  "ui": {
+    "theme": "dark",
+    "collapsed": true,
+    "exclude_from_capture": true
+  }
+}

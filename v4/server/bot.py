@@ -1,0 +1,1167 @@
+"""Пользовательский Telegram-бот NO ITMO (@no_itmo_bot): только функции для пользователей (шоп, ЛК, вход, промокоды, поддержка)."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import html
+import io
+import logging
+import os
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LabeledPrice,
+    MenuButtonWebApp,
+    Message,
+    PreCheckoutQuery,
+    WebAppInfo,
+)
+
+from .admin_bot import notify_admin_ticket
+from .db import PACK_PLAN_CODES, PLANS, SUBSCRIPTION_PLAN_CODES, Database, apply_discount_to_plan
+from .legal import get_support_config
+from .payments import PaymentGateways
+from .router import LLMRouter
+from .treasury import TreasuryEngine
+
+GEMINI_FREE_GUIDE_HTML = (
+    "<b>🌐 РФ-хост API без VPN + бесплатный Google Gemini API</b>\n\n"
+    "С тарифом <b>«Свой API · Навсегда»</b> вы получаете наш личный <b>РФ-хост API</b> — "
+    "запросы с вашего ключа идут через наш сервер, поэтому <b>VPN во время работы больше НЕ нужен!</b>\n\n"
+    "1️⃣ <b>Только один раз на 30 сек</b> включите VPN с поддерживаемой локацией и перейдите на <b>aistudio.google.com/apikey</b>:\n"
+    "• ✅ <b>Подходят:</b> США, Канада, Сингапур, Казахстан, Турция.\n"
+    "• ❌ <b>НЕ подходят:</b> Евросоюз (ЕС/ЕЭЗ), Великобритания, Швейцария (там Google ограничивает Free Tier), а также РФ, Беларусь, Китай, Гонконг и др. неподдерживаемые страны.\n"
+    "• ⚠️ <b>Регион и возраст Google-аккаунта:</b> нужен поддерживаемый регион (не РФ и не ЕС) и возраст 18+. Если на текущем аккаунте не даёт создать бесплатный ключ — создайте чистый Google-аккаунт под VPN США/Казахстана.\n"
+    "2️⃣ Нажмите <b>Create API key</b> → скопируйте ключ (<code>AIza...</code> или <code>AQ...</code>) и <b>выключите VPN навсегда</b>.\n"
+    "3️⃣ Откройте <b>NO ITMO</b> → войдите через Telegram (<code>@username</code> + подтверждение в боте).\n"
+    "4️⃣ Откройте ⚙ <b>Настройки</b> → <b>«Свой API»</b> → оставьте включённой галочку <b>«Через наш РФ-хост (без VPN)»</b> → вставьте ключ Google.\n\n"
+    "⚡ <b>3 режима (настраиваются автоматически):</b>\n"
+    "• <b>Fast:</b> <code>gemini-helium</code> (thinking=LOW) — <b>бесплатно на Free Tier Google (0 ₽)</b>, 3–5с.\n"
+    "• <b>Pro:</b> <code>gemini-helium</code> (thinking=HIGH) — <b>бесплатно на Free Tier Google (0 ₽)</b>, глубокое мышление.\n"
+    "• <b>Ultra:</b> <code>gemini-4-carbon</code> — старший флагман (<b>только с платным ключом</b> Google Billing или OpenRouter, не входит в Free Tier).\n\n"
+    "💡 <b>Важно:</b>\n"
+    "• Ваш ключ нигде не хранится на сервере — наш РФ-хост только прокидывает трафик без блокировок.\n"
+    "• На бесплатном тире Google (Free Tier) Fast и Pro стоят <b>0 ₽ за запросы</b> (карта не нужна; есть дневные/минутные лимиты Google). Также доступен РФ-хост для OpenRouter/OpenAI — см. блок «РФ-хост API» в ЛК Mini App."
+)
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+log = logging.getLogger("v4.bot")
+
+
+def _fmt_date(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
+
+
+def _main_menu(
+    has_trial: bool,
+    has_byok: bool = False,
+    webapp_url: str = "",
+    *,
+    terms_url: str = "",
+    privacy_url: str = "",
+) -> InlineKeyboardMarkup:
+    """Компактное главное меню бота: App · Шоп / ЛК · Поддержка / Скачать · Документы."""
+    sup = get_support_config()
+    t_url = terms_url or sup["terms_url"]
+    p_url = privacy_url or sup["privacy_url"]
+    rows = []
+    if webapp_url.startswith("https://"):
+        rows.append([InlineKeyboardButton(text="⚡ Открыть NO ITMO App", web_app=WebAppInfo(url=webapp_url))])
+    rows.append(
+        [
+            InlineKeyboardButton(text="🛒 Шоп", callback_data="shop_menu"),
+            InlineKeyboardButton(text="👤 ЛК", callback_data="cabinet_menu"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🎫 Поддержка", callback_data="support"),
+            InlineKeyboardButton(text="📥 Скачать", callback_data="download_app"),
+        ]
+    )
+    if t_url.startswith("https://") and p_url.startswith("https://"):
+        rows.append(
+            [
+                InlineKeyboardButton(text="📄 Соглашение", url=t_url),
+                InlineKeyboardButton(text="🔒 Конфиденциальность", url=p_url),
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _cat_keyboard(codes: tuple[str, ...], discount: dict | None = None) -> InlineKeyboardMarkup:
+    rows = []
+    for code in codes:
+        p = PLANS[code]
+        eff = apply_discount_to_plan(code, p, discount)
+        tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{p['title']} — {eff['price_rub']} ₽{tag} (${eff['price_usdt']:g} / {eff['price_stars']}⭐)",
+                    callback_data=f"plan:{code}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo:enter")])
+    rows.append([InlineKeyboardButton(text="← В Шоп", callback_data="shop_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _plan_spec_lines(code: str, discount: dict | None = None) -> list[str]:
+    p = PLANS[code]
+    eff = apply_discount_to_plan(code, p, discount)
+    ultra_c = int(p.get("ultra_credits", 0))
+    total = int(p["credits"]) + int(p["pro_credits"]) + ultra_c
+    if eff["discount_pct"] > 0:
+        price_str = (
+            f"<s>{eff['orig_price_rub']} ₽</s> → <b>{eff['price_rub']} ₽</b> "
+            f"(<b>-{eff['discount_pct']}%</b> по <code>{html.escape(eff['discount_code'])}</code> · "
+            f"${eff['price_usdt']:g} / {eff['price_stars']}⭐)"
+        )
+    else:
+        price_str = f"<b>{eff['price_rub']} ₽</b> (${eff['price_usdt']:g} / {eff['price_stars']}⭐)"
+    lines = [f"<b>{p['title']}</b> — {price_str}"]
+    if code == "byok":
+        lines.extend(
+            [
+                "• <b>Навсегда</b> открывает режим «Свой API» + <b>наш РФ-хост API без VPN</b> (до 2 ПК)",
+                "• Подключайте свой бесплатный ключ <b>Google Gemini</b> (0 ₽ за запросы) или OpenRouter/OpenAI — <b>работает в РФ без VPN</b>",
+                "• В комплекте вкладка «Хост API» с адресами прокси и пошаговым гайдом",
+                f"• Бонус: +{p['credits']} Fast и +{p['pro_credits']} Pro запросов через наш сервер",
+            ]
+        )
+    elif code == "pack_ultra":
+        lines.extend(
+            [
+                f"• <b>+{ultra_c} Ultra-разборов</b> на флагмане <b>Gemini 4 Carbon</b>",
+                f"• Срок: {p['days']} дн. (суммируется с вашим текущим ключом)",
+            ]
+        )
+    else:
+        ultra_part = f" + {ultra_c} Ultra (Carbon)" if ultra_c > 0 else ""
+        lines.extend(
+            [
+                f"• Всего решений: <b>{total}</b> ({p['credits']} Fast Helium + {p['pro_credits']} Pro Helium HIGH{ultra_part})",
+                f"• Срок: <b>{p['days']} дн.</b> · до {p['max_devices']} ПК",
+            ]
+        )
+        if p.get("is_pack"):
+            lines.append("• Пакет добавляется прямо на ваш действующий ключ — менять ключ в программе не нужно.")
+    return lines
+
+
+async def run_bot(
+    db: Database | None = None,
+    router: LLMRouter | None = None,
+    *,
+    handle_signals: bool = True,
+) -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("Не задан TELEGRAM_BOT_TOKEN в .env")
+
+    owns_db = db is None
+    owns_router = router is None
+    db = db or Database(os.getenv("DB_PATH", "./data/studylens.db"))
+    router = router or LLMRouter()
+    gateways = PaymentGateways.from_env()
+    crypto = gateways.cryptobot
+    treasury = TreasuryEngine(db, gateways, router)
+    download_url = os.getenv("CLIENT_DOWNLOAD_URL", "").strip()
+    download_url_win_env = os.getenv("CLIENT_DOWNLOAD_URL_WIN", "").strip() or download_url
+    download_url_mac_env = os.getenv("CLIENT_DOWNLOAD_URL_MAC", "").strip()
+    win_file_env = os.getenv("CLIENT_WIN_FILE_ID", "").strip()
+    mac_file_env = os.getenv("CLIENT_MAC_FILE_ID", "").strip()
+    api_url = os.getenv("PUBLIC_API_URL", "").strip().rstrip("/")
+    webapp_url = os.getenv("WEBAPP_URL", "").strip() or (f"{api_url}/app" if api_url.startswith("https://") else "")
+    sup_cfg = get_support_config()
+    terms_url = f"{api_url}/terms" if api_url.startswith("https://") else sup_cfg["terms_url"]
+    privacy_url = f"{api_url}/privacy" if api_url.startswith("https://") else sup_cfg["privacy_url"]
+    tariffs_url = f"{api_url}/tariffs" if api_url.startswith("https://") else sup_cfg["tariffs_url"]
+    awaiting_ticket_users: set[int] = set()
+    awaiting_promo_users: set[int] = set()
+
+    def _download_target(os_key: str) -> tuple[str, str]:
+        """Возвращает (file_id, url) для 'win' или 'mac' (приоритет: БД /set_win,/set_mac -> env)."""
+        if os_key == "win":
+            fid = db.get_setting("dl_win_file_id") or win_file_env
+            url = db.get_setting("dl_win_url") or download_url_win_env
+        else:
+            fid = db.get_setting("dl_mac_file_id") or mac_file_env
+            url = db.get_setting("dl_mac_url") or download_url_mac_env
+        # Не считаем общую ссылку на самого бота прямой ссылкой на файл
+        if url and ("t.me/no_itmo_bot" in url.lower() and "?start=" not in url.lower()):
+            url = ""
+        return fid.strip(), url.strip()
+
+    def _download_os_keyboard() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🪟 Windows (10 / 11 · .exe)", callback_data="dl:win")],
+                [InlineKeyboardButton(text="🍎 macOS (Apple Silicon / Intel)", callback_data="dl:mac")],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+
+    async def _deliver_download(uid: int, os_key: str, *, cb: CallbackQuery | None = None) -> None:
+        fid, url = _download_target(os_key)
+        is_win = os_key == "win"
+        if is_win:
+            title = "🪟 <b>NO ITMO v4 · Windows (10 / 11)</b>"
+            steps = (
+                "1️⃣ Распакуйте архив и запустите <code>RuntimeBroker.exe</code> (установка не нужна).\n"
+                "2️⃣ Откройте ⚙ <b>Настройки</b> → введите свой <b>@username</b> → подтвердите вход в этом боте.\n"
+                "3️⃣ Жмите <b>F8</b> (решить экран) или <b>Alt+S</b> (выделить область) — окно скрыто из захвата экрана."
+            )
+            dl_btn_text = "⬇ Скачать NO ITMO v4 для Windows"
+            other_btn = InlineKeyboardButton(text="🍎 Версия для macOS", callback_data="dl:mac")
+            empty_note = (
+                "Сборка для Windows сейчас обновляется. "
+                "Если нужно прямо сейчас — напишите <b>@scandal099</b>."
+            )
+        else:
+            title = "🍎 <b>NO ITMO v4 · macOS (Apple Silicon / Intel)</b>"
+            steps = (
+                "1️⃣ Откройте скачанный образ и перетащите <b>NO ITMO</b> в папку «Программы».\n"
+                "2️⃣ При первом запуске разрешите захват экрана в <i>Системные настройки → Конфиденциальность</i>.\n"
+                "3️⃣ Войдите по своему Telegram <b>@username</b> с подтверждением в этом боте."
+            )
+            dl_btn_text = "⬇ Скачать NO ITMO v4 для macOS"
+            other_btn = InlineKeyboardButton(text="🪟 Версия для Windows", callback_data="dl:win")
+            empty_note = (
+                "Сборка для <b>macOS</b> сейчас готовится и скоро появится здесь.\n"
+                "Пока доступна полная версия для <b>Windows</b>."
+            )
+
+        if fid:
+            await _purge_old_messages(uid)
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [other_btn],
+                    [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+                ]
+            )
+            sent = await bot.send_document(
+                uid,
+                document=fid,
+                caption=f"{title}\n\n{steps}",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            db.set_bot_messages(uid, [sent.message_id])
+            return
+
+        if url.startswith(("http://", "https://")):
+            text = f"{title}\n\n{steps}"
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text=dl_btn_text, url=url)],
+                    [other_btn, InlineKeyboardButton(text="← Выбор ОС", callback_data="download_app")],
+                    [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+                ]
+            )
+        else:
+            text = f"{title}\n\n{empty_note}"
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [other_btn],
+                    [InlineKeyboardButton(text="← Выбор ОС", callback_data="download_app")],
+                    [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+                ]
+            )
+
+        if cb is not None:
+            await _edit_or_clean(cb, text, reply_markup=kb)
+        else:
+            await _send_clean(uid, text, reply_markup=kb)
+
+    bot = Bot(token=token)
+    dp = Dispatcher()
+
+    async def _delete_safe(chat_id: int, msg_id: int) -> None:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        except Exception:
+            pass
+
+    async def _purge_old_messages(uid: int, *, keep_id: int | None = None) -> None:
+        old_ids = db.get_bot_messages(uid)
+        for mid in old_ids:
+            if keep_id is not None and mid == keep_id:
+                continue
+            await _delete_safe(uid, mid)
+        db.set_bot_messages(uid, [keep_id] if keep_id else [])
+
+    async def _send_clean(
+        uid: int,
+        text: str,
+        *,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        delete_user_msg: Message | None = None,
+    ) -> Message:
+        """Удалить все прошлые сообщения бота + входящую команду и показать одно чистое сообщение."""
+        if delete_user_msg is not None:
+            await _delete_safe(uid, delete_user_msg.message_id)
+        await _purge_old_messages(uid)
+        sent = await bot.send_message(uid, text, parse_mode="HTML", reply_markup=reply_markup)
+        db.set_bot_messages(uid, [sent.message_id])
+        return sent
+
+    async def _edit_or_clean(
+        cb: CallbackQuery,
+        text: str,
+        *,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        uid = cb.from_user.id
+        if cb.message and isinstance(cb.message, Message):
+            await _purge_old_messages(uid, keep_id=cb.message.message_id)
+            try:
+                await cb.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+                db.set_bot_messages(uid, [cb.message.message_id])
+                return
+            except Exception:
+                pass
+        await _send_clean(uid, text, reply_markup=reply_markup)
+
+    def _user_has_byok(uid: int) -> bool:
+        lic = db.get_user_license(uid)
+        return bool(lic and lic.get("allow_byok") and lic.get("status") == "active" and not lic.get("expired"))
+
+    def _menu_for(uid: int, *, has_trial: bool | None = None, has_byok: bool | None = None) -> InlineKeyboardMarkup:
+        return _main_menu(
+            db.has_used_trial(uid) if has_trial is None else has_trial,
+            _user_has_byok(uid) if has_byok is None else has_byok,
+            webapp_url=webapp_url,
+            terms_url=terms_url,
+            privacy_url=privacy_url,
+        )
+
+    def _welcome_html() -> str:
+        return (
+            "<b>NO ITMO</b> — 1-bit AI-ассистент по экрану с карточками ответов возле заданий и сверкой по ГОСТам.\n\n"
+            "• Работает в РФ напрямую, без VPN\n"
+            "• Подписки <b>100 / 220 / 500</b> решений, пакеты по штукам и <b>«Свой API навсегда»</b> с гайдом бесплатного Gemini\n"
+            "• Откройте <b>NO ITMO App</b> ниже — красивый личный кабинет, ключ в 1 клик и мгновенная оплата\n\n"
+            "<i>maked by scandal099 · plategatest</i>"
+        )
+
+    def _license_card(lic: dict) -> str:
+        dl = f"\nСкачать программу: {download_url}" if download_url else ""
+        srv = f"\nСервер: <code>{api_url}</code>" if api_url else ""
+        exp_str = "Навсегда ♾" if lic.get("is_lifetime") else _fmt_date(lic["expires_at"])
+        byok_line = "\n🌐 Свой API + РФ-хост без VPN: <b>Открыт навсегда ✓</b>" if lic.get("allow_byok") else ""
+        ultra_left = int(lic.get("ultra_credits_left", 0))
+        ultra_line = f"\n🔥 Ultra (Gemini 4 Carbon): <b>{ultra_left}</b>" if ultra_left > 0 else ""
+        footer_hint = (
+            "Войдите в NO ITMO по своему Telegram @username (или по ключу выше). "
+            "РФ-хост API без VPN и гайд доступны во вкладке «Хост API» внутри NO ITMO App."
+            if lic.get("allow_byok")
+            else "Войдите в NO ITMO просто по своему Telegram @username (подтверждение придёт сюда в бота) — VPN не нужен."
+        )
+        return (
+            f"🔑 <b>Ваш ключ:</b> <code>{lic['license_key']}</code>\n"
+            f"📦 Тариф: <b>{PLANS.get(lic['plan'], {}).get('title', lic['plan'])}</b>\n"
+            f"⚡ Fast (Helium быстро): <b>{lic['credits_left']}</b>\n"
+            f"🧠 Pro (Helium глубокий): <b>{lic['pro_credits_left']}</b>"
+            f"{ultra_line}\n"
+            f"⏳ Действует до: <b>{exp_str}</b>"
+            f"{byok_line}{srv}{dl}\n\n"
+            f"{footer_hint}"
+        )
+
+    def _remember_user(u) -> int:
+        if not u:
+            return 0
+        db.upsert_tg_user(u.id, getattr(u, "username", "") or "", getattr(u, "first_name", "") or "")
+        return int(u.id)
+
+    @dp.message(Command("start"))
+    async def cmd_start(msg: Message) -> None:
+        uid = _remember_user(msg.from_user)
+        parts = (msg.text or "").split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if arg in ("dl_win", "dl_mac"):
+            await _delete_safe(uid, msg.message_id)
+            await _deliver_download(uid, "win" if arg == "dl_win" else "mac")
+            return
+        if arg == "download":
+            await _send_clean(
+                uid,
+                "📥 <b>Скачать NO ITMO v4</b>\n\nВыберите вашу операционную систему:",
+                reply_markup=_download_os_keyboard(),
+                delete_user_msg=msg,
+            )
+            return
+        if arg == "support":
+            awaiting_ticket_users.discard(uid)
+            await _show_support_hub(uid, delete_user_msg=msg)
+            return
+        if arg.startswith("login_"):
+            req_id = arg[len("login_") :].strip()
+            req_row = db.get_tg_auth_request(req_id)
+            if req_row and req_row["status"] == "pending":
+                dev_label = str(req_row.get("device_name") or "ПК").replace("<", "").replace(">", "")[:60]
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(text="✅ Подтвердить вход", callback_data=f"auth_ok:{req_id}"),
+                            InlineKeyboardButton(text="❌ Отклонить", callback_data=f"auth_no:{req_id}"),
+                        ]
+                    ]
+                )
+                await _send_clean(
+                    uid,
+                    "<b>🔐 Запрос входа в NO ITMO</b>\n\n"
+                    f"💻 Устройство: <b>{dev_label}</b>\n"
+                    f"🔢 Код проверки: <code>{req_row['code']}</code>\n\n"
+                    "Подтвердите вход в десктоп-приложение:",
+                    reply_markup=kb,
+                    delete_user_msg=msg,
+                )
+                return
+        await _send_clean(uid, _welcome_html(), reply_markup=_menu_for(uid), delete_user_msg=msg)
+
+    @dp.callback_query(F.data.startswith("auth_ok:"))
+    async def cb_auth_ok(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        req_id = cb.data.split(":", 1)[1] if cb.data else ""
+        ok, text, data = db.approve_tg_auth_request(req_id, uid)
+        if not ok:
+            await _edit_or_clean(
+                cb,
+                f"⚠️ <b>Не удалось подтвердить вход</b>\n\n{text}",
+                reply_markup=_menu_for(uid),
+            )
+            await cb.answer(text[:180], show_alert=True)
+            return
+        dev_name = str((data or {}).get("request", {}).get("device_name") or "ПК")
+        await _edit_or_clean(
+            cb,
+            f"✅ <b>{text}</b>\n\n"
+            f"💻 Устройство <b>{dev_name}</b> подключено к вашему аккаунту.\n"
+            "Можно возвращаться в приложение <b>NO ITMO</b> — вход уже выполнен.",
+            reply_markup=_menu_for(uid),
+        )
+        await cb.answer("Вход подтверждён!")
+
+    @dp.callback_query(F.data.startswith("auth_no:"))
+    async def cb_auth_no(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        req_id = cb.data.split(":", 1)[1] if cb.data else ""
+        _ok, text = db.reject_tg_auth_request(req_id, uid)
+        await _edit_or_clean(
+            cb,
+            f"🚫 <b>{text}</b>\n\nЕсли это были не вы — ничего страшного, доступ не выдан.",
+            reply_markup=_menu_for(uid),
+        )
+        await cb.answer("Отклонено.")
+
+    def _support_hub_content(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+        my_tickets = db.list_user_tickets(uid, limit=5)
+        open_cnt = sum(1 for t in my_tickets if t["status"] == "open")
+        email_line = f"\n• Почта: <code>{html.escape(sup_cfg['support_email'])}</code>" if sup_cfg["support_email"] else ""
+        text = (
+            "🎫 <b>Служба поддержки и тикет-система NO ITMO</b>\n\n"
+            f"• Оператор в Telegram: <a href=\"{sup_cfg['support_url']}\">@{html.escape(sup_cfg['support_username'])}</a>{email_line}\n"
+            f"• Ваши обращения: <b>{len(my_tickets)}</b> (открытых: <b>{open_cnt}</b>)\n\n"
+            "Создайте тикет прямо здесь — обращение получит уникальный номер <code>#T-XXXX</code>, "
+            "а ответ поддержки придёт прямо в этот чат. По вопросам возврата обращайтесь в течение 24 часов после оплаты."
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📝 Создать тикет (обращение)", callback_data="ticket:new")],
+                [InlineKeyboardButton(text=f"📋 Мои тикеты ({len(my_tickets)})", callback_data="ticket:list")],
+                [InlineKeyboardButton(text=f"✉ Написать напрямую (@{sup_cfg['support_username']})", url=sup_cfg["support_url"])],
+                [
+                    InlineKeyboardButton(text="📄 Соглашение", url=terms_url),
+                    InlineKeyboardButton(text="🔒 Политика", url=privacy_url),
+                ],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+        return text, kb
+
+    async def _show_support_hub(uid: int, *, cb: CallbackQuery | None = None, delete_user_msg: Message | None = None) -> None:
+        text, kb = _support_hub_content(uid)
+        if cb is not None:
+            await _edit_or_clean(cb, text, reply_markup=kb)
+        else:
+            await _send_clean(uid, text, reply_markup=kb, delete_user_msg=delete_user_msg)
+
+    @dp.message(Command("support"))
+    async def cmd_support(msg: Message) -> None:
+        uid = _remember_user(msg.from_user)
+        awaiting_ticket_users.discard(uid)
+        await _show_support_hub(uid, delete_user_msg=msg)
+
+    @dp.message(Command("terms"))
+    async def cmd_terms(msg: Message) -> None:
+        uid = _remember_user(msg.from_user)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📄 Открыть Пользовательское соглашение", url=terms_url)],
+                [InlineKeyboardButton(text="🔒 Политика конфиденциальности", url=privacy_url)],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+        await _send_clean(
+            uid,
+            f"📄 <b>Пользовательское соглашение NO ITMO</b>\n\nПолный текст всегда доступен по ссылке:\n{terms_url}",
+            reply_markup=kb,
+            delete_user_msg=msg,
+        )
+
+    @dp.message(Command("privacy"))
+    async def cmd_privacy(msg: Message) -> None:
+        uid = _remember_user(msg.from_user)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔒 Открыть Политику конфиденциальности", url=privacy_url)],
+                [InlineKeyboardButton(text="📄 Пользовательское соглашение", url=terms_url)],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+        await _send_clean(
+            uid,
+            f"🔒 <b>Политика конфиденциальности NO ITMO</b>\n\nПолный текст всегда доступен по ссылке:\n{privacy_url}",
+            reply_markup=kb,
+            delete_user_msg=msg,
+        )
+
+    @dp.message(Command("tariffs"))
+    async def cmd_tariffs(msg: Message) -> None:
+        uid = _remember_user(msg.from_user)
+        lines = ["💰 <b>Актуальные тарифы и цены NO ITMO:</b>\n"]
+        for code in (*SUBSCRIPTION_PLAN_CODES, *PACK_PLAN_CODES, "byok"):
+            p = PLANS[code]
+            lines.append(f"• <b>{p['title']}</b> — <b>{p['price_rub']} ₽</b> (${p['price_usdt']:g} / {p['price_stars']}⭐)")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🌐 Страница тарифов на сайте", url=tariffs_url)],
+                [InlineKeyboardButton(text="📅 Подписки", callback_data="cat:subs"), InlineKeyboardButton(text="📦 Пакеты", callback_data="cat:packs")],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+        await _send_clean(uid, "\n".join(lines), reply_markup=kb, delete_user_msg=msg)
+
+    @dp.callback_query(F.data == "support")
+    async def cb_support(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        awaiting_ticket_users.discard(uid)
+        await _show_support_hub(uid, cb=cb)
+        await cb.answer()
+
+    @dp.callback_query(F.data == "ticket:new")
+    async def cb_ticket_new(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        awaiting_ticket_users.add(uid)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✕ Отмена", callback_data="ticket:cancel")]])
+        await _edit_or_clean(
+            cb,
+            "📝 <b>Создание тикета в поддержку</b>\n\n"
+            "Опишите ваш вопрос, номер оплаты или проблему <b>одним сообщением</b> и отправьте его в этот чат "
+            "(можно приложить скриншот с подписью).",
+            reply_markup=kb,
+        )
+        await cb.answer()
+
+    @dp.callback_query(F.data == "ticket:cancel")
+    async def cb_ticket_cancel(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        awaiting_ticket_users.discard(uid)
+        await _show_support_hub(uid, cb=cb)
+        await cb.answer("Отменено.")
+
+    @dp.callback_query(F.data == "ticket:list")
+    async def cb_ticket_list(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        items = db.list_user_tickets(uid, limit=5)
+        if not items:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="📝 Создать первый тикет", callback_data="ticket:new")],
+                    [InlineKeyboardButton(text="← Поддержка", callback_data="support")],
+                ]
+            )
+            await _edit_or_clean(cb, "📋 У вас пока нет обращений в поддержку.", reply_markup=kb)
+            await cb.answer()
+            return
+        st_map = {"open": "🟡 Ожидает ответа", "answered": "🟢 Отвечен", "closed": "⚪ Закрыт"}
+        parts = ["📋 <b>Ваши последние тикеты:</b>\n"]
+        for t in items:
+            st = st_map.get(t["status"], t["status"])
+            q_preview = html.escape(t["message"][:220])
+            block = f"<b>#{t['code']}</b> · {st} ({_fmt_date(t['created_at'])})\n<i>Вопрос:</i> {q_preview}"
+            if t.get("reply"):
+                block += f"\n<i>Ответ поддержки:</i> {html.escape(t['reply'][:350])}"
+            parts.append(block)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📝 Создать новый тикет", callback_data="ticket:new")],
+                [InlineKeyboardButton(text="← Поддержка", callback_data="support")],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+        await _edit_or_clean(cb, "\n\n".join(parts), reply_markup=kb)
+        await cb.answer()
+
+    @dp.callback_query(F.data == "download_app")
+    async def cb_download_app(cb: CallbackQuery) -> None:
+        await _edit_or_clean(
+            cb,
+            "📥 <b>Скачать NO ITMO v4</b>\n\nВыберите вашу операционную систему:",
+            reply_markup=_download_os_keyboard(),
+        )
+        await cb.answer()
+
+    @dp.callback_query(F.data.in_({"dl:win", "dl:mac"}))
+    async def cb_download_os(cb: CallbackQuery) -> None:
+        os_key = "win" if cb.data == "dl:win" else "mac"
+        await _deliver_download(cb.from_user.id, os_key, cb=cb)
+        await cb.answer()
+
+    @dp.callback_query(F.data == "back_main")
+    async def cb_back(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        await _edit_or_clean(cb, _welcome_html(), reply_markup=_menu_for(uid))
+        await cb.answer()
+
+    @dp.callback_query(F.data == "trial")
+    async def cb_trial(cb: CallbackQuery) -> None:
+        uid = cb.from_user.id
+        if db.has_used_trial(uid):
+            await cb.answer("Триал уже использован.", show_alert=True)
+            return
+        lic = db.create_license("trial", tg_user_id=uid)
+        await _edit_or_clean(
+            cb,
+            "🎉 <b>Тестовый доступ активирован!</b>\n\n" + _license_card(lic),
+            reply_markup=_menu_for(uid, has_trial=True, has_byok=bool(lic.get("allow_byok"))),
+        )
+        await cb.answer()
+
+    @dp.callback_query(F.data == "shop_menu")
+    async def cb_shop_menu(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        awaiting_promo_users.discard(uid)
+        disc = db.get_user_discount(uid)
+        disc_banner = ""
+        if disc:
+            scope = f" на «{PLANS[disc['plan_code']]['title']}»" if disc.get("plan_code") in PLANS else " на любой тариф"
+            disc_banner = f"\n🎟 <b>Активна скидка -{disc['discount_pct']}%</b> (<code>{html.escape(disc['code'])}</code>{scope})\n"
+        rows = []
+        if not db.has_used_trial(uid):
+            rows.append([InlineKeyboardButton(text="🎁 Бесплатный тест (12 решений)", callback_data="trial")])
+        rows.append([InlineKeyboardButton(text="📅 Подписки на 30 дней · 250 / 500 / 1500 ₽", callback_data="cat:subs")])
+        rows.append([InlineKeyboardButton(text="📦 Пакеты по штукам · 199 / 349 / 749 / 390 ₽", callback_data="cat:packs")])
+        rows.append([InlineKeyboardButton(text="🔓 Свой API навсегда — 2500 ₽ (+ РФ-хост)", callback_data="plan:byok")])
+        rows.append([InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo:enter")])
+        rows.append([InlineKeyboardButton(text="← Главное меню", callback_data="back_main")])
+        await _edit_or_clean(
+            cb,
+            "🛒 <b>Шоп NO ITMO</b>\n\n"
+            "• <b>Подписки на 30 дней:</b> 100 / 220 / 500 решений (250 / 500 / 1500 ₽)\n"
+            "• <b>Пакеты по штукам:</b> 50 / 100 / 250 / 10 Ultra (199 / 349 / 749 / 390 ₽)\n"
+            "• <b>Свой API навсегда:</b> 2500 ₽ (+ РФ-хост без VPN + гайд 0 ₽ Gemini)\n"
+            f"{disc_banner}\n"
+            "Выберите категорию или введите промокод:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        await cb.answer()
+
+    @dp.callback_query(F.data.in_({"cabinet_menu", "my_key"}))
+    async def cb_my_key(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        lic = db.get_user_license(uid)
+        has_byok = bool(lic and lic.get("allow_byok") and lic.get("status") == "active" and not lic.get("expired"))
+        kb_rows = []
+        if has_byok:
+            kb_rows.append([InlineKeyboardButton(text="🌐 РФ-хост API и гайд без VPN", callback_data="byok_guide")])
+        else:
+            kb_rows.append([InlineKeyboardButton(text="🌐 РФ-хост API (открыть в Шопе · 2500 ₽)", callback_data="plan:byok")])
+        if lic:
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(text="🔄 Сбросить ПК", callback_data="reset_hwid"),
+                    InlineKeyboardButton(text="📥 Скачать", callback_data="download_app"),
+                ]
+            )
+            text = "👤 <b>Личный кабинет NO ITMO</b>\n\n" + _license_card(lic)
+        else:
+            kb_rows.append([InlineKeyboardButton(text="🎁 Бесплатный тест (12 решений)", callback_data="trial")])
+            kb_rows.append([InlineKeyboardButton(text="📥 Скачать приложение", callback_data="download_app")])
+            text = (
+                "👤 <b>Личный кабинет NO ITMO</b>\n\n"
+                "У вас пока нет активного тарифа.\n"
+                "Активируйте бесплатный тест на 12 решений или выберите тариф в Шопе."
+            )
+        kb_rows.append([InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo:enter")])
+        kb_rows.append(
+            [
+                InlineKeyboardButton(text="🛒 В Шоп", callback_data="shop_menu"),
+                InlineKeyboardButton(text="← Меню", callback_data="back_main"),
+            ]
+        )
+        await _edit_or_clean(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+        await cb.answer()
+
+    @dp.callback_query(F.data == "byok_guide")
+    async def cb_byok_guide(cb: CallbackQuery) -> None:
+        uid = cb.from_user.id
+        if not _user_has_byok(uid):
+            await cb.answer("Гайд и РФ-хост открываются после покупки тарифа «Свой API навсегда» (2500 ₽).", show_alert=True)
+            return
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="← В ЛК", callback_data="cabinet_menu")],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+        await _edit_or_clean(cb, GEMINI_FREE_GUIDE_HTML, reply_markup=kb)
+        await cb.answer()
+
+    @dp.callback_query(F.data == "reset_hwid")
+    async def cb_reset_hwid(cb: CallbackQuery) -> None:
+        lic = db.get_user_license(cb.from_user.id)
+        if not lic:
+            await cb.answer("Ключ не найден.", show_alert=True)
+            return
+        ok, text = db.reset_devices(lic["license_key"], cooldown_sec=24 * 3600)
+        await cb.answer(text, show_alert=True)
+
+    async def _apply_promo_for_user(uid: int, raw_code: str, *, delete_user_msg: Message | None = None) -> None:
+        ok, msg_txt, res = db.redeem_promo_code(uid, raw_code)
+        if not ok or not res:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🎟 Попробовать другой код", callback_data="promo:enter")],
+                    [InlineKeyboardButton(text="🛒 В Шоп", callback_data="shop_menu"), InlineKeyboardButton(text="← Меню", callback_data="back_main")],
+                ]
+            )
+            await _send_clean(uid, f"❌ <b>{html.escape(msg_txt)}</b>", reply_markup=kb, delete_user_msg=delete_user_msg)
+            return
+        if res["kind"] == "free_plan":
+            lic = res["license"]
+            text = f"🎉 <b>{html.escape(msg_txt)}</b>\n\n" + _license_card(lic)
+            if res.get("plan") == "byok":
+                text += "\n\n" + GEMINI_FREE_GUIDE_HTML
+            await _send_clean(
+                uid,
+                text,
+                reply_markup=_menu_for(uid, has_trial=True, has_byok=bool(lic.get("allow_byok"))),
+                delete_user_msg=delete_user_msg,
+            )
+            return
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🛒 Перейти в Шоп со скидкой", callback_data="shop_menu")],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+        await _send_clean(uid, f"🎟 <b>{html.escape(msg_txt)}</b>", reply_markup=kb, delete_user_msg=delete_user_msg)
+
+    @dp.callback_query(F.data == "promo:enter")
+    async def cb_promo_enter(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        awaiting_ticket_users.discard(uid)
+        awaiting_promo_users.add(uid)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="← Отмена", callback_data="shop_menu")],
+            ]
+        )
+        await _edit_or_clean(
+            cb,
+            "🎟 <b>Активация промокода</b>\n\n"
+            "Отправьте промокод ответным сообщением — на бесплатную подписку или на скидку:",
+            reply_markup=kb,
+        )
+        await cb.answer()
+
+    @dp.message(Command("promo"))
+    async def cmd_promo(msg: Message) -> None:
+        uid = _remember_user(msg.from_user)
+        parts = (msg.text or "").split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            awaiting_ticket_users.discard(uid)
+            awaiting_promo_users.add(uid)
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Отмена", callback_data="shop_menu")]])
+            await _send_clean(
+                uid,
+                "🎟 <b>Активация промокода</b>\n\nОтправьте промокод в чат (или командой <code>/promo КОД</code>):",
+                reply_markup=kb,
+                delete_user_msg=msg,
+            )
+            return
+        awaiting_promo_users.discard(uid)
+        await _apply_promo_for_user(uid, parts[1].strip(), delete_user_msg=msg)
+
+    @dp.callback_query(F.data.in_({"plans", "cat:subs"}))
+    async def cb_cat_subs(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        disc = db.get_user_discount(uid)
+        lines = ["<b>📅 Подписки на 30 дней (без VPN в РФ):</b>\n"]
+        for code in SUBSCRIPTION_PLAN_CODES:
+            p = PLANS[code]
+            eff = apply_discount_to_plan(code, p, disc)
+            ultra_c = int(p.get("ultra_credits", 0))
+            total = int(p["credits"]) + int(p["pro_credits"]) + ultra_c
+            u_str = f" + {ultra_c} Ultra Carbon" if ultra_c > 0 else ""
+            p_str = (
+                f"<s>{eff['orig_price_rub']} ₽</s> → <b>{eff['price_rub']} ₽</b> (-{eff['discount_pct']}%)"
+                if eff["discount_pct"] > 0
+                else f"<b>{eff['price_rub']} ₽</b>"
+            )
+            lines.append(
+                f"• <b>{p['title']}</b> — {p_str} (${eff['price_usdt']:g} / {eff['price_stars']}⭐)\n"
+                f"  {total} решений ({p['credits']} Fast + {p['pro_credits']} Pro{u_str}), до {p['max_devices']} ПК"
+            )
+        await _edit_or_clean(cb, "\n".join(lines), reply_markup=_cat_keyboard(SUBSCRIPTION_PLAN_CODES, disc))
+        await cb.answer()
+
+    @dp.callback_query(F.data == "cat:packs")
+    async def cb_cat_packs(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        disc = db.get_user_discount(uid)
+        lines = ["<b>📦 Пакеты по штукам (срок 180 дн., добавляются на ваш ключ):</b>\n"]
+        for code in PACK_PLAN_CODES:
+            p = PLANS[code]
+            eff = apply_discount_to_plan(code, p, disc)
+            if code == "pack_ultra":
+                desc = f"+{p.get('ultra_credits', 10)} Ultra-разборов на флагмане Gemini 4 Carbon"
+            else:
+                desc = f"{p['credits']} Fast (Helium) + {p['pro_credits']} Pro (Helium HIGH)"
+            p_str = (
+                f"<s>{eff['orig_price_rub']} ₽</s> → <b>{eff['price_rub']} ₽</b> (-{eff['discount_pct']}%)"
+                if eff["discount_pct"] > 0
+                else f"<b>{eff['price_rub']} ₽</b>"
+            )
+            lines.append(
+                f"• <b>{p['title']}</b> — {p_str} (${eff['price_usdt']:g} / {eff['price_stars']}⭐)\n"
+                f"  {desc}"
+            )
+        await _edit_or_clean(cb, "\n".join(lines), reply_markup=_cat_keyboard(PACK_PLAN_CODES, disc))
+        await cb.answer()
+
+    @dp.callback_query(F.data.startswith("plan:"))
+    async def cb_plan_detail(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        code = cb.data.split(":", 1)[1] if cb.data else "starter"
+        p = PLANS.get(code)
+        if not p:
+            await cb.answer("Тариф не найден.", show_alert=True)
+            return
+        disc = db.get_user_discount(uid)
+        eff = apply_discount_to_plan(code, p, disc)
+        back_cb = "cat:packs" if p.get("is_pack") else ("shop_menu" if code == "byok" else "cat:subs")
+        kb_rows = [
+            [InlineKeyboardButton(text=f"🏦 Оплатить {eff['price_rub']} ₽ (СБП)", callback_data=f"pay_sbp:{code}")]
+        ]
+        if crypto.enabled:
+            kb_rows.append(
+                [InlineKeyboardButton(text=f"💳 Оплатить ${eff['price_usdt']:g} (~{eff['price_rub']} ₽ · USDT/TON)", callback_data=f"pay_crypto:{code}")]
+            )
+        if eff["price_stars"] > 0:
+            kb_rows.append(
+                [InlineKeyboardButton(text=f"⭐ Оплатить {eff['price_stars']} Telegram Stars", callback_data=f"pay_stars:{code}")]
+            )
+        kb_rows.append([InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo:enter")])
+        kb_rows.append([InlineKeyboardButton(text="← Назад", callback_data=back_cb)])
+        await _edit_or_clean(
+            cb,
+            "\n".join(_plan_spec_lines(code, disc)) + "\n\nВыберите способ оплаты:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
+        )
+        await cb.answer()
+
+    @dp.callback_query(F.data.startswith("pay_sbp:"))
+    async def cb_pay_sbp(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        code = cb.data.split(":", 1)[1] if cb.data else "starter"
+        p = PLANS.get(code)
+        if not p or code == "trial":
+            await cb.answer("Тариф не найден.", show_alert=True)
+            return
+        eff = apply_discount_to_plan(code, p, db.get_user_discount(uid))
+        eff_rub = int(eff["price_rub"])
+        tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
+        if gateways.platega.enabled:
+            try:
+                inv = await gateways.platega.create_invoice(
+                    float(eff_rub),
+                    f"NO ITMO — {p['title']}{tag}",
+                    payload=f"{uid}:{code}",
+                    payment_method=2,
+                )
+            except Exception as exc:
+                await cb.answer(f"Ошибка создания счёта СБП: {exc}", show_alert=True)
+                return
+            inv_id = str(inv["invoice_id"])
+            pay_url = str(inv["pay_url"])
+            db.create_payment(inv_id, "platega", uid, code, float(eff_rub), "RUB")
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text=f"🏦 Перейти к оплате {eff_rub} ₽ (СБП)", url=pay_url)],
+                    [InlineKeyboardButton(text="✅ Проверить оплату", callback_data=f"check_inv:{inv_id}")],
+                    [InlineKeyboardButton(text="← Выбрать другой способ", callback_data=f"plan:{code}")],
+                ]
+            )
+            await _edit_or_clean(
+                cb,
+                f"🏦 <b>Счёт СБП #{inv_id} создан</b>\n\n"
+                f"• Тариф: <b>{p['title']}</b>\n"
+                f"• К оплате: <b>{eff_rub} ₽{tag}</b> (СБП QR / приложение банка)\n\n"
+                "После оплаты нажмите <b>«Проверить оплату»</b> — доступ активируется автоматически.",
+                reply_markup=kb,
+            )
+            await cb.answer()
+            return
+
+        # Заглушка на время подключения и модерации платёжной системы СБП (реальная транзакция не проводится)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="← Выбрать другой способ оплаты", callback_data=f"plan:{code}")],
+                [InlineKeyboardButton(text="← В Шоп", callback_data="shop_menu")],
+            ]
+        )
+        await _edit_or_clean(
+            cb,
+            "🏦 <b>Оплата через СБП</b>\n\n"
+            f"• Тариф: <b>{p['title']}</b>\n"
+            f"• Стоимость: <b>{eff_rub} ₽{tag}</b>\n"
+            "• Способ оплаты: <b>СБП (Система быстрых платежей)</b>\n\n"
+            "⏳ <b>Оплата через СБП временно недоступна.</b>\n"
+            "Платёжная система сейчас проходит подключение и скоро станет доступна. "
+            "Вы можете выбрать другой способ оплаты.",
+            reply_markup=kb,
+        )
+        await cb.answer("Оплата через СБП временно недоступна.", show_alert=False)
+
+    @dp.callback_query(F.data.startswith("pay_crypto:"))
+    async def cb_pay_crypto(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        code = cb.data.split(":", 1)[1] if cb.data else "starter"
+        p = PLANS.get(code)
+        if not p or not crypto.enabled:
+            await cb.answer("Крипто-оплата не настроена.", show_alert=True)
+            return
+        eff = apply_discount_to_plan(code, p, db.get_user_discount(uid))
+        eff_usdt = float(eff["price_usdt"])
+        tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
+        try:
+            inv = await crypto.create_invoice(
+                eff_usdt,
+                f"NO ITMO — {p['title']}{tag}",
+                payload=f"{uid}:{code}",
+            )
+        except Exception as exc:
+            await cb.answer(f"Ошибка создания счёта: {exc}", show_alert=True)
+            return
+        inv_id = str(inv["invoice_id"])
+        pay_url = inv.get("bot_invoice_url") or inv.get("pay_url") or ""
+        db.create_payment(inv_id, "cryptobot", uid, code, eff_usdt, "USDT")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="💸 Перейти к оплате в @CryptoBot", url=pay_url)],
+                [InlineKeyboardButton(text="✅ Проверить оплату", callback_data=f"check_inv:{inv_id}")],
+                [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+            ]
+        )
+        await _edit_or_clean(
+            cb,
+            f"Счёт #{inv_id} на <b>${eff_usdt:g}{tag}</b> (USDT/TON/USDC) создан.\n"
+            "После оплаты нажмите <b>«Проверить оплату»</b> — ключ придёт мгновенно.",
+            reply_markup=kb,
+        )
+        await cb.answer()
+
+    @dp.callback_query(F.data.startswith("check_inv:"))
+    async def cb_check_inv(cb: CallbackQuery) -> None:
+        inv_id = cb.data.split(":", 1)[1] if cb.data else ""
+        pay_row = db.get_payment(inv_id)
+        prov = str(pay_row["provider"]) if pay_row else "cryptobot"
+        if pay_row and pay_row.get("status") == "paid":
+            status = "paid"
+        else:
+            try:
+                if prov == "platega":
+                    status = await gateways.platega.get_invoice_status(inv_id)
+                elif prov == "crystalpay":
+                    status = await gateways.crystalpay.get_invoice_status(inv_id)
+                else:
+                    status = await crypto.get_invoice_status(inv_id)
+            except Exception as exc:
+                await cb.answer(f"Не удалось проверить: {exc}", show_alert=True)
+                return
+        if status != "paid":
+            await cb.answer("Оплата ещё не поступила. Подождите 5–10 секунд и нажмите снова.", show_alert=True)
+            return
+        completed = db.complete_payment(inv_id)
+        if completed is not None:
+            await treasury.on_payment_completed(completed, provider=prov)
+        uid = cb.from_user.id
+        lic = completed["license"] if completed else db.get_user_license(uid)
+        if lic:
+            text = "✅ <b>Оплата получена!</b>\n\n" + _license_card(lic)
+            if completed and completed.get("plan") == "byok":
+                text += "\n\n" + GEMINI_FREE_GUIDE_HTML
+            await _edit_or_clean(cb, text, reply_markup=_menu_for(uid, has_trial=True, has_byok=bool(lic.get("allow_byok"))))
+        await cb.answer("Готово!")
+
+    @dp.callback_query(F.data.startswith("pay_stars:"))
+    async def cb_pay_stars(cb: CallbackQuery) -> None:
+        code = cb.data.split(":", 1)[1] if cb.data else "starter"
+        p = PLANS.get(code)
+        if not p or not cb.message:
+            await cb.answer("Тариф не найден.", show_alert=True)
+            return
+        uid = cb.from_user.id
+        eff = apply_discount_to_plan(code, p, db.get_user_discount(uid))
+        tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
+        desc = (
+            "Бессрочный доступ «Свой API» + РФ-хост без VPN (до 2 ПК) + гайд бесплатного Google Gemini API"
+            if code == "byok"
+            else (
+                f"+{p.get('ultra_credits', 10)} Ultra-разборов Gemini 4 Carbon ({p['days']} дн.)"
+                if code == "pack_ultra"
+                else (
+                    f"{p['credits']} Fast + {p['pro_credits']} Pro + {p['ultra_credits']} Ultra ({p['days']} дн.)"
+                    if p.get("ultra_credits", 0) > 0
+                    else f"{p['credits']} Fast + {p['pro_credits']} Pro решений ({p['days']} дн.)"
+                )
+            )
+        )
+        await _purge_old_messages(uid)
+        inv_msg = await bot.send_invoice(
+            chat_id=uid,
+            title=f"NO ITMO — {p['title']}{tag}",
+            description=desc,
+            payload=f"stars:{uid}:{code}",
+            currency="XTR",
+            prices=[LabeledPrice(label=p["title"], amount=int(eff["price_stars"]))],
+        )
+        db.add_bot_message(uid, inv_msg.message_id)
+        await cb.answer()
+
+    @dp.pre_checkout_query()
+    async def on_pre_checkout(query: PreCheckoutQuery) -> None:
+        await query.answer(ok=True)
+
+    @dp.message(F.successful_payment)
+    async def on_stars_paid(msg: Message) -> None:
+        sp = msg.successful_payment
+        if not sp or not msg.from_user:
+            return
+        uid = msg.from_user.id
+        parts = (sp.invoice_payload or "").split(":")
+        code = parts[2] if len(parts) >= 3 and parts[2] in PLANS else "starter"
+        inv_id = sp.telegram_payment_charge_id or f"stars-{uid}-{msg.message_id}"
+        db.create_payment(inv_id, "stars", uid, code, sp.total_amount, "XTR")
+        completed = db.complete_payment(inv_id)
+        if completed is not None:
+            await treasury.on_payment_completed(completed, provider="stars")
+        lic = completed["license"] if completed else db.get_user_license(uid)
+        if lic:
+            text = "✅ <b>Оплата Stars получена!</b>\n\n" + _license_card(lic)
+            if code == "byok":
+                text += "\n\n" + GEMINI_FREE_GUIDE_HTML
+            await _send_clean(uid, text, reply_markup=_menu_for(uid, has_trial=True, has_byok=bool(lic.get("allow_byok"))))
+
+    # Любые случайные сообщения в личке пользовательского бота удаляем (кроме ввода промокода или тикета)
+    @dp.message(F.chat.type == "private")
+    async def on_any_stray_message(msg: Message) -> None:
+        if not msg.from_user:
+            return
+        uid = _remember_user(msg.from_user)
+
+        # 1. Пользователь вводит промокод
+        if uid in awaiting_promo_users:
+            awaiting_promo_users.discard(uid)
+            raw_promo = (msg.text or "").strip()
+            if raw_promo and not raw_promo.startswith("/"):
+                await _apply_promo_for_user(uid, raw_promo, delete_user_msg=msg)
+                return
+            await _delete_safe(uid, msg.message_id)
+            return
+
+        # 2. Пользователь отправляет текст/скриншот нового тикета -> уведомление летит в отдельный админ-бот
+        if uid in awaiting_ticket_users:
+            awaiting_ticket_users.discard(uid)
+            ticket_text = (msg.text or msg.caption or "").strip()
+            if not ticket_text and msg.photo:
+                ticket_text = "[Приложен скриншот без текста]"
+            if not ticket_text:
+                await _show_support_hub(uid, delete_user_msg=msg)
+                return
+            uname = getattr(msg.from_user, "username", "") or ""
+            ticket = db.create_ticket(uid, uname, ticket_text)
+            photo_bytes: bytes | None = None
+            if msg.photo:
+                try:
+                    finfo = await bot.get_file(msg.photo[-1].file_id)
+                    if finfo.file_path:
+                        buf = io.BytesIO()
+                        await bot.download_file(finfo.file_path, destination=buf)
+                        photo_bytes = buf.getvalue()
+                except Exception as exc:
+                    log.warning("Не удалось выгрузить фото тикета #%s: %s", ticket["code"], exc)
+
+            await notify_admin_ticket(
+                ticket,
+                lic=db.get_user_license(uid),
+                source="Бот",
+                photo_bytes=photo_bytes,
+            )
+
+            await _send_clean(
+                uid,
+                f"✅ <b>Тикет #{ticket['code']} создан!</b>\n\n"
+                "Ваше обращение передано в службу поддержки. Ответ придёт прямо в этот чат.\n"
+                f"Прямой контакт поддержки: <a href=\"{sup_cfg['support_url']}\">@{html.escape(sup_cfg['support_username'])}</a>",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="📋 Мои тикеты", callback_data="ticket:list")],
+                        [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+                    ]
+                ),
+                delete_user_msg=msg,
+            )
+            return
+
+        await _send_clean(uid, _welcome_html(), reply_markup=_menu_for(uid), delete_user_msg=msg)
+
+    try:
+        if webapp_url.startswith("https://"):
+            try:
+                await bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(text="NO ITMO App", web_app=WebAppInfo(url=webapp_url))
+                )
+                log.info("Установлена кнопка Mini App: %s", webapp_url)
+            except Exception as exc:
+                log.warning("Не удалось установить MenuButtonWebApp: %s", exc)
+        log.info("Пользовательский Telegram-бот запущен.")
+        await dp.start_polling(bot, handle_signals=handle_signals)
+    finally:
+        await bot.session.close()
+        if owns_router:
+            await router.close()
+        if owns_db:
+            db.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    asyncio.run(run_bot())
