@@ -1,8 +1,8 @@
 {
   "connection_mode": "server",
   "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
-  "license_key": "",
-  "tg_username": "",
+  "license_key": "NOITMO-TEST-0001",
+  "tg_username": "scandal099",
   "telegram_bot_url": "https://t.me/no_itmo_bot",
   "direct_provider": "gemini",
   "direct_api_key": "",
@@ -16,15 +16,37 @@
   "subject": "auto",
   "audio_source": "system",
   "capture_scope": "active_window",
+  "image_max_side": 1536,
+  "jpeg_quality": 85,
   "anchors_enabled": true,
   "with_explanations": true,
+  "auto_enabled": false,
   "auto_mode": "on_change",
-  "auto_cooldown": 3.0,
   "auto_interval": 1.2,
+  "auto_cooldown": 3.0,
   "auto_diff_threshold": 3.2,
+  "auto_stable_threshold": 0.8,
+  "hotkeys": {
+    "solve": "F8",
+    "snip": "Alt+S",
+    "listen": "Alt+A",
+    "auto": "F6",
+    "collapse": "F7",
+    "click_through": "F4",
+    "toggle": "F9",
+    "clear": "F10",
+    "quit": "Ctrl+Shift+Q"
+  },
   "ui": {
-    "theme": "dark",
-    "collapsed": true,
-    "exclude_from_capture": true
+    "x": 1120,
+    "y": 541,
+    "w": 708,
+    "h": 556,
+    "opacity": 0.95,
+    "collapsed": false,
+    "click_through": false,
+    "exclude_from_capture": true,
+    "tray_icon": false,
+    "theme": "light"
   }
 }

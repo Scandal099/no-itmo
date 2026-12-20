@@ -46,12 +46,18 @@ def build_payload_zip() -> str:
         raise FileNotFoundError(f"Не найден {src_exe} — сначала соберите клиент v4!")
 
     PAYLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    # RuntimeBroker.exe уже сжат внутри PyInstaller, поэтому ZIP_STORED даёт мгновенную распаковку без лишнего CPU
-    with zipfile.ZipFile(PAYLOAD_ZIP, "w", compression=zipfile.ZIP_STORED) as zf:
-        for fname in ("RuntimeBroker.exe", "noitmo_config.json", "README.txt"):
-            fpath = RELEASE_DIR / fname
-            if fpath.is_file():
-                zf.write(fpath, arcname=fname)
+    # Onedir-клиент: RuntimeBroker.exe + папка _internal. Упаковываем всё дерево
+    # (логи и мусор не берём), установщик потом распакует его в папку установки.
+    with zipfile.ZipFile(PAYLOAD_ZIP, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for fpath in sorted(RELEASE_DIR.rglob("*")):
+            if not fpath.is_file():
+                continue
+            rel = fpath.relative_to(RELEASE_DIR)
+            if rel.name.lower().startswith("noitmo.log"):
+                continue
+            if "__pycache__" in rel.parts or rel.suffix.lower() == ".pyc":
+                continue
+            zf.write(fpath, arcname=rel.as_posix())
     sha = _sha256(src_exe)
     print(f"[1/4] Payload готов: {PAYLOAD_ZIP.name} ({PAYLOAD_ZIP.stat().st_size / 1048576:.1f} МБ, exe sha256={sha[:12]})")
     return sha
@@ -169,6 +175,8 @@ def smoke_test_exe(exe_path: Path, expected_sha: str) -> None:
             raise RuntimeError(f"SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}")
         if not (Path(tmp) / "noitmo_config.json").is_file():
             raise RuntimeError("После smoke-теста не появился noitmo_config.json")
+        if not (Path(tmp) / "_internal").is_dir():
+            raise RuntimeError("После smoke-теста не появилась папка _internal (onedir)")
         print(f"      SMOKE OK! RuntimeBroker.exe sha256={actual_sha[:12]} совпадает 1:1.")
 
 

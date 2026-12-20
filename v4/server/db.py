@@ -12,20 +12,20 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Актуальные релизные установщики NO ITMO v4 (GitHub Releases — прямые HTTPS-ссылки, без лимита 50 МБ Telegram)
+# Актуальные релизные установщики NO ITMO v4.0.2 (GitHub Releases — прямые HTTPS-ссылки, без лимита 50 МБ Telegram)
 DEFAULT_DOWNLOADS: dict[str, str] = {
-    "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/NO_ITMO_v4_Setup.exe",
-    "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/NO_ITMO_v4_RuntimeBroker_by_Scandal099.zip",
-    "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.dmg",
-    "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.pkg",
-    "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-x86_64.dmg",
-    "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-x86_64.pkg",
-    "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v4.0.0",
+    "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO_v4_Setup.exe",
+    "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO_v4_RuntimeBroker_by_Scandal099.zip",
+    "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.dmg",
+    "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.pkg",
+    "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.dmg",
+    "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.pkg",
+    "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v4.0.2",
 }
 
 
 def resolve_download_links(db: "Database") -> dict[str, str]:
-    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v4.0.0)."""
+    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v4.0.2)."""
 
     def _clean(u: str) -> str:
         s = str(u or "").strip()
@@ -47,6 +47,45 @@ def resolve_download_links(db: "Database") -> dict[str, str]:
         "win_file_id": (db.get_setting("dl_win_file_id") or os.getenv("CLIENT_WIN_FILE_ID", "")).strip(),
         "mac_file_id": (db.get_setting("dl_mac_file_id") or os.getenv("CLIENT_MAC_FILE_ID", "")).strip(),
     }
+
+
+DEFAULT_REQUIRED_CHANNEL_URL = "https://t.me/+Cl1HqDoYP38zMmUy"
+
+
+def resolve_required_channel(db: "Database") -> dict[str, Any]:
+    """Разрешить настройки обязательной подписки на ТГК (БД /set_channel -> env -> дефолт)."""
+    raw_enabled = (db.get_setting("req_channel_enabled") or os.getenv("REQUIRED_CHANNEL_ENABLED", "1")).strip().lower()
+    enabled = raw_enabled not in ("0", "false", "off", "no")
+    chat_id = (db.get_setting("req_channel_id") or os.getenv("REQUIRED_CHANNEL_ID", "")).strip()
+    url = (
+        db.get_setting("req_channel_url")
+        or os.getenv("REQUIRED_CHANNEL_URL", "")
+        or DEFAULT_REQUIRED_CHANNEL_URL
+    ).strip()
+    title = (
+        db.get_setting("req_channel_title")
+        or os.getenv("REQUIRED_CHANNEL_TITLE", "")
+        or "NO ITMO"
+    ).strip()
+    return {
+        "enabled": enabled,
+        "chat_id": chat_id,
+        "url": url,
+        "title": title,
+        "active": bool(enabled and chat_id),
+    }
+
+
+def is_member_status_subscribed(status: str, is_member: bool | None = None) -> bool:
+    """Определить, считается ли статус Telegram ChatMember активной подпиской на канал."""
+    st = str(status or "").strip().lower()
+    if "." in st:
+        st = st.rsplit(".", 1)[-1]
+    if st in ("creator", "administrator", "member"):
+        return True
+    if st == "restricted":
+        return bool(is_member) if is_member is not None else False
+    return False
 
 
 # Каталог тарифов (цены в RUB / USDT / Telegram Stars легко менять в одном месте).
@@ -755,7 +794,7 @@ class Database:
             return True, "Запрос на вход отклонён."
 
     def check_byok_proxy_access(
-        self, license_key: str, hwid: str, *, min_interval_sec: float = 0.6
+        self, license_key: str, hwid: str, *, min_interval_sec: float = 0.15
     ) -> tuple[bool, str, dict[str, Any] | None]:
         """Проверить право на РФ-хост API (allow_byok=1) + HWID без списания кредитов."""
         key = license_key.strip().upper()

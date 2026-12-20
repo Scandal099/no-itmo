@@ -22,7 +22,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .admin_bot import notify_admin_ticket
-from .db import PLANS, Database, apply_discount_to_plan, resolve_download_links
+from .db import (
+    PLANS,
+    Database,
+    apply_discount_to_plan,
+    is_member_status_subscribed,
+    resolve_download_links,
+    resolve_required_channel,
+)
 from .legal import get_support_config, render_privacy_html, render_tariffs_html, render_terms_html
 from .payments import PaymentGateways
 from .router import LLMRouter, UpstreamError
@@ -367,15 +374,59 @@ def create_app(
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         return verify_telegram_init_data(x_telegram_init_data or "", bot_token)
 
+    _webapp_sub_cache: dict[int, tuple[bool, float]] = {}
+
+    async def _check_webapp_subscription(uid: int, *, force: bool = False) -> tuple[bool, dict[str, Any]]:
+        ch = resolve_required_channel(db_inst)
+        if not ch["active"]:
+            return True, ch
+        bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        if not bot_token:
+            return True, ch
+        now = time.monotonic()
+        if not force:
+            cached = _webapp_sub_cache.get(uid)
+            if cached and cached[0] and now < cached[1]:
+                return True, ch
+        tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+        try:
+            await router_inst.start()
+            assert router_inst._session is not None
+            async with router_inst._session.get(
+                f"{tg_base}/bot{bot_token}/getChatMember",
+                params={"chat_id": str(ch["chat_id"]), "user_id": str(uid)},
+                timeout=aiohttp.ClientTimeout(total=6),
+            ) as resp:
+                res = await resp.json(content_type=None)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Mini App ошибка getChatMember для uid=%s: %s", uid, exc)
+            return True, ch
+        if isinstance(res, dict) and res.get("ok"):
+            r_obj = res.get("result") or {}
+            subscribed = is_member_status_subscribed(str(r_obj.get("status") or ""), r_obj.get("is_member"))
+            if subscribed:
+                _webapp_sub_cache[uid] = (True, now + 20.0)
+            else:
+                _webapp_sub_cache.pop(uid, None)
+            return subscribed, ch
+        desc = str((res or {}).get("description") if isinstance(res, dict) else "").lower()
+        if any(k in desc for k in ("user not found", "participant_id_invalid", "user_id_invalid")):
+            _webapp_sub_cache.pop(uid, None)
+            return False, ch
+        log.warning("Mini App getChatMember отказ (%s) — мягкий режим.", desc[:160])
+        return True, ch
+
     @app.get("/v1/webapp/bootstrap")
     async def webapp_bootstrap(
         request: Request,
+        check_sub: int = 0,
         tg_user: dict[str, Any] = Depends(require_webapp_user),
     ) -> dict[str, Any]:
         uid = int(tg_user["id"])
         uname = str(tg_user.get("username") or "").strip()
         fname = str(tg_user.get("first_name") or "").strip()
         db_inst.upsert_tg_user(uid, uname, fname)
+        is_sub, ch_cfg = await _check_webapp_subscription(uid, force=bool(check_sub))
         lic = db_inst.get_user_license(uid)
         active_disc = db_inst.get_user_discount(uid)
         public_plans = {
@@ -437,6 +488,9 @@ def create_app(
             "sbp_provider": "platega" if gw_inst.platega.enabled else "sbp_stub",
             "cryptobot_enabled": gw_inst.cryptobot.enabled,
             "stars_enabled": bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip()),
+            "sub_required": not is_sub,
+            "sub_channel_url": ch_cfg["url"],
+            "sub_channel_title": ch_cfg["title"],
         }
 
     @app.post("/v1/webapp/auth_decision")
@@ -469,6 +523,9 @@ def create_app(
     @app.post("/v1/webapp/trial")
     async def webapp_trial(tg_user: dict[str, Any] = Depends(require_webapp_user)) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        is_sub, _ch = await _check_webapp_subscription(uid)
+        if not is_sub:
+            raise HTTPException(status_code=403, detail="Сначала подпишитесь на Telegram-канал NO ITMO.")
         if db_inst.has_used_trial(uid):
             raise HTTPException(status_code=400, detail="Бесплатный тест уже был активирован.")
         lic = db_inst.create_license("trial", tg_user_id=uid)
@@ -512,6 +569,9 @@ def create_app(
         tg_user: dict[str, Any] = Depends(require_webapp_user),
     ) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        is_sub, _ch = await _check_webapp_subscription(uid)
+        if not is_sub:
+            raise HTTPException(status_code=403, detail="Сначала подпишитесь на Telegram-канал NO ITMO.")
         uname = str(tg_user.get("username") or "").strip()
         fname = str(tg_user.get("first_name") or "").strip()
         db_inst.upsert_tg_user(uid, uname, fname)

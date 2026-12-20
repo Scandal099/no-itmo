@@ -25,10 +25,13 @@ from .config import (
     DEFAULT_HOTKEYS,
     STEALTH_TITLE,
     clear_saved_login,
+    direct_api_key_for,
     is_configured,
     load_config,
+    load_history,
     normalize_config,
     save_config,
+    save_history,
 )
 from .hotkeys import HotkeyThread, build_bindings
 from .markdown_render import (
@@ -666,8 +669,9 @@ class OverlayWindow(QtWidgets.QWidget):
         self._cooldown_until = 0.0
         self._next_auto_at = 0.0
 
-        self._history: list[dict[str, str]] = []
-        self._history_idx = -1
+        self._history: list[dict[str, str]] = load_history()
+        self._history_idx = len(self._history) - 1 if self._history else -1
+        self._history_open = False
         self._drag_offset: QtCore.QPoint | None = None
         self._resize_origin: tuple[QtCore.QPoint, QtCore.QRect, QtCore.Qt.Edge] | None = None
         self._hotkey_thread: HotkeyThread | None = None
@@ -757,6 +761,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._tray: QtWidgets.QSystemTrayIcon | None = None
         self._build_ui()
         self._sync_history_button()
+        self._sync_plan_pill()
         self._dissolve = PixelDissolveOverlay(self, cell_size=6, theme_name=self._theme_name)
         self._build_tray()
         self._apply_opacity()
@@ -809,7 +814,8 @@ class OverlayWindow(QtWidgets.QWidget):
 
         self.solve_btn = QtWidgets.QPushButton("Решить F8")
         self.solve_btn.setProperty("variant", "primary")
-        self.solve_btn.setFixedSize(82, 28)
+        self.solve_btn.setFixedHeight(28)
+        self.solve_btn.setMinimumWidth(82)
         self.solve_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.solve_btn.clicked.connect(self.solve_now)
         top.addWidget(self.solve_btn)
@@ -915,8 +921,8 @@ class OverlayWindow(QtWidgets.QWidget):
         self.history_btn = QtWidgets.QPushButton("История ▾")
         self.history_btn.setProperty("variant", "ghost")
         self.history_btn.setFixedHeight(24)
-        self.history_btn.setToolTip("Открыть список прошлых ответов")
-        self.history_btn.clicked.connect(self._open_history_menu)
+        self.history_btn.setToolTip("Открыть или скрыть список прошлых ответов")
+        self.history_btn.clicked.connect(self._toggle_history_drawer)
         st_tools.addWidget(self.history_btn)
 
         self.prev_btn = QtWidgets.QPushButton("‹")
@@ -943,6 +949,46 @@ class OverlayWindow(QtWidgets.QWidget):
         self.clear_btn.clicked.connect(self.clear_answer)
         st_tools.addWidget(self.clear_btn)
         ws.addLayout(st_tools)
+
+        # Встроенная 1-bit выдвижная панель истории ответов (без Win32 QMenu-багов и 100% скрыта из захвата)
+        self._history_panel = QtWidgets.QFrame()
+        self._history_panel.hide()
+        h_lay = QtWidgets.QVBoxLayout(self._history_panel)
+        h_lay.setContentsMargins(7, 6, 7, 6)
+        h_lay.setSpacing(5)
+        h_head = QtWidgets.QHBoxLayout()
+        h_head.setContentsMargins(0, 0, 0, 0)
+        h_head.setSpacing(6)
+        self._history_title = QtWidgets.QLabel("ИСТОРИЯ ОТВЕТОВ")
+        h_head.addWidget(self._history_title)
+        h_head.addStretch(1)
+        self._history_clear_btn = QtWidgets.QPushButton("✕ Очистить")
+        self._history_clear_btn.setProperty("variant", "danger_ghost")
+        self._history_clear_btn.setFixedHeight(20)
+        self._history_clear_btn.clicked.connect(self._clear_history)
+        h_head.addWidget(self._history_clear_btn)
+        self._history_close_btn = QtWidgets.QPushButton("✕")
+        self._history_close_btn.setProperty("variant", "ghost")
+        self._history_close_btn.setFixedSize(20, 20)
+        self._history_close_btn.setToolTip("Свернуть список истории")
+        self._history_close_btn.clicked.connect(self._close_history_drawer)
+        h_head.addWidget(self._history_close_btn)
+        h_lay.addLayout(h_head)
+
+        self._history_scroll = QtWidgets.QScrollArea()
+        self._history_scroll.setWidgetResizable(True)
+        self._history_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self._history_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._history_scroll.setMaximumHeight(190)
+        self._history_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._history_list_host = QtWidgets.QWidget()
+        self._history_list_host.setStyleSheet("background: transparent;")
+        self._history_list_lay = QtWidgets.QVBoxLayout(self._history_list_host)
+        self._history_list_lay.setContentsMargins(0, 0, 2, 0)
+        self._history_list_lay.setSpacing(3)
+        self._history_scroll.setWidget(self._history_list_host)
+        h_lay.addWidget(self._history_scroll)
+        ws.addWidget(self._history_panel)
 
         # Живой 28-полосный 1-bit эквалайзер (виден во время записи звука, скрыт в покое)
         self.audio_eq_bar = _AudioEqualizerBar(self._theme_name)
@@ -1123,6 +1169,9 @@ class OverlayWindow(QtWidgets.QWidget):
         self._sync_listen_button()
         self._sync_auto_button()
         self._sync_click_button()
+        self._style_history_drawer()
+        if self._history_open:
+            self._rebuild_history_drawer()
         self._set_status(self._last_status_text, self._last_status_state)
         self._anchors.set_theme(self._theme_name)
         self._snip.set_theme(self._theme_name)
@@ -1158,6 +1207,8 @@ class OverlayWindow(QtWidgets.QWidget):
         short_s = short_map.get(hk_solve, hk_solve)
         btn_txt = f"Решить {short_s}" if len(short_s) <= 3 else "Решить"
         self.solve_btn.setText(btn_txt)
+        fm_btn = QtGui.QFontMetrics(QtGui.QFont(theme.FONT_PIXEL_NAME, 10, QtGui.QFont.Weight.Medium))
+        self.solve_btn.setFixedWidth(max(82, fm_btn.horizontalAdvance(btn_txt) + 22))
         self.solve_btn.setToolTip(f"Решить активное окно ({hk_solve})")
         self.snip_btn.setToolTip(f"Выделить область мышкой ({hk_snip})")
         src_map = {"system": "ПК", "mic": "Микрофон", "both": "ПК + Микрофон"}
@@ -1422,6 +1473,9 @@ class OverlayWindow(QtWidgets.QWidget):
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         if event.key() == QtCore.Qt.Key.Key_Escape:
+            if self._history_open:
+                self._close_history_drawer()
+                return
             if self._listening:
                 self.cancel_listen()
                 self._set_status("Запись звука отменена", "idle")
@@ -2226,15 +2280,20 @@ class OverlayWindow(QtWidgets.QWidget):
         if gen != self._gen:
             return
         self._last_model = str(meta.get("model", ""))
-        if "credits_left" in meta:
+        if self._is_unlimited_byok_active() or meta.get("unlimited"):
+            self._sync_plan_pill()
+        elif "credits_left" in meta:
+            if isinstance(self._license_info, dict):
+                self._license_info["credits_left"] = int(meta["credits_left"])
+                self._license_info["pro_credits_left"] = int(meta.get("pro_credits_left", self._license_info.get("pro_credits_left", 0)))
+                self._license_info["ultra_credits_left"] = int(meta.get("ultra_credits_left", self._license_info.get("ultra_credits_left", 0)))
             left = int(meta["credits_left"])
             pro = int(meta.get("pro_credits_left", 0))
             ultra = int(meta.get("ultra_credits_left", 0))
             self.plan_pill.setText(f"{left} · P{pro} · U{ultra}" if ultra > 0 else f"{left} · Pro {pro}")
             self.plan_pill.show()
-        elif self.cfg.get("connection_mode") == "direct":
-            self.plan_pill.setText("BYOK · Свой API")
-            self.plan_pill.show()
+        else:
+            self._sync_plan_pill()
 
     def _on_solve_chunk(self, gen: int, chunk: str) -> None:
         if gen != self._gen:
@@ -2297,6 +2356,8 @@ class OverlayWindow(QtWidgets.QWidget):
                         preserve_probe_gray=self._stream_anchors_merged,
                     )
                 self._request_anchor_probe()
+            elif not self._stream_anchors_merged:
+                self._anchors.clear()
             self._last_raw_image = None
             self._last_bounds = None
 
@@ -2393,7 +2454,8 @@ class OverlayWindow(QtWidgets.QWidget):
                     res, gray, shift = match_anchors_frame(snap, frame, prev_gray)
                     if not self._closing:
                         self._bridge.anchor_result.emit(gen, res, gray, shift)
-                except Exception:
+                except Exception as exc:
+                    log.warning("Ошибка трекера плавающих ответов: %s", exc)
                     if not self._closing:
                         self._bridge.anchor_result.emit(gen, None, None, 0)
         finally:
@@ -2546,8 +2608,48 @@ class OverlayWindow(QtWidgets.QWidget):
 
     def _sync_history_button(self) -> None:
         n = len(self._history)
-        self.history_btn.setText(f"История ({n}) ▾" if n > 0 else "История ▾")
-        self.history_btn.setEnabled(n > 0)
+        arrow = "▴" if self._history_open else "▾"
+        self.history_btn.setText(f"История ({n}) {arrow}" if n > 0 else f"История {arrow}")
+        # Кнопка «История» ВСЕГДА кликабельна — даже при пустой истории открывает понятную подсказку
+        self.history_btn.setEnabled(True)
+        self.prev_btn.setEnabled(n > 1 and self._history_idx > 0)
+        self.next_btn.setEnabled(n > 1 and 0 <= self._history_idx < n - 1)
+        self._style_history_drawer()
+
+    def _style_history_drawer(self) -> None:
+        if not hasattr(self, "_history_panel"):
+            return
+        p = theme.get_palette(self._theme_name)
+        self._history_panel.setStyleSheet(
+            f"QFrame {{ background:{p.bg_base}; border:1px solid {p.border_strong}; border-radius:2px; }}"
+        )
+        self._history_title.setStyleSheet(
+            f"font-family:{theme.FONT_MONO}; color:{p.text_secondary}; background:transparent; "
+            f"border:none; font-size:10px; font-weight:700; letter-spacing:0.6px;"
+        )
+        self._history_clear_btn.setStyleSheet(
+            f"QPushButton {{ font-family:{theme.FONT_UI}; color:{p.text_secondary}; background:{p.bg_surface}; "
+            f"border:1px solid {p.border}; border-radius:1px; padding:0 7px; font-size:11px; }}"
+            f"QPushButton:hover {{ color:{p.accent_fg}; background:{p.accent}; border-color:{p.accent}; }}"
+        )
+        self._history_close_btn.setStyleSheet(
+            f"QPushButton {{ font-family:{theme.FONT_MONO}; color:{p.text_secondary}; background:{p.bg_surface}; "
+            f"border:1px solid {p.border}; border-radius:1px; padding:0; font-size:10px; font-weight:700; }}"
+            f"QPushButton:hover {{ color:{p.accent_fg}; background:{p.accent}; border-color:{p.accent}; }}"
+        )
+        if self._history_open:
+            self.history_btn.setStyleSheet(
+                f"QPushButton {{ font-family:{theme.FONT_UI}; background:{p.accent}; color:{p.accent_fg}; "
+                f"border:1px solid {p.accent}; border-radius:2px; padding:2px 8px; font-size:12px; font-weight:600; }}"
+            )
+        else:
+            self.history_btn.setStyleSheet("")
+
+    def _persist_history(self) -> None:
+        try:
+            save_history(self._history)
+        except Exception:
+            pass
 
     def _push_history(self, text: str) -> None:
         if not text:
@@ -2561,46 +2663,130 @@ class OverlayWindow(QtWidgets.QWidget):
                     "preview": self._history_preview(text),
                 }
             )
-            if len(self._history) > 25:
-                self._history = self._history[-25:]
+            if len(self._history) > 30:
+                self._history = self._history[-30:]
+            self._persist_history()
         self._history_idx = len(self._history) - 1
+        self._sync_history_button()
+        if self._history_open:
+            self._rebuild_history_drawer()
+
+    def _rebuild_history_drawer(self) -> None:
+        while self._history_list_lay.count():
+            child = self._history_list_lay.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+
+        p = theme.get_palette(self._theme_name)
+        n = len(self._history)
+        self._history_title.setText(f"ИСТОРИЯ ОТВЕТОВ ({n})")
+        self._history_clear_btn.setVisible(n > 0)
+
+        if n == 0:
+            empty = QtWidgets.QLabel("История пока пуста — нажмите F8 или «Решить», чтобы сохранить ответ.")
+            empty.setWordWrap(True)
+            empty.setStyleSheet(
+                f"font-family:{theme.FONT_UI}; color:{p.text_muted}; background:transparent; "
+                f"border:none; padding:6px 4px; font-size:12px;"
+            )
+            self._history_list_lay.addWidget(empty)
+            self._history_scroll.setFixedHeight(44)
+            return
+
+        # Самые свежие ответы сверху
+        for idx in range(n - 1, -1, -1):
+            item = self._history[idx]
+            is_cur = idx == self._history_idx
+            row_w = QtWidgets.QWidget()
+            row_w.setStyleSheet("background: transparent;")
+            rlay = QtWidgets.QHBoxLayout(row_w)
+            rlay.setContentsMargins(0, 0, 0, 0)
+            rlay.setSpacing(4)
+
+            mark = "✓ " if is_cur else "  "
+            label = f"{mark}{item['time']} · {item['mode']} · {item['preview']}"
+            btn = QtWidgets.QPushButton(label)
+            btn.setFixedHeight(26)
+            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            if is_cur:
+                btn.setStyleSheet(
+                    f"QPushButton {{ text-align:left; font-family:{theme.FONT_UI}; font-size:12px; font-weight:600; "
+                    f"background:{p.accent}; color:{p.accent_fg}; border:1px solid {p.accent}; border-radius:1px; padding:0 8px; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ text-align:left; font-family:{theme.FONT_UI}; font-size:12px; font-weight:500; "
+                    f"background:{p.bg_surface}; color:{p.text_primary}; border:1px solid {p.border}; border-radius:1px; padding:0 8px; }}"
+                    f"QPushButton:hover {{ background:{p.bg_hover}; border-color:{p.border_strong}; }}"
+                )
+            btn.clicked.connect(lambda _c=False, i=idx: self._select_history_index(i))
+            rlay.addWidget(btn, 1)
+
+            del_btn = QtWidgets.QPushButton("✕")
+            del_btn.setFixedSize(22, 26)
+            del_btn.setToolTip("Удалить запись из истории")
+            del_btn.setStyleSheet(
+                f"QPushButton {{ font-family:{theme.FONT_MONO}; font-size:10px; background:{p.bg_surface}; "
+                f"color:{p.text_muted}; border:1px solid {p.border}; border-radius:1px; padding:0; }}"
+                f"QPushButton:hover {{ background:{p.accent}; color:{p.accent_fg}; border-color:{p.accent}; }}"
+            )
+            del_btn.clicked.connect(lambda _c=False, i=idx: self._delete_history_index(i))
+            rlay.addWidget(del_btn)
+            self._history_list_lay.addWidget(row_w)
+
+        row_h = min(190, max(36, n * 29 + 4))
+        self._history_scroll.setFixedHeight(row_h)
+
+    def _toggle_history_drawer(self) -> None:
+        self._history_open = not self._history_open
+        if self._history_open:
+            self._rebuild_history_drawer()
+            self._history_panel.show()
+        else:
+            self._history_panel.hide()
         self._sync_history_button()
 
     def _open_history_menu(self) -> None:
-        if self._busy or not self._history:
+        self._toggle_history_drawer()
+
+    def _close_history_drawer(self) -> None:
+        if self._history_open:
+            self._history_open = False
+            self._history_panel.hide()
+            self._sync_history_button()
+
+    def _delete_history_index(self, idx: int) -> None:
+        if not (0 <= idx < len(self._history)):
             return
-        p = theme.get_palette(self._theme_name)
-        menu = QtWidgets.QMenu(self)
-        menu.setStyleSheet(
-            f"QMenu {{ background:{p.bg_base}; color:{p.text_primary}; border:1px solid {p.border_strong}; padding:4px; "
-            f"font-family:{theme.FONT_UI}; font-size:12px; }}"
-            f"QMenu::item {{ padding:6px 12px; border-radius:1px; }}"
-            f"QMenu::item:selected {{ background:{p.accent}; color:{p.accent_fg}; }}"
-            f"QMenu::separator {{ height:1px; background:{p.border}; margin:4px 6px; }}"
-        )
-        # Самые свежие ответы сверху
-        for idx in range(len(self._history) - 1, -1, -1):
-            item = self._history[idx]
-            mark = "✓ " if idx == self._history_idx else "   "
-            label = f"{mark}{item['time']} · {item['mode']} · {item['preview']}"
-            act = menu.addAction(label)
-            act.triggered.connect(lambda _c=False, i=idx: self._select_history_index(i))
-        menu.addSeparator()
-        clear_act = menu.addAction("✕ Очистить историю")
-        clear_act.triggered.connect(self._clear_history)
-        apply_capture_stealth(menu, bool(self.cfg["ui"].get("exclude_from_capture", True)))
-        pos = self.history_btn.mapToGlobal(QtCore.QPoint(0, self.history_btn.height() + 2))
-        menu.exec(pos)
+        del self._history[idx]
+        if not self._history:
+            self._history_idx = -1
+        elif self._history_idx >= len(self._history):
+            self._history_idx = len(self._history) - 1
+        elif idx < self._history_idx:
+            self._history_idx -= 1
+        self._persist_history()
+        self._sync_history_button()
+        if self._history_open:
+            self._rebuild_history_drawer()
 
     def _select_history_index(self, idx: int) -> None:
-        if self._busy or not (0 <= idx < len(self._history)):
+        if not (0 <= idx < len(self._history)):
+            return
+        if self._busy:
+            self._set_status("Дождитесь завершения ответа (или Esc)", "working")
             return
         self._history_idx = idx
+        self._close_history_drawer()
         self._show_history_item()
+        self._sync_history_button()
 
     def _clear_history(self) -> None:
         self._history.clear()
         self._history_idx = -1
+        self._persist_history()
+        self._close_history_drawer()
         self._sync_history_button()
         if not self._busy:
             self._set_status("История очищена", "idle", animate=True)
@@ -2610,12 +2796,14 @@ class OverlayWindow(QtWidgets.QWidget):
             return
         self._history_idx -= 1
         self._show_history_item()
+        self._sync_history_button()
 
     def _history_next(self) -> None:
         if self._busy or self._history_idx < 0 or self._history_idx >= len(self._history) - 1:
             return
         self._history_idx += 1
         self._show_history_item()
+        self._sync_history_button()
 
     def _show_history_item(self) -> None:
         item = self._history[self._history_idx]
@@ -2712,6 +2900,8 @@ class OverlayWindow(QtWidgets.QWidget):
         save_config(self.cfg)
         if isinstance(lic, dict):
             self._on_profile_loaded(lic)
+        else:
+            self._sync_plan_pill()
         self._apply_opacity()
         self.apply_theme(self.cfg["ui"].get("theme", "dark"), save=False)
         sub_idx = self.subject_combo.findData(self.cfg.get("subject", "auto"))
@@ -2730,22 +2920,33 @@ class OverlayWindow(QtWidgets.QWidget):
             self._sync_hotkey_labels()
         warmup_connection(self.cfg)
 
-    def _on_profile_loaded(self, lic: dict) -> None:
-        self._license_info = lic
-        tg_u = str(lic.get("tg_username") or "").strip().lstrip("@")
-        if tg_u and tg_u != self.cfg.get("tg_username"):
-            self.cfg["tg_username"] = tg_u
-            self._schedule_save()
-        if self.cfg.get("connection_mode") == "direct" and lic.get("allow_byok"):
-            self.plan_pill.setText("BYOK · Свой API")
-        else:
+    def _is_unlimited_byok_active(self) -> bool:
+        return self.cfg.get("connection_mode") == "direct" and bool(direct_api_key_for(self.cfg))
+
+    def _sync_plan_pill(self) -> None:
+        if self._is_unlimited_byok_active():
+            self.plan_pill.setText("∞ · Свой API")
+            self.plan_pill.setToolTip("Безлимитные решения через ваш API-ключ — серверные лимиты не списываются")
+            self.plan_pill.show()
+            return
+        lic = self._license_info
+        if isinstance(lic, dict):
             ultra = int(lic.get("ultra_credits_left", 0))
             self.plan_pill.setText(
                 f"{lic.get('credits_left', 0)} · P{lic.get('pro_credits_left', 0)} · U{ultra}"
                 if ultra > 0
                 else f"{lic.get('credits_left', 0)} · Pro {lic.get('pro_credits_left', 0)}"
             )
-        self.plan_pill.show()
+            self.plan_pill.setToolTip("Остаток серверных решений по тарифу")
+            self.plan_pill.show()
+
+    def _on_profile_loaded(self, lic: dict) -> None:
+        self._license_info = lic
+        tg_u = str(lic.get("tg_username") or "").strip().lstrip("@")
+        if tg_u and tg_u != self.cfg.get("tg_username"):
+            self.cfg["tg_username"] = tg_u
+            self._schedule_save()
+        self._sync_plan_pill()
 
     def _restart_hotkeys(self) -> None:
         if self._hotkey_thread is not None:

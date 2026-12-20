@@ -24,6 +24,7 @@ from .config import (
     GEMINI_FREE_GUIDE_HTML,
     STEALTH_TITLE,
     clear_saved_login,
+    direct_api_key_for,
     normalize_config,
     save_config,
 )
@@ -613,6 +614,9 @@ class SettingsDialog(QtWidgets.QDialog):
         bt_outer.addLayout(bt_lay)
         self.chk_rf_host = QtWidgets.QCheckBox("Через наш РФ-хост NO ITMO (работает в РФ без VPN)")
         bt_outer.addWidget(self.chk_rf_host)
+        self.byok_unlimited_lbl = QtWidgets.QLabel("")
+        self.byok_unlimited_lbl.setWordWrap(True)
+        bt_outer.addWidget(self.byok_unlimited_lbl)
         dir_outer.addWidget(self.byok_tools_box)
 
         self.direct_form_box = QtWidgets.QWidget()
@@ -632,6 +636,12 @@ class SettingsDialog(QtWidgets.QDialog):
         dk_row = QtWidgets.QHBoxLayout()
         self.direct_key_edit = QtWidgets.QLineEdit()
         self.direct_key_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.direct_key_edit.setPlaceholderText("API-ключ (можно 2–3 ключа Gemini через запятую для ротации)")
+        self.direct_key_edit.setToolTip(
+            "Вставьте ключ Google AI Studio (AIza…), OpenRouter (sk-or-…) или несколько ключей через запятую "
+            "для автоматической ротации на gemini-helium при пиковой нагрузке."
+        )
+        self.direct_key_edit.textChanged.connect(self._on_direct_key_changed)
         self.show_key_btn = QtWidgets.QPushButton("Показать")
         self.show_key_btn.setFixedWidth(78)
         self.show_key_btn.clicked.connect(self._toggle_key_echo)
@@ -1078,11 +1088,15 @@ class SettingsDialog(QtWidgets.QDialog):
         self.prov_combo.blockSignals(True)
         self.prov_combo.setCurrentIndex(max(0, pidx))
         self.prov_combo.blockSignals(False)
+        self.direct_key_edit.blockSignals(True)
         self.direct_key_edit.setText(c.get("direct_api_key", ""))
+        self.direct_key_edit.blockSignals(False)
         self.direct_url_edit.setText(c.get("direct_base_url", ""))
         self.model_fast_edit.setText(c.get("direct_model_fast", ""))
         self.model_pro_edit.setText(c.get("direct_model_pro", ""))
         self.model_ultra_edit.setText(c.get("direct_model_ultra", ""))
+        self._sync_byok_ui()
+        self._render_license_card(self._lic)
 
         sidx = self.scope_combo.findData(c.get("capture_scope", "active_window"))
         self.scope_combo.setCurrentIndex(max(0, sidx))
@@ -1107,6 +1121,51 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _update_mode_stack(self) -> None:
         self.mode_stack.setCurrentIndex(0 if self.rb_server.isChecked() else 1)
+        if hasattr(self, "lic_card"):
+            self._render_license_card(self._lic)
+
+    def _on_direct_key_changed(self, text: str) -> None:
+        key = text.strip()
+        if key:
+            # Автоопределение провайдера по формату вставленного ключа
+            detected: str | None = None
+            if key.startswith("sk-or-"):
+                detected = "openrouter"
+            elif key.startswith("sk-ant-"):
+                detected = "anthropic"
+            elif key.startswith(("AIza", "AQ.")):
+                detected = "gemini"
+            if detected and self.prov_combo.currentData() != detected:
+                idx = self.prov_combo.findData(detected)
+                if idx >= 0:
+                    self.prov_combo.setCurrentIndex(idx)
+            if self._has_byok() and not self.rb_direct.isChecked():
+                self.rb_direct.setChecked(True)
+        self._sync_byok_unlimited_banner()
+        self._render_license_card(self._lic)
+
+    def _sync_byok_unlimited_banner(self) -> None:
+        if not hasattr(self, "byok_unlimited_lbl"):
+            return
+        p = theme.get_palette(self._theme_name)
+        has_key = bool(self.direct_key_edit.text().strip()) or bool(direct_api_key_for(self._cfg))
+        if has_key:
+            self.byok_unlimited_lbl.setText(
+                "∞ БЕЗЛИМИТНЫЕ РЕШЕНИЯ АКТИВНЫ — запросы идут через ваш API-ключ, лимиты NO ITMO не списываются"
+            )
+            self.byok_unlimited_lbl.setStyleSheet(
+                f"font-family:{theme.FONT_MONO}; background:{p.ans_card_bg}; color:{p.ans_card_text}; "
+                f"border:1px solid {p.ans_card_border}; border-left:3px solid {p.ans_card_rail}; "
+                f"border-radius:2px; padding:6px 10px; font-size:11px; font-weight:700;"
+            )
+        else:
+            self.byok_unlimited_lbl.setText(
+                "Вставьте свой API-ключ ниже — решения станут бесконечными (∞), без списания лимитов NO ITMO."
+            )
+            self.byok_unlimited_lbl.setStyleSheet(
+                f"font-family:{theme.FONT_UI}; background:{p.bg_surface}; color:{p.text_secondary}; "
+                f"border:1px solid {p.border}; border-radius:2px; padding:6px 10px; font-size:11.5px;"
+            )
 
     def _on_provider_changed(self) -> None:
         pk = self.prov_combo.currentData()
@@ -1140,6 +1199,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.byok_lock_box.setVisible(not unlocked)
         self.byok_tools_box.setVisible(unlocked)
         self.direct_form_box.setEnabled(unlocked)
+        self._sync_byok_unlimited_banner()
 
     def _apply_free_gemini_preset(self) -> None:
         idx = self.prov_combo.findData("gemini")
@@ -1210,6 +1270,28 @@ class SettingsDialog(QtWidgets.QDialog):
         ultra_part = f"  ·  Ultra: <b>{ultra_left}</b>" if ultra_left > 0 else ""
         byok_tag = " · <b>Свой API + РФ-хост ✓</b>" if lic.get("allow_byok") else ""
         plan_title = html.escape(str(lic.get("plan_title") or lic.get("plan") or "Активен"))
+        entered_key = (
+            self.direct_key_edit.text().strip()
+            if hasattr(self, "direct_key_edit")
+            else str(self._cfg.get("direct_api_key", "") or "").strip()
+        )
+        using_own_api = (
+            bool(lic.get("allow_byok"))
+            and bool(entered_key or direct_api_key_for(self._cfg))
+            and (self.rb_direct.isChecked() if hasattr(self, "rb_direct") else self._cfg.get("connection_mode") == "direct")
+        )
+        if using_own_api:
+            quota_html = (
+                f"<div style='margin-top:4px;font-size:13px;'>"
+                f"Решения: <b>∞ Безлимит (Свой API)</b></div>"
+                f"<div style='margin-top:2px;font-size:11px;opacity:0.82;'>"
+                f"Серверный резерв (не тратится): Fast {fast_left} · Pro {pro_left}{ultra_part}</div>"
+            )
+        else:
+            quota_html = (
+                f"<div style='margin-top:4px;font-size:13px;'>"
+                f"Осталось решений — Fast: <b>{fast_left}</b>  ·  Pro: <b>{pro_left}</b>{ultra_part}</div>"
+            )
 
         self.lic_card.setStyleSheet(
             f"background:{p.ans_card_bg};border:1px solid {p.ans_card_border};"
@@ -1220,8 +1302,7 @@ class SettingsDialog(QtWidgets.QDialog):
             f"<div style='font-family:\"{theme.FONT_MONO_NAME}\",Consolas,monospace;font-size:13px;font-weight:700;color:{p.ans_card_text};'>"
             f"✓ {user_disp}</div>"
             f"<div style='margin-top:6px;font-size:12.5px;'>Тариф: <b>{plan_title}</b>{byok_tag}</div>"
-            f"<div style='margin-top:4px;font-size:13px;'>"
-            f"Осталось решений — Fast: <b>{fast_left}</b>  ·  Pro: <b>{pro_left}</b>{ultra_part}</div>"
+            f"{quota_html}"
             f"<div style='margin-top:4px;font-size:11.5px;opacity:0.85;'>"
             f"Действует до: <b>{exp}</b>  ·  Устройства: <b>{lic.get('devices_used', 1)}/{lic.get('max_devices', 2)}</b></div>"
         )
@@ -1294,6 +1375,12 @@ class SettingsDialog(QtWidgets.QDialog):
                 self.error_lbl.setText(
                     "Режим «Свой API» требует активированный тариф «Свой API · Навсегда» (2500 ₽)."
                 )
+                return
+            if not new_cfg["direct_api_key"] and not direct_api_key_for(new_cfg):
+                self.error_lbl.setText(
+                    "Вставьте ваш API-ключ (или переключитесь на «Лицензионный ключ»)."
+                )
+                self.direct_key_edit.setFocus()
                 return
             if not new_cfg["direct_base_url"].startswith(("http://", "https://")):
                 self.error_lbl.setText("Base URL должен начинаться с http:// или https://")

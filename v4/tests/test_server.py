@@ -712,6 +712,123 @@ class ServerTests(unittest.TestCase):
         self.assertIn("МАЛО ТОКЕНОВ", html_low)
         self.assertNotIn("МАЛО ТОКЕНОВ", html_ok)
 
+    def test_required_channel_subscription_gate(self) -> None:
+        """Проверка настроек ТГК, парсера статусов ChatMember и автопроверки подписки в Mini App API."""
+        import time as _time
+        from urllib.parse import parse_qs, urlencode, urlparse
+
+        from server import admin_bot, bot as user_bot
+        from server.db import (
+            DEFAULT_REQUIRED_CHANNEL_URL,
+            is_member_status_subscribed,
+            resolve_required_channel,
+        )
+
+        # 1. Проверка чистого парсера статусов Telegram ChatMember
+        self.assertTrue(is_member_status_subscribed("creator"))
+        self.assertTrue(is_member_status_subscribed("administrator"))
+        self.assertTrue(is_member_status_subscribed("member"))
+        self.assertTrue(is_member_status_subscribed("ChatMemberStatus.MEMBER"))
+        self.assertTrue(is_member_status_subscribed("restricted", True))
+        self.assertFalse(is_member_status_subscribed("restricted", False))
+        self.assertFalse(is_member_status_subscribed("left"))
+        self.assertFalse(is_member_status_subscribed("kicked"))
+        self.assertFalse(is_member_status_subscribed(""))
+
+        # 2. Дефолтная ссылка и fail-open пока ID канала не привязан
+        ch0 = resolve_required_channel(self.db)
+        self.assertEqual(ch0["url"], DEFAULT_REQUIRED_CHANNEL_URL)
+        self.assertTrue(ch0["enabled"])
+        self.assertFalse(ch0["active"])
+
+        self.db.set_setting("req_channel_id", "-1002233445566")
+        self.db.set_setting("req_channel_title", "NO ITMO Official")
+        ch1 = resolve_required_channel(self.db)
+        self.assertTrue(ch1["active"])
+        self.assertEqual(ch1["chat_id"], "-1002233445566")
+        self.assertEqual(ch1["title"], "NO ITMO Official")
+
+        self.db.set_setting("req_channel_enabled", "0")
+        self.assertFalse(resolve_required_channel(self.db)["active"])
+        self.db.set_setting("req_channel_enabled", "1")
+
+        # 3. Проверка Mini App API (/v1/webapp/bootstrap и /v1/webapp/trial) через локальный мок Telegram Bot API
+        tg_state = {"mode": "left", "calls": 0}
+
+        class MockTgHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                tg_state["calls"] += 1
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                if tg_state["mode"] == "left":
+                    body = {"ok": True, "result": {"status": "left", "user": {"id": int(qs["user_id"][0])}}}
+                elif tg_state["mode"] == "member":
+                    body = {"ok": True, "result": {"status": "member", "user": {"id": int(qs["user_id"][0])}}}
+                else:
+                    body = {"ok": False, "error_code": 400, "description": "Bad Request: member list is inaccessible"}
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        tg_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockTgHandler)
+        tg_port = tg_srv.server_address[1]
+        threading.Thread(target=tg_srv.serve_forever, daemon=True).start()
+
+        prev_env = {k: os.environ.get(k) for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_API_BASE")}
+        os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TEST_SUB_GATE_TOKEN"
+        os.environ["TELEGRAM_API_BASE"] = f"http://127.0.0.1:{tg_port}"
+        try:
+            router = LLMRouter(api_key="sk-or-test")
+            app = create_app(db=self.db, router=router)
+
+            user_json = json.dumps({"id": 771122, "username": "sub_tester", "first_name": "Sub"}, separators=(",", ":"))
+            fields = {"auth_date": str(int(_time.time())), "query_id": "SUB1", "user": user_json}
+            dcs = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+            tg_secret = hmac.new(b"WebAppData", os.environ["TELEGRAM_BOT_TOKEN"].encode(), hashlib.sha256).digest()
+            fields["hash"] = hmac.new(tg_secret, dcs.encode(), hashlib.sha256).hexdigest()
+            init_data = urlencode(fields)
+            hdrs = {"X-Telegram-Init-Data": init_data}
+
+            with TestClient(app) as client:
+                # Не подписан -> sub_required=True и /trial заблокирован 403
+                r1 = client.get("/v1/webapp/bootstrap", headers=hdrs)
+                self.assertEqual(r1.status_code, 200)
+                self.assertTrue(r1.json()["sub_required"])
+                self.assertEqual(r1.json()["sub_channel_url"], DEFAULT_REQUIRED_CHANNEL_URL)
+                self.assertEqual(client.post("/v1/webapp/trial", headers=hdrs).status_code, 403)
+
+                # Подписался -> ?check_sub=1 мгновенно снимает блок и /trial проходит (200)
+                tg_state["mode"] = "member"
+                r2 = client.get("/v1/webapp/bootstrap?check_sub=1", headers=hdrs)
+                self.assertEqual(r2.status_code, 200)
+                self.assertFalse(r2.json()["sub_required"])
+                r_tr = client.post("/v1/webapp/trial", headers=hdrs)
+                self.assertEqual(r_tr.status_code, 200)
+
+                # Ошибка прав администратора (member list is inaccessible) -> мягкий fail-open (не ломает пользователей)
+                tg_state["mode"] = "no_admin"
+                r3 = client.get("/v1/webapp/bootstrap?check_sub=1", headers=hdrs)
+                self.assertEqual(r3.status_code, 200)
+                self.assertFalse(r3.json()["sub_required"])
+
+            # Убеждаемся, что модули bot и admin_bot чисто импортируются и содержат нужные функции
+            self.assertTrue(callable(user_bot.run_bot))
+            self.assertTrue(callable(admin_bot.notify_admin_text))
+        finally:
+            tg_srv.shutdown()
+            tg_srv.server_close()
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

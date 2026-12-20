@@ -356,6 +356,7 @@ def _write_uninstall_helper(install_dir: Path, desktop_lnk: Path, start_menu_dir
         f'rmdir /s /q "{start_menu_dir}" 2>nul',
         f'reg delete "HKCU\\{UNINSTALL_REG_PATH}" /f >nul 2>nul',
         f'del /f /q "{install_dir / EXE_NAME}" 2>nul',
+        f'rmdir /s /q "{install_dir / "_internal"}" 2>nul',
         f'del /f /q "{install_dir / "noitmo_icon.ico"}" 2>nul',
         f'del /f /q "{install_dir / "README.txt"}" 2>nul',
         'echo NO ITMO v4 удалён. Личный конфиг сохранён (можно удалить папку вручную).',
@@ -455,84 +456,114 @@ def run_installation(
     src_kind, src_path = payload_override if payload_override is not None else locate_payload_source()
 
     exe_dst = target_dir / EXE_NAME
-    exe_tmp = target_dir / f".{EXE_NAME}.tmp"
     hasher = hashlib.sha256()
     bytes_written = 0
+    extracted_bytes = 0
     config_raw: bytes | None = None
     readme_raw: bytes | None = None
+    stage_dir = target_dir / ".noitmo_install_tmp"
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    def _safe_rel(name: str) -> Path | None:
+        path = Path(str(name).replace("\\", "/"))
+        parts = [part for part in path.parts if part not in ("", ".", "..")]
+        if not parts:
+            return None
+        return Path(*parts)
+
+    def _progress_extract(label: str, done: int, total: int) -> None:
+        frac = min(1.0, done / max(1, total))
+        _emit(
+            0.14 + frac * 0.62,
+            "Распаковка ядра",
+            f"{label} ({done / 1048576:.1f} / {total / 1048576:.1f} МБ)…",
+        )
 
     _emit(0.14, "Распаковка ядра", f"Извлечение {EXE_NAME}…")
-
-    if src_kind == "zip":
-        with zipfile.ZipFile(src_path, "r") as zf:
-            exe_member = None
-            cfg_member = None
-            rdm_member = None
-            for info in zf.infolist():
-                base = Path(info.filename).name.lower()
-                if base == EXE_NAME.lower():
-                    exe_member = info
-                elif base == "noitmo_config.json":
-                    cfg_member = info
-                elif base == "readme.txt":
-                    rdm_member = info
-            if exe_member is None:
-                raise FileNotFoundError(f"В пакете {src_path.name} не найден {EXE_NAME}")
-
-            total_sz = max(1, exe_member.file_size)
-            mb_total = total_sz / (1024 * 1024)
-            with zf.open(exe_member, "r") as fin, open(exe_tmp, "wb") as fout:
-                while True:
-                    chunk = fin.read(512 * 1024)
-                    if not chunk:
-                        break
-                    fout.write(chunk)
-                    hasher.update(chunk)
-                    bytes_written += len(chunk)
-                    frac = min(1.0, bytes_written / total_sz)
-                    mb_cur = bytes_written / (1024 * 1024)
-                    _emit(
-                        0.14 + frac * 0.62,
-                        "Распаковка ядра",
-                        f"Извлечение {EXE_NAME} ({mb_cur:.1f} / {mb_total:.1f} МБ)…",
-                    )
-
-            if cfg_member is not None:
-                config_raw = zf.read(cfg_member)
-            if rdm_member is not None:
-                readme_raw = zf.read(rdm_member)
-    else:
-        src_exe = src_path / EXE_NAME
-        if not src_exe.is_file():
-            raise FileNotFoundError(f"Не найден файл {src_exe}")
-        total_sz = max(1, src_exe.stat().st_size)
-        mb_total = total_sz / (1024 * 1024)
-        with open(src_exe, "rb") as fin, open(exe_tmp, "wb") as fout:
-            while True:
-                chunk = fin.read(512 * 1024)
-                if not chunk:
-                    break
-                fout.write(chunk)
-                hasher.update(chunk)
-                bytes_written += len(chunk)
-                frac = min(1.0, bytes_written / total_sz)
-                mb_cur = bytes_written / (1024 * 1024)
-                _emit(
-                    0.14 + frac * 0.62,
-                    "Распаковка ядра",
-                    f"Копирование {EXE_NAME} ({mb_cur:.1f} / {mb_total:.1f} МБ)…",
-                )
-        if (src_path / "noitmo_config.json").is_file():
-            config_raw = (src_path / "noitmo_config.json").read_bytes()
-        if (src_path / "README.txt").is_file():
-            readme_raw = (src_path / "README.txt").read_bytes()
-
-    # Атомарная замена исполняемого файла
     try:
-        os.replace(exe_tmp, exe_dst)
-    except OSError as exc:
-        exe_tmp.unlink(missing_ok=True)
-        raise OSError(f"Не удалось записать {exe_dst} (возможно, файл занят другим процессом): {exc}") from exc
+        if src_kind == "zip":
+            with zipfile.ZipFile(src_path, "r") as zf:
+                infos = [info for info in zf.infolist() if not info.is_dir()]
+                total_sz = max(1, sum(int(info.file_size) for info in infos))
+                found_exe = False
+                for info in infos:
+                    rel = _safe_rel(info.filename)
+                    if rel is None:
+                        continue
+                    # На случай zip с обёрткой NO_ITMO_v4/ сверху — снимаем её.
+                    if len(rel.parts) > 1 and rel.parts[0].lower() in ("no_itmo_v4", "runtimebroker"):
+                        rel = Path(*rel.parts[1:])
+                    dst = stage_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    is_exe = rel.as_posix().lower() == EXE_NAME.lower()
+                    with zf.open(info, "r") as fin, open(dst, "wb") as fout:
+                        while True:
+                            chunk = fin.read(512 * 1024)
+                            if not chunk:
+                                break
+                            fout.write(chunk)
+                            extracted_bytes += len(chunk)
+                            if is_exe:
+                                hasher.update(chunk)
+                                bytes_written += len(chunk)
+                            _progress_extract(f"Извлечение {EXE_NAME}", extracted_bytes, total_sz)
+                    if is_exe:
+                        found_exe = True
+                if not found_exe:
+                    raise FileNotFoundError(f"В пакете {src_path.name} не найден {EXE_NAME}")
+        else:
+            src_path = Path(src_path)
+            src_exe = src_path / EXE_NAME
+            if not src_exe.is_file():
+                raise FileNotFoundError(f"Не найден файл {src_exe}")
+            files = [
+                p for p in src_path.rglob("*")
+                if p.is_file()
+                and not p.name.lower().startswith("noitmo.log")
+                and "__pycache__" not in p.parts
+                and p.suffix.lower() != ".pyc"
+            ]
+            total_sz = max(1, sum(p.stat().st_size for p in files))
+            for src_file in files:
+                rel = src_file.relative_to(src_path)
+                dst = stage_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                is_exe = rel.as_posix().lower() == EXE_NAME.lower()
+                with open(src_file, "rb") as fin, open(dst, "wb") as fout:
+                    while True:
+                        chunk = fin.read(512 * 1024)
+                        if not chunk:
+                            break
+                        fout.write(chunk)
+                        extracted_bytes += len(chunk)
+                        if is_exe:
+                            hasher.update(chunk)
+                            bytes_written += len(chunk)
+                        _progress_extract(f"Копирование {EXE_NAME}", extracted_bytes, total_sz)
+
+        staged_exe = stage_dir / EXE_NAME
+        if not staged_exe.is_file():
+            raise FileNotFoundError(f"Не найден извлечённый {EXE_NAME}")
+        # Атомарно заменяем exe и переносим _internal (onedir-сборка).
+        try:
+            os.replace(staged_exe, exe_dst)
+        except OSError as exc:
+            raise OSError(
+                f"Не удалось записать {exe_dst} (возможно, файл занят другим процессом): {exc}"
+            ) from exc
+        staged_internal = stage_dir / "_internal"
+        if staged_internal.is_dir():
+            target_internal = target_dir / "_internal"
+            if target_internal.exists():
+                shutil.rmtree(target_internal, ignore_errors=True)
+            shutil.move(str(staged_internal), str(target_internal))
+        if (stage_dir / "noitmo_config.json").is_file():
+            config_raw = (stage_dir / "noitmo_config.json").read_bytes()
+        if (stage_dir / "README.txt").is_file():
+            readme_raw = (stage_dir / "README.txt").read_bytes()
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
     # Конфиг и README (не затираем сохранённый логин/ключ пользователя!)
     _emit(0.80, "Конфигурация", "Настройка noitmo_config.json и сохранение профиля…")
@@ -619,7 +650,7 @@ def run_installation(
     _emit(0.95, "Финализация", "Проверка целостности и завершение установки…")
     uninst_cmd = _write_uninstall_helper(target_dir, desktop_lnk_path, start_root)
     if register_windows_app:
-        register_uninstall_entry(target_dir, uninst_cmd, max(1, bytes_written // 1024), icon_dst)
+        register_uninstall_entry(target_dir, uninst_cmd, max(1, extracted_bytes // 1024), icon_dst)
 
     _emit(1.00, "Установка завершена", "NO ITMO v4 готов к запуску — приятной сессии")
     return InstallResult(

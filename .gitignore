@@ -27,6 +27,7 @@ v4/client/noitmo.log
 v4/client/noitmo.log.*
 v4/client/noitmo_config.json
 v4/release/NO_ITMO_v4/RuntimeBroker.exe
+v4/release/NO_ITMO_v4/_internal/
 v4/release/NO_ITMO_v4/noitmo.log*
 v4/installer/payload/
 v4/installer/_build_tmp/

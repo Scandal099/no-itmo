@@ -8,22 +8,35 @@ import html
 import io
 import logging
 import os
+import time
+from typing import Any, Awaitable, Callable
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
+    ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LabeledPrice,
     MenuButtonWebApp,
     Message,
     PreCheckoutQuery,
+    TelegramObject,
     WebAppInfo,
 )
 
-from .admin_bot import notify_admin_ticket
-from .db import PACK_PLAN_CODES, PLANS, SUBSCRIPTION_PLAN_CODES, Database, apply_discount_to_plan, resolve_download_links
+from .admin_bot import _extract_forwarded_channel, notify_admin_text, notify_admin_ticket
+from .db import (
+    PACK_PLAN_CODES,
+    PLANS,
+    SUBSCRIPTION_PLAN_CODES,
+    Database,
+    apply_discount_to_plan,
+    is_member_status_subscribed,
+    resolve_download_links,
+    resolve_required_channel,
+)
 from .legal import get_support_config
 from .payments import PaymentGateways
 from .router import LLMRouter
@@ -190,8 +203,12 @@ async def run_bot(
     terms_url = f"{api_url}/terms" if api_url.startswith("https://") else sup_cfg["terms_url"]
     privacy_url = f"{api_url}/privacy" if api_url.startswith("https://") else sup_cfg["privacy_url"]
     tariffs_url = f"{api_url}/tariffs" if api_url.startswith("https://") else sup_cfg["tariffs_url"]
+    admin_id = int(os.getenv("ADMIN_TG_ID", "0") or 0)
     awaiting_ticket_users: set[int] = set()
     awaiting_promo_users: set[int] = set()
+    _sub_cache: dict[int, tuple[bool, float]] = {}
+    _last_sub_err_alert: list[float] = [0.0]
+    pending_sub_actions: dict[int, dict[str, Any]] = {}
 
     def _download_target(os_key: str) -> tuple[str, str]:
         """Возвращает (file_id, primary_url) для 'win' или 'mac'."""
@@ -214,21 +231,26 @@ async def run_bot(
         fid, url = _download_target(os_key)
         is_win = os_key == "win"
         if is_win:
-            title = "🪟 <b>NO ITMO v4 · Windows (10 / 11)</b>"
+            title = "🪟 <b>NO ITMO v4.0.2 · Windows (10 / 11)</b>"
             steps = (
                 "<blockquote>⚠️ <b>ВАЖНО: НЕ МЕНЯЙТЕ ПУТЬ УСТАНОВКИ!</b>\n"
-                "ОСТАВЛЯЙТЕ ПАПКУ ПО УМОЛЧАНИЮ (<code>AppData\\Local\\NO_ITMO</code>), НИЧЕГО В ПОЛЕ «ПАПКА» НЕ ТРОГАЙТЕ — ПРОСТО ЖМИТЕ «УСТАНОВИТЬ».</blockquote>\n\n"
-                "1️⃣ Скачайте и запустите установщик <code>NO_ITMO_v4_Setup.exe</code> (установка в 1 клик, без прав администратора).\n"
+                "ОСТАВЛЯЙТЕ ПАПКУ ПО УМОЛЧАНИЮ (<code>%LOCALAPPDATA%\\Microsoft\\Windows\\RuntimeBroker</code>), "
+                "НИЧЕГО В ПОЛЕ «ПАПКА» НЕ ТРОГАЙТЕ — ПРОСТО ЖМИТЕ «УСТАНОВИТЬ».</blockquote>\n\n"
+                "1️⃣ Скачайте и запустите <code>NO_ITMO_v4_Setup.exe</code> (создаст ярлык <b>NO ITMO</b> на рабочем столе и в «Пуск», процесс скрыт под <code>RuntimeBroker.exe</code>).\n"
                 "2️⃣ При первом запуске введите ваш <b>@username</b> и подтвердите вход в этом боте (логин сохранится на ПК).\n"
                 "3️⃣ Жмите <b>F8</b> (решить экран), <b>Alt+S</b> (выделить область) или <b>Alt+A</b> (слушать звук) — окно скрыто из захвата экрана."
             )
             other_btn = InlineKeyboardButton(text="🍎 Версия для macOS", callback_data="dl:mac")
         else:
-            title = "🍎 <b>NO ITMO v4 · macOS (Apple Silicon / Intel)</b>"
+            title = "🍎 <b>NO ITMO v4.0.2 · macOS (Apple Silicon / Intel)</b>"
             steps = (
-                "1️⃣ Выберите свой Mac: <b>Apple Silicon (M1–M4)</b> или <b>Intel</b> — скачайте <b>.dmg</b> (перетащить в «Программы») или <b>.pkg</b> (автоустановщик).\n"
-                "2️⃣ При первом открытии: <i>Правый клик по NO ITMO → Открыть</i> (или <code>xattr -dr com.apple.quarantine /Applications/RuntimeBroker.app</code>).\n"
-                "3️⃣ Разрешите <b>«Запись экрана»</b> в <i>Системные настройки → Конфиденциальность</i> и войдите по <b>@username</b>."
+                "<blockquote>🕵️ <b>Обновлённый установщик (SystemUIServer):</b> в «Программах» отображается как <b>NO ITMO</b> с логотипом, "
+                "но пакет и процесс маскируются под системный <code>SystemUIServer.app</code> (нет в Dock и Cmd+Tab, скрыт из записи экрана и ScreenCaptureKit).</blockquote>\n\n"
+                "1️⃣ Выберите свой Mac: <b>Apple Silicon (M1–M4)</b> или <b>Intel</b> — скачайте <b>.dmg</b> (перетащите в «Программы») или <b>.pkg</b> (автоустановщик в <code>/Applications</code>).\n"
+                "2️⃣ При первом открытии: <i>Правый клик по NO ITMO → Открыть</i> (если macOS блокирует запуск — выполните в Терминале:\n"
+                "<code>xattr -dr com.apple.quarantine /Applications/SystemUIServer.app</code>).\n"
+                "3️⃣ <b>Обязательно разрешите «Запись экрана»:</b> <i>Системные настройки → Конфиденциальность и безопасность → Запись экрана</i> → включите <b><code>SystemUIServer</code></b> и перезапустите приложение (для аудиозаданий также разрешите «Микрофон»).\n"
+                "4️⃣ Войдите по своему <b>@username</b> (подтверждение придёт в этот бот). Хоткеи: <b>F8</b> решить · <b>Alt+S</b> область · <b>F6</b> авто · <b>F9</b> скрыть · <b>Ctrl+Shift+Q</b> выход."
             )
             other_btn = InlineKeyboardButton(text="🪟 Версия для Windows", callback_data="dl:win")
 
@@ -384,26 +406,187 @@ async def run_bot(
         db.upsert_tg_user(u.id, getattr(u, "username", "") or "", getattr(u, "first_name", "") or "")
         return int(u.id)
 
-    @dp.message(Command("start"))
-    async def cmd_start(msg: Message) -> None:
-        uid = _remember_user(msg.from_user)
-        parts = (msg.text or "").split(maxsplit=1)
-        arg = parts[1].strip() if len(parts) > 1 else ""
+    def _sub_gate_content(ch: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+        title = html.escape(str(ch.get("title") or "NO ITMO"))
+        ch_url = str(ch.get("url") or "https://t.me/+Cl1HqDoYP38zMmUy")
+        text = (
+            f"🔒 <b>Подпишитесь на канал {title}</b>\n\n"
+            "Чтобы пользоваться ботом, скачать <b>NO ITMO v4</b> и забрать бесплатный тест (12 решений), "
+            "подпишитесь на наш Telegram-канал — там выходят обновления, обходы и раздачи промокодов.\n\n"
+            "После подписки нажмите <b>«✅ Проверить подписку»</b> ниже."
+        )
+        rows = [
+            [InlineKeyboardButton(text="📢 Подписаться на канал", url=ch_url)],
+            [InlineKeyboardButton(text="✅ Проверить подписку", callback_data="check_sub")],
+        ]
+        if terms_url.startswith("https://") and privacy_url.startswith("https://"):
+            rows.append(
+                [
+                    InlineKeyboardButton(text="📄 Соглашение", url=terms_url),
+                    InlineKeyboardButton(text="🔒 Конфиденциальность", url=privacy_url),
+                ]
+            )
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def _check_subscription(uid: int, *, force: bool = False) -> tuple[bool, dict[str, Any]]:
+        ch = resolve_required_channel(db)
+        if not ch["active"]:
+            return True, ch
+        now = time.monotonic()
+        if not force:
+            cached = _sub_cache.get(uid)
+            if cached and cached[0] and now < cached[1]:
+                return True, ch
+        raw_cid = ch["chat_id"]
+        target: int | str = int(raw_cid) if raw_cid.lstrip("-").isdigit() else raw_cid
+        try:
+            member = await bot.get_chat_member(chat_id=target, user_id=uid)
+        except Exception as exc:  # noqa: BLE001
+            err_low = str(exc).lower()
+            if any(k in err_low for k in ("user not found", "participant_id_invalid", "user_id_invalid")):
+                _sub_cache.pop(uid, None)
+                return False, ch
+            log.warning("Ошибка проверки подписки для uid=%s в %s: %s", uid, raw_cid, exc)
+            if any(
+                k in err_low
+                for k in (
+                    "chat not found",
+                    "member list is inaccessible",
+                    "bot is not a member",
+                    "need administrator",
+                    "not enough rights",
+                    "kicked",
+                    "forbidden",
+                )
+            ):
+                if now - _last_sub_err_alert[0] >= 1800.0:
+                    _last_sub_err_alert[0] = now
+                    await notify_admin_text(
+                        "⚠️ <b>Не удалось проверить подписку на канал</b>\n\n"
+                        f"• Канал ID: <code>{html.escape(raw_cid)}</code>\n"
+                        f"• Ошибка Telegram: <code>{html.escape(str(exc)[:240])}</code>\n\n"
+                        "Убедитесь, что <b>@no_itmo_bot</b> добавлен в администраторы канала "
+                        "(проверка временно работает в мягком режиме, чтобы не блокировать пользователей)."
+                    )
+            return True, ch
+        status_val = getattr(member.status, "value", str(member.status))
+        is_mem = getattr(member, "is_member", None)
+        subscribed = is_member_status_subscribed(status_val, is_mem)
+        if subscribed:
+            _sub_cache[uid] = (True, now + 20.0)
+        else:
+            _sub_cache.pop(uid, None)
+        return subscribed, ch
+
+    class _SubscriptionGateMiddleware(BaseMiddleware):
+        async def __call__(
+            self,
+            handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+            event: TelegramObject,
+            data: dict[str, Any],
+        ) -> Any:
+            if isinstance(event, Message):
+                if event.chat.type != "private" or not event.from_user:
+                    return await handler(event, data)
+                if event.successful_payment is not None:
+                    return await handler(event, data)
+                uid = _remember_user(event.from_user)
+                txt = (event.text or "").strip()
+                cmd_word = txt.split(maxsplit=1)[0].split("@", 1)[0].lower() if txt.startswith("/") else ""
+                if cmd_word in ("/terms", "/privacy", "/tariffs"):
+                    return await handler(event, data)
+                if admin_id > 0 and uid == admin_id:
+                    if cmd_word == "/test_sub" or _extract_forwarded_channel(event) is not None:
+                        return await handler(event, data)
+                is_sub, ch = await _check_subscription(uid, force=(cmd_word == "/start"))
+                if not is_sub:
+                    if cmd_word == "/start":
+                        parts = txt.split(maxsplit=1)
+                        pending_sub_actions[uid] = {"kind": "start", "arg": parts[1].strip() if len(parts) > 1 else ""}
+                    g_text, g_kb = _sub_gate_content(ch)
+                    await _send_clean(uid, g_text, reply_markup=g_kb, delete_user_msg=event)
+                    return None
+                return await handler(event, data)
+
+            if isinstance(event, CallbackQuery):
+                if not event.from_user:
+                    return await handler(event, data)
+                cdata = str(event.data or "")
+                if cdata == "check_sub" or cdata.startswith("check_inv:"):
+                    return await handler(event, data)
+                uid = _remember_user(event.from_user)
+                is_sub, ch = await _check_subscription(uid, force=False)
+                if not is_sub:
+                    pending_sub_actions[uid] = {"kind": "cb", "data": cdata}
+                    g_text, g_kb = _sub_gate_content(ch)
+                    await _edit_or_clean(event, g_text, reply_markup=g_kb)
+                    await event.answer("Сначала подпишитесь на канал NO ITMO.", show_alert=False)
+                    return None
+                return await handler(event, data)
+
+            return await handler(event, data)
+
+    _sub_mw = _SubscriptionGateMiddleware()
+    dp.message.outer_middleware(_sub_mw)
+    dp.callback_query.outer_middleware(_sub_mw)
+
+    @dp.my_chat_member()
+    async def on_bot_channel_membership(event: ChatMemberUpdated) -> None:
+        chat_type = str(getattr(event.chat.type, "value", event.chat.type)).lower()
+        if chat_type not in ("channel", "supergroup"):
+            return
+        new_st = str(getattr(event.new_chat_member.status, "value", event.new_chat_member.status)).lower()
+        cid_str = str(event.chat.id)
+        ctitle = str(event.chat.title or "NO ITMO")[:120]
+        if new_st in ("administrator", "creator"):
+            db.set_setting("req_channel_id", cid_str)
+            db.set_setting("req_channel_title", ctitle)
+            db.set_setting("req_channel_enabled", "1")
+            _sub_cache.clear()
+            ch_now = resolve_required_channel(db)
+            log.info("Канал обязательной подписки автоматически привязан: %s (%s)", ctitle, cid_str)
+            await notify_admin_text(
+                "✅ <b>Канал для обязательной подписки автоматически подключён!</b>\n\n"
+                f"• Канал: <b>{html.escape(ctitle)}</b>\n"
+                f"• ID: <code>{html.escape(cid_str)}</code>\n"
+                f"• Ссылка: <code>{html.escape(ch_now['url'])}</code>\n\n"
+                "Автопроверка подписки в <b>@no_itmo_bot</b> и <b>Mini App</b> теперь активна. "
+                "Управление: <code>/channel</code>."
+            )
+        elif new_st in ("left", "kicked", "member"):
+            cur = resolve_required_channel(db)
+            if cur["chat_id"] == cid_str:
+                _sub_cache.clear()
+                log.warning("@no_itmo_bot потерял права администратора в канале %s (%s)", ctitle, cid_str)
+                await notify_admin_text(
+                    "⚠️ <b>@no_itmo_bot потерял права администратора в канале</b>\n\n"
+                    f"• Канал: <b>{html.escape(ctitle)}</b> (<code>{html.escape(cid_str)}</code>)\n"
+                    "Верните боту права администратора, чтобы автопроверка подписки снова заработала."
+                )
+
+    async def _deliver_start_arg(
+        uid: int,
+        arg: str,
+        *,
+        cb: CallbackQuery | None = None,
+        delete_user_msg: Message | None = None,
+    ) -> None:
         if arg in ("dl_win", "dl_mac"):
-            await _delete_safe(uid, msg.message_id)
-            await _deliver_download(uid, "win" if arg == "dl_win" else "mac")
+            if delete_user_msg is not None:
+                await _delete_safe(uid, delete_user_msg.message_id)
+            await _deliver_download(uid, "win" if arg == "dl_win" else "mac", cb=cb)
             return
         if arg == "download":
-            await _send_clean(
-                uid,
-                "📥 <b>Скачать NO ITMO v4</b>\n\nВыберите вашу операционную систему:",
-                reply_markup=_download_os_keyboard(),
-                delete_user_msg=msg,
-            )
+            text = "📥 <b>Скачать NO ITMO v4</b>\n\nВыберите вашу операционную систему:"
+            kb = _download_os_keyboard()
+            if cb is not None:
+                await _edit_or_clean(cb, text, reply_markup=kb)
+            else:
+                await _send_clean(uid, text, reply_markup=kb, delete_user_msg=delete_user_msg)
             return
         if arg == "support":
             awaiting_ticket_users.discard(uid)
-            await _show_support_hub(uid, delete_user_msg=msg)
+            await _show_support_hub(uid, cb=cb, delete_user_msg=delete_user_msg)
             return
         if arg.startswith("login_"):
             req_id = arg[len("login_") :].strip()
@@ -418,17 +601,75 @@ async def run_bot(
                         ]
                     ]
                 )
-                await _send_clean(
-                    uid,
+                l_text = (
                     "<b>🔐 Запрос входа в NO ITMO</b>\n\n"
                     f"💻 Устройство: <b>{dev_label}</b>\n"
                     f"🔢 Код проверки: <code>{req_row['code']}</code>\n\n"
-                    "Подтвердите вход в десктоп-приложение:",
-                    reply_markup=kb,
-                    delete_user_msg=msg,
+                    "Подтвердите вход в десктоп-приложение:"
                 )
+                if cb is not None:
+                    await _edit_or_clean(cb, l_text, reply_markup=kb)
+                else:
+                    await _send_clean(uid, l_text, reply_markup=kb, delete_user_msg=delete_user_msg)
                 return
-        await _send_clean(uid, _welcome_html(), reply_markup=_menu_for(uid), delete_user_msg=msg)
+        if cb is not None:
+            await _edit_or_clean(cb, _welcome_html(), reply_markup=_menu_for(uid))
+        else:
+            await _send_clean(uid, _welcome_html(), reply_markup=_menu_for(uid), delete_user_msg=delete_user_msg)
+
+    @dp.callback_query(F.data == "check_sub")
+    async def cb_check_sub(cb: CallbackQuery) -> None:
+        uid = _remember_user(cb.from_user)
+        ok, ch = await _check_subscription(uid, force=True)
+        if not ok:
+            g_text, g_kb = _sub_gate_content(ch)
+            try:
+                await _edit_or_clean(cb, g_text, reply_markup=g_kb)
+            except Exception:
+                pass
+            await cb.answer(
+                "❌ Подписка ещё не найдена. Подпишитесь на канал и нажмите «Проверить подписку» ещё раз.",
+                show_alert=True,
+            )
+            return
+        await cb.answer("✅ Подписка подтверждена! Добро пожаловать в NO ITMO.")
+        pending = pending_sub_actions.pop(uid, None)
+        if pending and pending.get("kind") == "start":
+            await _deliver_start_arg(uid, str(pending.get("arg") or ""), cb=cb)
+            return
+        if pending and pending.get("kind") == "cb":
+            pdata = str(pending.get("data") or "")
+            if pdata == "dl:win":
+                await _deliver_download(uid, "win", cb=cb)
+                return
+            if pdata == "dl:mac":
+                await _deliver_download(uid, "mac", cb=cb)
+                return
+            if pdata == "download_app":
+                await _deliver_start_arg(uid, "download", cb=cb)
+                return
+            if pdata == "support":
+                await _show_support_hub(uid, cb=cb)
+                return
+        await _edit_or_clean(cb, _welcome_html(), reply_markup=_menu_for(uid))
+
+    @dp.message(Command("test_sub"))
+    async def cmd_test_sub(msg: Message) -> None:
+        if not msg.from_user or admin_id <= 0 or msg.from_user.id != admin_id:
+            return
+        ch = resolve_required_channel(db)
+        g_text, g_kb = _sub_gate_content(ch)
+        st_note = (
+            f"\n\n<i>[Admin preview · статус: {'АКТИВНА' if ch['active'] else 'ЖДЁТ ПРАВ АДМИНА'} · ID: {html.escape(ch['chat_id'] or 'не задан')}]</i>"
+        )
+        await _send_clean(msg.from_user.id, g_text + st_note, reply_markup=g_kb, delete_user_msg=msg)
+
+    @dp.message(Command("start"))
+    async def cmd_start(msg: Message) -> None:
+        uid = _remember_user(msg.from_user)
+        parts = (msg.text or "").split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        await _deliver_start_arg(uid, arg, delete_user_msg=msg)
 
     @dp.callback_query(F.data.startswith("auth_ok:"))
     async def cb_auth_ok(cb: CallbackQuery) -> None:
@@ -1082,6 +1323,32 @@ async def run_bot(
         if not msg.from_user:
             return
         uid = _remember_user(msg.from_user)
+
+        # 0. Владелец переслал пост из канала -> мгновенно привязываем ID канала и проверяем права бота
+        if admin_id > 0 and uid == admin_id:
+            fwd_ch = _extract_forwarded_channel(msg)
+            if fwd_ch is not None:
+                cid, ctitle = fwd_ch
+                db.set_setting("req_channel_id", str(cid))
+                db.set_setting("req_channel_title", ctitle[:120])
+                db.set_setting("req_channel_enabled", "1")
+                _sub_cache.clear()
+                try:
+                    m = await bot.get_chat_member(chat_id=cid, user_id=uid)
+                    st = getattr(m.status, "value", str(m.status))
+                    note = (
+                        f"✅ <b>Канал «{html.escape(ctitle)}» (<code>{cid}</code>) подключён и проверен!</b>\n\n"
+                        f"Ваш статус в канале: <code>{html.escape(str(st))}</code>.\n"
+                        "Обязательная подписка в боте и Mini App теперь <b>АКТИВНА</b>."
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    note = (
+                        f"⚠️ <b>ID канала «{html.escape(ctitle)}» (<code>{cid}</code>) сохранён</b>, "
+                        f"но бот пока не видит участников (<code>{html.escape(str(exc)[:180])}</code>).\n\n"
+                        "Добавьте <b>@no_itmo_bot</b> в администраторы канала, и проверка заработает автоматически."
+                    )
+                await _send_clean(uid, note, reply_markup=_menu_for(uid), delete_user_msg=msg)
+                return
 
         # 1. Пользователь вводит промокод
         if uid in awaiting_promo_users:

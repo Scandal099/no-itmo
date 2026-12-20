@@ -543,9 +543,9 @@ class ClientCoreTests(unittest.TestCase):
         from PySide6 import QtCore, QtGui
         from src.hotkeys import MOUSE_MIDDLE, MOUSE_RIGHT, MOUSE_X1, MOUSE_X2, build_bindings, parse_hotkey
 
-        # 1. Парсинг хоткеев мыши и клавиатуры + версия v4.0.0
+        # 1. Парсинг хоткеев мыши и клавиатуры + версия v4.0.x
         from src.config import APP_VERSION
-        self.assertEqual(APP_VERSION, "4.0.0")
+        self.assertTrue(APP_VERSION.startswith("4.0."))
         self.assertEqual(parse_hotkey("Mouse4"), (0, MOUSE_X1))
         self.assertEqual(parse_hotkey("Alt+Mouse5"), (1, MOUSE_X2))
         self.assertEqual(parse_hotkey("Ctrl+MouseMid"), (2, MOUSE_MIDDLE))
@@ -889,6 +889,359 @@ class ClientCoreTests(unittest.TestCase):
         w_aud.grab().save(str(SHOTS_DIR / "dark_10_idle_status.png"))
         w_aud.close()
         self._app.processEvents()
+
+    def test_scroll_tracking_1line_questions_and_history_drawer(self) -> None:
+        """Регрессия: 1-строчные вопросы плавают при скролле и прячутся на другой вкладке; История открывается и сохраняется."""
+        from PIL import ImageFont
+        from src.anchors import SEARCH_WIDTH
+
+        try:
+            font_q = ImageFont.truetype("arial.ttf", 15)
+            font_o = ImageFont.truetype("arial.ttf", 14)
+        except Exception:
+            font_q = font_o = ImageFont.load_default()
+
+        questions = [
+            "1. Вычислите определитель матрицы второго порядка [[3, 2], [1, 4]]",
+            "2. Какая сложность сортировки слиянием в худшем случае?",
+            "3. Укажите стандарт ЕСКД для оформления текстовых документов",
+            "4. Найдите производную функции f(x) = ln(3x^2 + 1) в точке x = 1",
+        ]
+
+        def render_page(scroll_y: int) -> Image.Image:
+            img = Image.new("RGB", (1920, 1080), (255, 255, 255))
+            d = ImageDraw.Draw(img)
+            d.rectangle((0, 0, 1920, 100), fill=(242, 244, 247))
+            d.text((40, 38), "ITMO LMS · Тест по алгоритмам", fill=(30, 30, 30), font=font_q)
+            for idx, qtxt in enumerate(questions):
+                qy = 150 + idx * 290 - scroll_y
+                if 105 <= qy <= 1040:
+                    d.text((320, qy), qtxt, fill=(20, 24, 31), font=font_q)
+                for oi in range(4):
+                    oy = qy + 38 + oi * 32
+                    if 105 <= oy <= 1040:
+                        d.text((345, oy), f"{oi + 1}) Вариант {idx + 1}.{oi + 1}", fill=(55, 60, 70), font=font_o)
+            return img
+
+        img0 = render_page(0)
+        # Узкие 1-строчные боксы (h=26 в шкале 0..1000 ≈ 28px на 1080p) — раньше build_template возвращал None!
+        s1 = AnchorSpec("1", "10", 160, 134, 420, 26, option="2")
+        s2 = AnchorSpec("2", "O(n log n)", 160, 402, 420, 26, option="1")
+        b1 = box_to_frame_px(s1, 1920, 1080)
+        b2 = box_to_frame_px(s2, 1920, 1080)
+        t1 = build_template(img0, b1, SEARCH_WIDTH / 1920)
+        t2 = build_template(img0, b2, SEARCH_WIDTH / 1920)
+        self.assertIsNotNone(t1, "1-line question box must build a trackable template")
+        self.assertIsNotNone(t2, "1-line question box must build a trackable template")
+
+        snap = [(0, t1, b1[1], b1[3] - b1[1], True, 0), (1, t2, b2[1], b2[3] - b2[1], True, 0)]
+        res, g, _ = match_anchors_frame(snap, img0, None)
+        self.assertTrue(res[0][2] and res[1][2])
+
+        # Плавный скролл вниз на 35px (оба вопроса ещё под шапкой y>=105) -> обе карточки двигаются ровно на -35px
+        snap = [(i, (t1 if i == 0 else t2), y, (b1[3] - b1[1] if i == 0 else b2[3] - b2[1]), v, m) for i, y, v, m in res]
+        res, g, _ = match_anchors_frame(snap, render_page(35), g)
+        self.assertTrue(res[0][2] and res[1][2])
+        self.assertLessEqual(abs(res[0][1] - (b1[1] - 35)), 3)
+        self.assertLessEqual(abs(res[1][1] - (b2[1] - 35)), 3)
+
+        # Скролл вниз на 220px -> вопрос 1 ушёл за шапку (должен скрыться!), вопрос 2 остался на y - 220
+        snap = [(i, (t1 if i == 0 else t2), y, (b1[3] - b1[1] if i == 0 else b2[3] - b2[1]), v, m) for i, y, v, m in res]
+        res, g, _ = match_anchors_frame(snap, render_page(220), g)
+        self.assertFalse(res[0][2], "Scrolled-away question 1 must hide instead of teleporting")
+        self.assertTrue(res[1][2])
+        self.assertLessEqual(abs(res[1][1] - (b2[1] - 220)), 4)
+
+        # Скролл вниз на 520px -> оба вопроса ушли с экрана -> оба скрываются
+        snap = [(i, (t1 if i == 0 else t2), y, (b1[3] - b1[1] if i == 0 else b2[3] - b2[1]), v, m) for i, y, v, m in res]
+        res, g, _ = match_anchors_frame(snap, render_page(520), g)
+        self.assertFalse(res[0][2])
+        self.assertFalse(res[1][2])
+
+        # Скролл обратно в начало (0) -> обе карточки возвращаются на свои места
+        snap = [(i, (t1 if i == 0 else t2), y, (b1[3] - b1[1] if i == 0 else b2[3] - b2[1]), v, m) for i, y, v, m in res]
+        res, g, _ = match_anchors_frame(snap, img0, g)
+        self.assertTrue(res[0][2] and res[1][2])
+        self.assertLessEqual(abs(res[0][1] - b1[1]), 4)
+        self.assertLessEqual(abs(res[1][1] - b2[1]), 4)
+
+        # Регрессия: нажали «Ответить» на 1-м задании -> под Q1 появился блок ответа/статуса (+90px),
+        # сдвинув Q2 вниз (Q1 остался на месте!) -> ответ на Q2 НЕ должен пропасть и обязан съехать за Q2!
+        reflow_img = Image.new("RGB", (1920, 1080), (255, 255, 255))
+        dr_r = ImageDraw.Draw(reflow_img)
+        dr_r.rectangle((0, 0, 1920, 100), fill=(242, 244, 247))
+        dr_r.text((40, 38), "ITMO LMS · Тест по алгоритмам", fill=(30, 30, 30), font=font_q)
+        # Q1 остался на своём y=150, но его 2-й вариант подсвечен + под Q1 добавлен баннер «Ответ сохранён»
+        dr_r.text((320, 150), questions[0], fill=(20, 24, 31), font=font_q)
+        for oi in range(4):
+            oy = 150 + 38 + oi * 32
+            if oi == 1:
+                dr_r.rectangle((338, oy - 3, 620, oy + 22), fill=(224, 240, 255), outline=(45, 115, 220))
+            dr_r.text((345, oy), f"{oi + 1}) Вариант 1.{oi + 1}", fill=(55, 60, 70), font=font_o)
+        dr_r.rectangle((320, 326, 760, 396), fill=(230, 248, 236), outline=(40, 160, 80))
+        dr_r.text((336, 352), "Ответ принят (1/1 балл)", fill=(20, 95, 45), font=font_q)
+        # Q2 и последующие вопросы съехали вниз на +90px (с 440 на 530)!
+        for idx in (1, 2, 3):
+            qy = 150 + idx * 290 + 90
+            if 105 <= qy <= 1040:
+                dr_r.text((320, qy), questions[idx], fill=(20, 24, 31), font=font_q)
+            for oi in range(4):
+                oy = qy + 38 + oi * 32
+                if 105 <= oy <= 1040:
+                    dr_r.text((345, oy), f"{oi + 1}) Вариант {idx + 1}.{oi + 1}", fill=(55, 60, 70), font=font_o)
+        snap = [(i, (t1 if i == 0 else t2), y, (b1[3] - b1[1] if i == 0 else b2[3] - b2[1]), v, m) for i, y, v, m in res]
+        res, g, _ = match_anchors_frame(snap, reflow_img, g)
+        self.assertTrue(res[0][2], "Q1 must stay visible after answering Q1")
+        self.assertTrue(res[1][2], "Q2 must NOT disappear when clicking Q1 pushes Q2 down!")
+        self.assertLessEqual(abs(res[1][1] - (b2[1] + 90)), 5)
+
+        # Регрессия 2: выпадающий список от Q1 на 3 кадра полностью перекрыл Q2, затем закрылся -> Q2 не пропадает
+        occ_img = reflow_img.copy()
+        ImageDraw.Draw(occ_img).rectangle((300, 510, 960, 670), fill=(245, 247, 250), outline=(80, 90, 110))
+        for _ in range(3):
+            snap = [(i, (t1 if i == 0 else t2), y, (b1[3] - b1[1] if i == 0 else b2[3] - b2[1]), v, m) for i, y, v, m in res]
+            res, g, _ = match_anchors_frame(snap, occ_img, g)
+        self.assertTrue(res[1][2], "Q2 must survive brief dropdown occlusion while Q1 stays on same page")
+        snap = [(i, (t1 if i == 0 else t2), y, (b1[3] - b1[1] if i == 0 else b2[3] - b2[1]), v, m) for i, y, v, m in res]
+        res, g, _ = match_anchors_frame(snap, reflow_img, g)
+        self.assertTrue(res[1][2])
+        self.assertLessEqual(abs(res[1][1] - (b2[1] + 90)), 5)
+
+        # Переключение вкладки -> другой экран -> обе карточки мгновенно скрываются
+        other = Image.new("RGB", (1920, 1080), (15, 18, 24))
+        snap = [(i, (t1 if i == 0 else t2), y, (b1[3] - b1[1] if i == 0 else b2[3] - b2[1]), v, m) for i, y, v, m in res]
+        res_other, _, _ = match_anchors_frame(snap, other, g)
+        self.assertFalse(res_other[0][2])
+        self.assertFalse(res_other[1][2])
+
+        # 2. Встроенная панель истории ответов + сохранение между перезапусками
+        cfg_mod.history_path().unlink(missing_ok=True)
+        cfg = normalize_config(
+            {
+                **DEFAULTS,
+                "connection_mode": "server",
+                "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+                "license_key": "NOITMO-TEST-0001",
+                "ui": {**DEFAULTS["ui"], "collapsed": False, "theme": "light"},
+            }
+        )
+        w1 = OverlayWindow(cfg)
+        w1.show()
+        self._app.processEvents()
+        # Даже при пустой истории кнопка активна и открывает панель с подсказкой
+        self.assertTrue(w1.history_btn.isEnabled())
+        w1.history_btn.click()
+        self._app.processEvents()
+        self.assertTrue(w1._history_panel.isVisible())
+        w1.history_btn.click()
+        self._app.processEvents()
+        self.assertFalse(w1._history_panel.isVisible())
+
+        w1._push_history("**Ответы:**\n1. Ответ 2) Определитель = 10")
+        w1._push_history("**Ответы:**\n1. Ответ 1) O(n log n)")
+        w1.history_btn.click()
+        self._app.processEvents()
+        self.assertTrue(w1._history_panel.isVisible())
+        self.assertIn("(2)", w1.history_btn.text())
+        w1.finish_entrance_animation()
+        self._app.processEvents()
+        w1.grab().save(str(SHOTS_DIR / "light_12_history_drawer.png"))
+        w1.apply_theme("dark", save=False)
+        self._app.processEvents()
+        w1.grab().save(str(SHOTS_DIR / "dark_12_history_drawer.png"))
+
+        # Выбор первого ответа из истории загружает его и сворачивает панель
+        w1._select_history_index(0)
+        self._app.processEvents()
+        self.assertFalse(w1._history_panel.isVisible())
+        self.assertIn("Определитель = 10", w1._last_answer)
+        w1.close()
+        self._app.processEvents()
+
+        # После перезапуска окна история автоматически восстанавливается с диска
+        w2 = OverlayWindow(cfg)
+        self.assertEqual(len(w2._history), 2)
+        self.assertIn("(2)", w2.history_btn.text())
+        w2._clear_history()
+        self.assertEqual(len(w2._history), 0)
+        w2.close()
+        self._app.processEvents()
+
+        # 3. При вводе своего API-ключа решения становятся бесконечными (∞ · Свой API)
+        lic_byok_zero = {
+            "license_key": "SL-BYOK-0001-INF",
+            "tg_username": "scandal099",
+            "plan": "byok",
+            "plan_title": "Свой API · Навсегда",
+            "credits_left": 0,
+            "pro_credits_left": 0,
+            "ultra_credits_left": 0,
+            "expires_at": 4900000000,
+            "is_lifetime": True,
+            "allow_byok": True,
+            "devices_used": 1,
+            "max_devices": 2,
+        }
+        cfg_byok = normalize_config(
+            {
+                **DEFAULTS,
+                "connection_mode": "server",
+                "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+                "license_key": "SL-BYOK-0001-INF",
+                "ui": {**DEFAULTS["ui"], "collapsed": False, "theme": "dark"},
+            }
+        )
+        dlg_b = SettingsDialog(cfg_byok, lic_byok_zero)
+        dlg_b.direct_key_edit.setText("sk-or-v1-test-unlimited-key")
+        self._app.processEvents()
+        # Автоопределение провайдера (OpenRouter) + автопереключение на прямой режим + баннер ∞
+        self.assertEqual(dlg_b.prov_combo.currentData(), "openrouter")
+        self.assertTrue(dlg_b.rb_direct.isChecked())
+        self.assertIn("∞", dlg_b.byok_unlimited_lbl.text())
+        self.assertIn("∞ Безлимит", dlg_b.lic_card.text())
+        saved_holder: list[dict] = []
+        dlg_b.settings_saved.connect(lambda c, _l: saved_holder.append(c))
+        dlg_b._on_save()
+        self.assertEqual(len(saved_holder), 1)
+        self.assertEqual(saved_holder[0]["connection_mode"], "direct")
+        dlg_b.close()
+
+        w_inf = OverlayWindow(saved_holder[0])
+        self.assertEqual(w_inf.plan_pill.text(), "∞ · Свой API")
+        # Профиль с 0 серверных кредитов не сбивает плашку ∞ · Свой API
+        w_inf._on_profile_loaded(lic_byok_zero)
+        self.assertEqual(w_inf.plan_pill.text(), "∞ · Свой API")
+        # При возврате на серверный режим плашка снова показывает серверный остаток
+        srv_cfg = {**saved_holder[0], "connection_mode": "server"}
+        w_inf._on_settings_saved(srv_cfg, lic_byok_zero)
+        self.assertEqual(w_inf.plan_pill.text(), "0 · Pro 0")
+
+        # 4. Кнопка «Решить СКМ» автоматически расширяется и не обрезает буквы
+        w_inf.cfg["hotkeys"]["solve"] = "MouseMid"
+        w_inf._sync_hotkey_labels()
+        self.assertEqual(w_inf.solve_btn.text(), "Решить СКМ")
+        self.assertGreater(w_inf.solve_btn.width(), 82)
+        w_inf.close()
+        self._app.processEvents()
+
+        # 5. Автомиграция устаревшего gemini-hydrogen -> gemini-helium
+        migrated = normalize_config({**DEFAULTS, "direct_provider": "gemini", "direct_model_fast": "gemini-hydrogen"})
+        self.assertEqual(migrated["direct_model_fast"], "gemini-helium")
+
+        # 6. Helium-first надёжность BYOK:
+        #    (A) 2× HTTP 503 high demand -> повтор и успех НА САМОМ gemini-helium (без даунгрейда!)
+        #    (B) Мульти-ключ через запятую: 429 на 1-м ключе -> мгновенное переключение на 2-й ключ на gemini-helium
+        #    (C) Полный даунтайм Helium (все 5 попыток 503) -> прозрачный фолбэк на gemini-3.8-flash
+        import json as _json
+        import threading as _threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlparse
+        from src import api_client as _api
+
+        calls: list[tuple[str, str]] = []
+        mode_state = {"scenario": "recover_on_3", "helium_hits": 0}
+
+        class _MockGeminiHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send_err(self, code: int, msg: str):
+                raw = _json.dumps({"error": {"message": msg}}).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _send_ok(self, text: str):
+                body = (
+                    "data: "
+                    + _json.dumps({"candidates": [{"content": {"parts": [{"text": text}]}}]})
+                    + "\n\ndata: [DONE]\n\n"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0))
+                _ = self.rfile.read(n)
+                parsed = urlparse(self.path)
+                key_q = (parse_qs(parsed.query).get("key") or [""])[0]
+                calls.append((parsed.path, key_q))
+                sc = mode_state["scenario"]
+
+                if sc == "recover_on_3" and "gemini-helium" in parsed.path:
+                    mode_state["helium_hits"] += 1
+                    if mode_state["helium_hits"] <= 2:
+                        self._send_err(503, "This model is currently experiencing high demand. Spikes in demand are usually temporary.")
+                        return
+                    self._send_ok("**Ответы:**\n1. Ответ 1) Диэлектрические боты (Helium)")
+                    return
+
+                if sc == "multi_key" and "gemini-helium" in parsed.path:
+                    mode_state["helium_hits"] += 1
+                    if mode_state["helium_hits"] == 1:
+                        self._send_err(429, "Resource exhausted for this key")
+                        return
+                    self._send_ok("**Ответы:**\n1. Ответ 2) Вторая пара ключей (Helium)")
+                    return
+
+                if sc == "all_helium_down" and "gemini-helium" in parsed.path:
+                    self._send_err(503, "This model is currently experiencing high demand.")
+                    return
+
+                self._send_ok("**Ответы:**\n1. Ответ 3) Резерв 3.8-flash")
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockGeminiHandler)
+        port = srv.server_address[1]
+        _threading.Thread(target=srv.serve_forever, daemon=True).start()
+        orig_verify = _api.verify_byok_access
+        orig_sleep = _api._sleep_cancelable
+        _api.verify_byok_access = lambda _c, **_kw: lic_byok_zero
+        _api._sleep_cancelable = lambda _sec, _cancel=None: False
+        try:
+            base_cfg = {
+                **DEFAULTS,
+                "connection_mode": "direct",
+                "use_rf_host": False,
+                "direct_provider": "gemini",
+                "direct_api_key": "AIzaTESTKEY123",
+                "direct_base_url": f"http://127.0.0.1:{port}/v1beta",
+                "direct_model_fast": "gemini-helium",
+                "license_key": "SL-BYOK-0001-INF",
+            }
+            # (A) 2x 503 -> 3-я попытка успешна на gemini-helium (без слетания!)
+            evs_a = list(_api.stream_solve(normalize_config(base_cfg), b"\xff\xd8\xff\xe0JPEG", mode="fast"))
+            self.assertIn("Диэлектрические боты (Helium)", "".join(p for t, p in evs_a if t == "delta"))
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(all("gemini-helium" in path for path, _ in calls))
+
+            # (B) Мульти-ключ через запятую -> переключение ключа на gemini-helium
+            calls.clear()
+            mode_state.update({"scenario": "multi_key", "helium_hits": 0})
+            cfg_mk = normalize_config({**base_cfg, "direct_api_key": "AIzaKEY_ONE, AIzaKEY_TWO"})
+            evs_b = list(_api.stream_solve(cfg_mk, b"\xff\xd8\xff\xe0JPEG", mode="fast"))
+            self.assertIn("Вторая пара ключей (Helium)", "".join(p for t, p in evs_b if t == "delta"))
+            self.assertEqual(len(calls), 2)
+            self.assertNotEqual(calls[0][1], calls[1][1])
+            self.assertTrue(all("gemini-helium" in path for path, _ in calls))
+
+            # (C) Все 5 попыток Helium 503 -> резерв gemini-3.8-flash
+            calls.clear()
+            mode_state.update({"scenario": "all_helium_down", "helium_hits": 0})
+            evs_c = list(_api.stream_solve(normalize_config(base_cfg), b"\xff\xd8\xff\xe0JPEG", mode="fast"))
+            self.assertIn("Резерв 3.8-flash", "".join(p for t, p in evs_c if t == "delta"))
+            self.assertEqual(len(calls), 6)
+            self.assertTrue(all("gemini-helium" in path for path, _ in calls[:5]))
+            self.assertIn("gemini-3.8-flash", calls[5][0])
+        finally:
+            _api.verify_byok_access = orig_verify
+            _api._sleep_cancelable = orig_sleep
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

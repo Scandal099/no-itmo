@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -49,6 +51,19 @@ class LLMRouter:
         self.gemini_api_key = (
             gemini_api_key if gemini_api_key is not None else os.getenv("GEMINI_API_KEY", "")
         ).strip()
+        raw_pool = (
+            gemini_api_key
+            if gemini_api_key is not None
+            else (os.getenv("GEMINI_API_KEYS", "") or os.getenv("GEMINI_API_KEY", ""))
+        )
+        self.gemini_api_keys: list[str] = [
+            k.strip() for k in re.split(r"[,;\s]+", str(raw_pool or "").strip()) if k.strip()
+        ]
+        if self.gemini_api_key and self.gemini_api_key not in self.gemini_api_keys and "," not in self.gemini_api_key:
+            self.gemini_api_keys.insert(0, self.gemini_api_key)
+        if self.gemini_api_keys and not self.gemini_api_key:
+            self.gemini_api_key = self.gemini_api_keys[0]
+        self._gemini_key_rr = 0
         self.base_url = (
             (base_url if base_url is not None else os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"))
             .strip()
@@ -127,11 +142,11 @@ class LLMRouter:
         ]
         # Прямой канал Google AI Studio: Fast = Helium (LOW), Pro = Helium (HIGH), Ultra = Gemini 4 Carbon (MEDIUM)
         self.gemini_direct_by_mode: dict[str, list[str]] = {
-            "fast": ["gemini-helium", "gemini-3.5-flash-lite", "gemini-3.8-flash"],
-            "balanced": ["gemini-helium", "gemini-3.5-flash-lite", "gemini-3.8-flash"],
+            "fast": ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+            "balanced": ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
             "pro": ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
-            "ultra": ["gemini-4-carbon", "gemini-helium", "gemini-3.5-flash-lite"],
-            "pro_argon": ["gemini-4-carbon", "gemini-helium", "gemini-3.5-flash-lite"],
+            "ultra": ["gemini-4-carbon", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+            "pro_argon": ["gemini-4-carbon", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
         }
         self._openrouter_no_credits_until: float = 0.0
         self._direct_slow_until: dict[str, float] = {}
@@ -202,6 +217,7 @@ class LLMRouter:
         *,
         audio_b64: str | None = None,
         audio_mime: str = "audio/wav",
+        api_key_override: str | None = None,
     ) -> AsyncIterator[str]:
         """Прямой вызов Google AI Studio для конкретной модели Gemini (поддержка фото + аудио)."""
         await self.start()
@@ -210,7 +226,8 @@ class LLMRouter:
         if model.startswith("models/"):
             model = model[len("models/") :]
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
-        params = {"alt": "sse", "key": self.gemini_api_key}
+        use_key = (api_key_override or "").strip() or (self.gemini_api_keys[0] if self.gemini_api_keys else self.gemini_api_key)
+        params = {"alt": "sse", "key": use_key}
         gen_cfg: dict[str, Any] = {"temperature": 0.1}
         ml = model.lower()
         if any(g in ml for g in ("gemini-3", "gemini-4", "gemini-helium", "gemini-hydrogen", "helium", "argon", "carbon", "neon")):
@@ -239,12 +256,12 @@ class LLMRouter:
         }
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Accept-Encoding": "identity"}
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        base_read = 38 if reasoning_effort in ("medium", "high") else 18
+        base_read = 50 if reasoning_effort in ("medium", "high") else 32
         req_timeout = aiohttp.ClientTimeout(
             total=None,
             connect=10,
             sock_connect=10,
-            sock_read=max(base_read, 48) if audio_b64 else base_read,
+            sock_read=max(base_read, 58) if audio_b64 else base_read,
         )
         try:
             async with self._session.post(url, params=params, headers=headers, data=body, timeout=req_timeout) as resp:
@@ -290,7 +307,7 @@ class LLMRouter:
                 if not got_any:
                     raise UpstreamError("Gemini вернул пустой поток.", 502, retryable=True)
         except (aiohttp.ClientError, TimeoutError) as exc:
-            self._direct_slow_until[model] = time.monotonic() + 600
+            # Никогда не баним gemini-helium на 10 минут из-за единичного таймаута/сетевого сбоя.
             raise UpstreamError(f"Сетевая ошибка/таймаут Gemini {model}: {exc}", 502, retryable=True) from exc
 
     async def _stream_gemini_direct(
@@ -314,33 +331,53 @@ class LLMRouter:
         if not candidates:
             candidates = ordered
         last_exc: UpstreamError | None = None
+        keys = list(self.gemini_api_keys) or ([self.gemini_api_key] if self.gemini_api_key else [])
+        if len(keys) > 1:
+            s_idx = self._gemini_key_rr % len(keys)
+            self._gemini_key_rr += 1
+            keys = keys[s_idx:] + keys[:s_idx]
+        retry_delays = (0.6, 1.2, 2.0)
         for idx, model_name in enumerate(candidates):
-            got = False
-            try:
-                async for chunk in self._stream_gemini_direct_model(
-                    model_name,
-                    route.reasoning_effort,
-                    image_b64,
-                    system_prompt,
-                    user_prompt,
-                    audio_b64=audio_b64,
-                    audio_mime=audio_mime,
-                ):
-                    got = True
-                    yield chunk
-                return
-            except UpstreamError as exc:
-                last_exc = exc
-                if exc.status_code in (404, 502):
-                    self._direct_slow_until[model_name] = time.monotonic() + 600
-                log.warning(
-                    "Direct Gemini %s не ответила (HTTP %d); next=%s",
-                    model_name,
-                    exc.status_code,
-                    idx + 1 < len(candidates),
-                )
-                if got or not exc.retryable:
-                    raise
+            is_primary = idx == 0
+            max_attempts = max(4, len(keys) + 1) if is_primary else max(1, len(keys))
+            for att in range(max_attempts):
+                got = False
+                cur_key = keys[att % len(keys)] if keys else self.gemini_api_key
+                try:
+                    async for chunk in self._stream_gemini_direct_model(
+                        model_name,
+                        route.reasoning_effort,
+                        image_b64,
+                        system_prompt,
+                        user_prompt,
+                        audio_b64=audio_b64,
+                        audio_mime=audio_mime,
+                        api_key_override=cur_key,
+                    ):
+                        got = True
+                        yield chunk
+                    return
+                except UpstreamError as exc:
+                    last_exc = exc
+                    is_transient = exc.status_code in (429, 500, 502, 503, 504)
+                    if exc.status_code == 404:
+                        self._direct_slow_until[model_name] = time.monotonic() + 600
+                    log.warning(
+                        "Direct Gemini %s (попытка %d/%d) не ответила (HTTP %d); next_model=%s",
+                        model_name,
+                        att + 1,
+                        max_attempts,
+                        exc.status_code,
+                        idx + 1 < len(candidates),
+                    )
+                    if got or not exc.retryable:
+                        raise
+                    if is_transient and (att + 1) < max_attempts:
+                        delay = 0.0 if (att + 1) < len(keys) else retry_delays[min(att, len(retry_delays) - 1)]
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                    break
         raise last_exc or UpstreamError("Direct Gemini недоступен.", 503, retryable=True)
 
     async def _stream_once(
@@ -356,7 +393,7 @@ class LLMRouter:
     ) -> AsyncIterator[str]:
         is_free_route = route.model.endswith(":free")
         or_exhausted = time.monotonic() < self._openrouter_no_credits_until
-        can_use_gemini_direct = bool(self.gemini_api_key) and "gemini" in route.model.lower()
+        can_use_gemini_direct = bool(self.gemini_api_keys or self.gemini_api_key) and "gemini" in route.model.lower()
 
         if can_use_gemini_direct and (not self.api_key or self.prefer_gemini_direct or (or_exhausted and not is_free_route)):
             async for chunk in self._stream_gemini_direct(
@@ -428,16 +465,52 @@ class LLMRouter:
             if audio_b64
             else None
         )
-        try:
-            async with self._session.post(
-                self._chat_url(), headers=self._headers(), data=body, timeout=req_timeout
-            ) as resp:
-                if resp.status >= 400:
-                    raw_err = (await resp.text())[:500]
-                    if resp.status == 402 and not is_free_route:
-                        self._openrouter_no_credits_until = time.monotonic() + 1800
-                        if self.gemini_api_key:
-                            log.warning("OpenRouter HTTP 402 (нет баланса) — переключаюсь на прямой GEMINI_API_KEY.")
+        # Для Helium/primary на OpenRouter делаем до 3 попыток с коротким backoff при 429/500/502/503/504,
+        # и только затем (если настроен GEMINI_API_KEY) переключаемся на прямой Google AI Studio (тоже Helium!).
+        or_retry_delays = (0.6, 1.4)
+        or_max_attempts = 3 if "helium" in route.model.lower() else 2
+        for or_att in range(or_max_attempts):
+            got_any = False
+            try:
+                async with self._session.post(
+                    self._chat_url(), headers=self._headers(), data=body, timeout=req_timeout
+                ) as resp:
+                    if resp.status >= 400:
+                        raw_err = (await resp.text())[:500]
+                        if resp.status == 402 and not is_free_route:
+                            self._openrouter_no_credits_until = time.monotonic() + 1800
+                            if self.gemini_api_keys or self.gemini_api_key:
+                                log.warning("OpenRouter HTTP 402 (нет баланса) — переключаюсь на прямой GEMINI_API_KEY.")
+                                async for chunk in self._stream_gemini_direct(
+                                    route,
+                                    image_b64,
+                                    system_prompt,
+                                    user_prompt,
+                                    mode=mode,
+                                    audio_b64=audio_b64,
+                                    audio_mime=audio_mime,
+                                ):
+                                    yield chunk
+                                return
+                        is_transient = resp.status in (429, 500, 502, 503, 504)
+                        if is_transient and (or_att + 1) < or_max_attempts:
+                            log.warning(
+                                "OpenRouter %s HTTP %d (попытка %d/%d) — повторяю на Helium.",
+                                route.model,
+                                resp.status,
+                                or_att + 1,
+                                or_max_attempts,
+                            )
+                            await asyncio.sleep(or_retry_delays[min(or_att, len(or_retry_delays) - 1)])
+                            continue
+                        # Если OpenRouter на gemini-helium словил 429/502/503/504 — пробуем ту же модель Helium
+                        # напрямую через Google AI Studio (если задан GEMINI_API_KEY), не слетая на слабую модель!
+                        if resp.status in (429, 502, 503, 504) and can_use_gemini_direct:
+                            log.warning(
+                                "OpenRouter %s HTTP %d — переключаюсь на прямой Google AI Studio (Helium).",
+                                route.model,
+                                resp.status,
+                            )
                             async for chunk in self._stream_gemini_direct(
                                 route,
                                 image_b64,
@@ -449,71 +522,86 @@ class LLMRouter:
                             ):
                                 yield chunk
                             return
-                    retryable = resp.status in (402, 404, 408, 429, 500, 502, 503, 504)
-                    raise UpstreamError(
-                        f"Апстрим {route.model} вернул HTTP {resp.status}: {raw_err}",
-                        status_code=resp.status,
-                        retryable=retryable,
-                    )
+                        retryable = resp.status in (402, 404, 408, 429, 500, 502, 503, 504)
+                        raise UpstreamError(
+                            f"Апстрим {route.model} вернул HTTP {resp.status}: {raw_err}",
+                            status_code=resp.status,
+                            retryable=retryable,
+                        )
 
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                if "text/event-stream" not in ctype:
-                    data = await resp.json(content_type=None)
-                    if isinstance(data, dict) and data.get("error"):
-                        raise UpstreamError(str(data["error"]), status_code=502, retryable=True)
-                    text = ""
-                    for ch in (data.get("choices") or []) if isinstance(data, dict) else []:
-                        msg = (ch.get("message") or {}).get("content")
-                        if isinstance(msg, str) and msg:
-                            text += msg
-                    if not text:
-                        raise UpstreamError("Пустой ответ от модели.", status_code=502, retryable=True)
-                    yield text
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if "text/event-stream" not in ctype:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict) and data.get("error"):
+                            raise UpstreamError(str(data["error"]), status_code=502, retryable=True)
+                        text = ""
+                        for ch in (data.get("choices") or []) if isinstance(data, dict) else []:
+                            msg = (ch.get("message") or {}).get("content")
+                            if isinstance(msg, str) and msg:
+                                text += msg
+                        if not text:
+                            raise UpstreamError("Пустой ответ от модели.", status_code=502, retryable=True)
+                        yield text
+                        return
+
+                    buf = bytearray()
+                    data_lines: list[str] = []
+                    async for chunk in resp.content.iter_any():
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        while True:
+                            nl = buf.find(b"\n")
+                            if nl < 0:
+                                break
+                            raw_line = bytes(buf[:nl])
+                            del buf[: nl + 1]
+                            line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+                            if line == "":
+                                if data_lines:
+                                    joined = "\n".join(data_lines).strip()
+                                    data_lines.clear()
+                                    if joined == "[DONE]":
+                                        if not got_any:
+                                            raise UpstreamError("Модель завершила поток без текста.", 502, retryable=True)
+                                        return
+                                    try:
+                                        parsed = json.loads(joined)
+                                    except ValueError:
+                                        continue
+                                    if isinstance(parsed, dict) and parsed.get("error"):
+                                        raise UpstreamError(str(parsed["error"]), 502, retryable=not got_any)
+                                    for choice in (parsed.get("choices") or []) if isinstance(parsed, dict) else []:
+                                        delta = choice.get("delta") or {}
+                                        content = delta.get("content")
+                                        if isinstance(content, str) and content:
+                                            got_any = True
+                                            yield content
+                                continue
+                            if line.startswith(":"):
+                                continue
+                            if line.startswith("data:"):
+                                data_lines.append(line[5:].lstrip(" "))
+                    if not got_any:
+                        raise UpstreamError("Пустой поток от модели.", status_code=502, retryable=True)
                     return
-
-                got_any = False
-                buf = bytearray()
-                data_lines: list[str] = []
-                async for chunk in resp.content.iter_any():
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    while True:
-                        nl = buf.find(b"\n")
-                        if nl < 0:
-                            break
-                        raw_line = bytes(buf[:nl])
-                        del buf[: nl + 1]
-                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
-                        if line == "":
-                            if data_lines:
-                                joined = "\n".join(data_lines).strip()
-                                data_lines.clear()
-                                if joined == "[DONE]":
-                                    if not got_any:
-                                        raise UpstreamError("Модель завершила поток без текста.", 502, retryable=True)
-                                    return
-                                try:
-                                    parsed = json.loads(joined)
-                                except ValueError:
-                                    continue
-                                if isinstance(parsed, dict) and parsed.get("error"):
-                                    raise UpstreamError(str(parsed["error"]), 502, retryable=not got_any)
-                                for choice in (parsed.get("choices") or []) if isinstance(parsed, dict) else []:
-                                    delta = choice.get("delta") or {}
-                                    content = delta.get("content")
-                                    if isinstance(content, str) and content:
-                                        got_any = True
-                                        yield content
-                            continue
-                        if line.startswith(":"):
-                            continue
-                        if line.startswith("data:"):
-                            data_lines.append(line[5:].lstrip(" "))
-                if not got_any:
-                    raise UpstreamError("Пустой поток от модели.", status_code=502, retryable=True)
-        except aiohttp.ClientError as exc:
-            raise UpstreamError(f"Сетевая ошибка апстрима: {exc}", status_code=502, retryable=True) from exc
+            except aiohttp.ClientError as exc:
+                if not got_any and (or_att + 1) < or_max_attempts:
+                    await asyncio.sleep(or_retry_delays[min(or_att, len(or_retry_delays) - 1)])
+                    continue
+                if not got_any and can_use_gemini_direct:
+                    async for chunk in self._stream_gemini_direct(
+                        route,
+                        image_b64,
+                        system_prompt,
+                        user_prompt,
+                        mode=mode,
+                        audio_b64=audio_b64,
+                        audio_mime=audio_mime,
+                    ):
+                        yield chunk
+                    return
+                raise UpstreamError(f"Сетевая ошибка апстрима: {exc}", status_code=502, retryable=True) from exc
 
     async def stream_solve(
         self,

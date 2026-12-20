@@ -411,6 +411,11 @@ QPushButton[variant="ghost"]:hover {{
     border-color: {p.border};
     color: {p.text_primary};
 }}
+QPushButton[variant="ghost"]:disabled {{
+    background-color: transparent;
+    border-color: transparent;
+    color: {p.text_muted};
+}}
 
 QPushButton[variant="danger_ghost"] {{
     background-color: transparent;

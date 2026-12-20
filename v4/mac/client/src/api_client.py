@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import re
 import threading
 import time
 from collections.abc import Iterator
@@ -27,6 +29,38 @@ _CACHE_LOCK = threading.Lock()
 _WARMED: dict[str, float] = {}
 _BYOK_CACHE: dict[tuple[str, str, str], tuple[bool, float, dict[str, Any] | None]] = {}
 _BYOK_TTL_SEC = 900.0
+_DIRECT_KEY_RR = 0
+
+
+def _split_api_keys(raw: str) -> list[str]:
+    """Поддержка одного или нескольких API-ключей через запятую/точку с запятой/перенос строки."""
+    parts = [p.strip() for p in re.split(r"[,;\s]+", str(raw or "").strip()) if p.strip()]
+    seen: list[str] = []
+    for p in parts:
+        if p not in seen:
+            seen.append(p)
+    return seen
+
+
+def _rotated_keys(raw: str) -> list[str]:
+    global _DIRECT_KEY_RR
+    keys = _split_api_keys(raw)
+    if len(keys) <= 1:
+        return keys
+    with _CACHE_LOCK:
+        start = _DIRECT_KEY_RR % len(keys)
+        _DIRECT_KEY_RR += 1
+    return keys[start:] + keys[:start]
+
+
+def _sleep_cancelable(sec: float, cancel: threading.Event | None) -> bool:
+    """Подождать sec секунд; вернуть True, если пользователь отменил запрос."""
+    if sec <= 0:
+        return bool(cancel and cancel.is_set())
+    if cancel is not None:
+        return bool(cancel.wait(sec))
+    time.sleep(sec)
+    return False
 
 
 def verify_byok_access(cfg: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
@@ -365,7 +399,7 @@ def _stream_direct(
     )
     b64 = base64.b64encode(jpeg).decode("ascii")
     audio_b64 = base64.b64encode(audio_wav).decode("ascii") if audio_wav else None
-    yield ("meta", {"model": model, "mode": mode, "has_audio": has_audio})
+    yield ("meta", {"model": model, "mode": mode, "has_audio": has_audio, "unlimited": True})
 
     server_url = str(cfg.get("server_url", "") or "").strip().rstrip("/")
     lic_key = str(cfg.get("license_key", "") or "").strip().upper()
@@ -373,37 +407,28 @@ def _stream_direct(
     req_timeout = (12, 125) if has_audio else REQUEST_TIMEOUT
 
     if provider == "gemini":
-        clean_model = model[len("models/") :] if model.startswith("models/") else model
-        if use_rf_host:
-            url = f"{server_url}/byok/gemini/v1beta/models/{clean_model}:streamGenerateContent"
-        else:
-            url = f"{base}/models/{clean_model}:streamGenerateContent"
-        gen_cfg: dict[str, Any] = {"temperature": 0.1}
-        if any(g in clean_model.lower() for g in ("gemini-3", "gemini-4", "gemini-helium", "helium", "argon", "carbon", "neon")):
-            lvl = {"fast": "LOW", "pro": "HIGH", "ultra": "MEDIUM"}.get(norm_mode, "LOW")
-            gen_cfg["thinkingConfig"] = {"thinkingLevel": lvl}
-        elif norm_mode == "fast":
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 512}
-        elif norm_mode == "ultra":
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 1536}
-        else:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 2048}
+        clean_primary = model[len("models/") :] if model.startswith("models/") else model
+        fallback_map: dict[str, list[str]] = {
+            "fast": ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+            "pro": ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+            "ultra": ["gemini-4-carbon", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+        }
+        candidates: list[str] = []
+        for m_cand in [clean_primary, *fallback_map.get(norm_mode, fallback_map["fast"])]:
+            cm = m_cand[len("models/") :] if m_cand.startswith("models/") else m_cand
+            if cm and cm not in candidates:
+                candidates.append(cm)
+
+        api_keys = _rotated_keys(key)
+        if not api_keys:
+            raise APIError("Не задан API-ключ Google Gemini. Откройте настройки (⚙).")
+
         user_parts: list[dict[str, Any]] = [
             {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
         ]
         if audio_b64:
             user_parts.append({"inlineData": {"mimeType": audio_mime or "audio/wav", "data": audio_b64}})
         user_parts.append({"text": user_prompt})
-        payload = {
-            "systemInstruction": {"parts": [{"text": sys_prompt}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": user_parts,
-                }
-            ],
-            "generationConfig": gen_cfg,
-        }
         gem_headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
@@ -412,37 +437,152 @@ def _stream_direct(
         if use_rf_host:
             gem_headers["X-License-Key"] = lic_key
             gem_headers["X-Device-HWID"] = get_hwid()
-        resp = _SESSION.post(
-            url,
-            params={"alt": "sse", "key": key},
-            headers=gem_headers,
-            data=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-            stream=True,
-            timeout=req_timeout,
-        )
-        try:
-            if resp.status_code >= 400:
-                raise APIError(_extract_error(resp))
-            got = False
-            for raw in _iter_sse(resp, cancel):
+
+        last_err = ""
+        last_code = 0
+        # Сначала упорно дожимаем ОСНОВНУЮ модель (gemini-helium: до 5 попыток с ротацией всех ключей и
+        # коротким backoff 0.6 -> 1.2 -> 2.0 -> 3.0с), чтобы при временном 503 high demand НЕ слетать с Helium!
+        # Резервные модели (3.8-flash / 3.5-flash-lite) подключаются только если Helium полностью недоступен.
+        retry_delays = (0.6, 1.2, 2.0, 3.0)
+        for idx_c, cand_model in enumerate(candidates):
+            if cancel and cancel.is_set():
+                return
+            is_primary = idx_c == 0
+            max_attempts = max(5, len(api_keys) + 2) if is_primary else max(2, len(api_keys))
+            if use_rf_host:
+                url = f"{server_url}/byok/gemini/v1beta/models/{cand_model}:streamGenerateContent"
+            else:
+                url = f"{base}/models/{cand_model}:streamGenerateContent"
+            gen_cfg: dict[str, Any] = {"temperature": 0.1}
+            if any(
+                g in cand_model.lower()
+                for g in ("gemini-3", "gemini-4", "gemini-helium", "helium", "argon", "carbon", "neon")
+            ):
+                lvl = {"fast": "LOW", "pro": "HIGH", "ultra": "MEDIUM"}.get(norm_mode, "LOW")
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": lvl}
+            elif norm_mode == "fast":
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 512}
+            elif norm_mode == "ultra":
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 1536}
+            else:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 2048}
+
+            payload = {
+                "systemInstruction": {"parts": [{"text": sys_prompt}]},
+                "contents": [{"role": "user", "parts": user_parts}],
+                "generationConfig": gen_cfg,
+            }
+            payload_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+            for attempt in range(max_attempts):
                 if cancel and cancel.is_set():
                     return
-                if raw.strip() == "[DONE]":
+                cur_key = api_keys[attempt % len(api_keys)]
+                has_next_key = (attempt + 1) < len(api_keys)
+                has_next_attempt = (attempt + 1) < max_attempts
+                try:
+                    resp = _SESSION.post(
+                        url,
+                        params={"alt": "sse", "key": cur_key},
+                        headers=gem_headers,
+                        data=payload_bytes,
+                        stream=True,
+                        timeout=req_timeout,
+                    )
+                except requests.RequestException as exc:
+                    last_err = f"Сбой сети ({cand_model}): {exc}"
+                    if has_next_attempt:
+                        delay = (0.2 if use_rf_host else 0.0) if has_next_key else retry_delays[min(attempt, len(retry_delays) - 1)]
+                        if _sleep_cancelable(delay, cancel):
+                            return
+                        continue
+                    if idx_c + 1 < len(candidates):
+                        break
+                    raise APIError(last_err) from exc
+
+                got = False
+                should_retry_same = False
+                should_next_model = False
+                try:
+                    if resp.status_code >= 400:
+                        err_txt = _extract_error(resp)
+                        last_err, last_code = err_txt, resp.status_code
+                        low_err = err_txt.lower()
+                        is_transient = (
+                            resp.status_code in (429, 500, 502, 503, 504)
+                            or "high demand" in low_err
+                            or "overloaded" in low_err
+                            or "temporarily" in low_err
+                            or "unavailable" in low_err
+                            or "resource exhausted" in low_err
+                        )
+                        is_not_found = resp.status_code == 404
+                        if is_transient and has_next_attempt:
+                            should_retry_same = True
+                        elif (is_transient or is_not_found) and idx_c + 1 < len(candidates):
+                            should_next_model = True
+                        else:
+                            if "high demand" in low_err or resp.status_code == 503:
+                                raise APIError(
+                                    "Google Gemini сейчас временно перегружен (high demand) даже после 5 повторов. "
+                                    "Нажмите F8 через пару секунд — или добавьте 2-й ключ через запятую в Настройках.",
+                                    status_code=resp.status_code,
+                                )
+                            raise APIError(err_txt, status_code=resp.status_code)
+                    else:
+                        if cand_model != clean_primary:
+                            yield ("meta", {"model": cand_model, "mode": mode, "has_audio": has_audio, "unlimited": True})
+                        for raw in _iter_sse(resp, cancel):
+                            if cancel and cancel.is_set():
+                                return
+                            if raw.strip() == "[DONE]":
+                                break
+                            try:
+                                parsed = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if isinstance(parsed, dict) and parsed.get("error"):
+                                err_obj = parsed["error"]
+                                err_m = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj)
+                                last_err = err_m
+                                if not got and has_next_attempt:
+                                    should_retry_same = True
+                                    break
+                                if not got and idx_c + 1 < len(candidates):
+                                    should_next_model = True
+                                    break
+                                raise APIError(err_m)
+                            for cand in parsed.get("candidates") or []:
+                                for part in (cand.get("content") or {}).get("parts") or []:
+                                    if part.get("thought"):
+                                        continue
+                                    txt = part.get("text")
+                                    if isinstance(txt, str) and txt:
+                                        got = True
+                                        yield ("delta", txt)
+                        if got or (cancel and cancel.is_set()):
+                            return
+                        if not should_retry_same and not should_next_model:
+                            last_err = f"Модель {cand_model} вернула пустой ответ."
+                            if has_next_attempt:
+                                should_retry_same = True
+                            elif idx_c + 1 < len(candidates):
+                                should_next_model = True
+                            else:
+                                raise APIError(last_err)
+                finally:
+                    resp.close()
+
+                if should_retry_same:
+                    # Если есть следующий API-ключ — переключаемся почти мгновенно, иначе короткий backoff
+                    delay = (0.2 if use_rf_host else 0.0) if has_next_key else retry_delays[min(attempt, len(retry_delays) - 1)]
+                    if _sleep_cancelable(delay, cancel):
+                        return
+                    continue
+                if should_next_model:
                     break
-                parsed = json.loads(raw)
-                for cand in parsed.get("candidates") or []:
-                    for part in (cand.get("content") or {}).get("parts") or []:
-                        if part.get("thought"):
-                            continue
-                        txt = part.get("text")
-                        if isinstance(txt, str) and txt:
-                            got = True
-                            yield ("delta", txt)
-            if not got and not (cancel and cancel.is_set()):
-                raise APIError("Gemini вернул пустой ответ.")
-        finally:
-            resp.close()
-        return
+
+        raise APIError(last_err or "Не удалось получить ответ от Google Gemini.", status_code=last_code)
 
     # OpenRouter / OpenAI-compatible
     via_rf = False
@@ -454,19 +594,10 @@ def _stream_direct(
         via_rf = True
     else:
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        "Accept-Encoding": "identity",
-    }
-    if via_rf:
-        headers["X-License-Key"] = lic_key
-        headers["X-Device-HWID"] = get_hwid()
-        headers["X-User-API-Key"] = key
-    if provider == "openrouter":
-        headers["HTTP-Referer"] = "https://no-itmo.app"
-        headers["X-Title"] = "NO ITMO"
+    api_keys = _rotated_keys(key)
+    if not api_keys:
+        raise APIError("Не задан API-ключ для прямого режима. Откройте настройки (⚙).")
+
     user_content: list[dict[str, Any]] = [
         {"type": "text", "text": user_prompt},
         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
@@ -488,38 +619,106 @@ def _stream_direct(
         payload["reasoning"] = {"effort": effort, "exclude": True}
     elif native_reasoning:
         payload["reasoning_effort"] = effort
+    body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    resp = _SESSION.post(
-        url,
-        headers=headers,
-        data=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-        stream=True,
-        timeout=req_timeout,
-    )
-    try:
-        if resp.status_code >= 400:
-            raise APIError(_extract_error(resp))
-        got = False
-        for raw in _iter_sse(resp, cancel):
-            if cancel and cancel.is_set():
-                return
-            if raw.strip() == "[DONE]":
-                break
-            try:
-                parsed = json.loads(raw)
-            except ValueError:
+    retry_delays = (0.6, 1.3, 2.2)
+    max_attempts = max(4, len(api_keys) + 1)
+    last_err = ""
+    last_code = 0
+    for attempt in range(max_attempts):
+        if cancel and cancel.is_set():
+            return
+        cur_key = api_keys[attempt % len(api_keys)]
+        has_next_key = (attempt + 1) < len(api_keys)
+        has_next_attempt = (attempt + 1) < max_attempts
+        headers = {
+            "Authorization": f"Bearer {cur_key}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Accept-Encoding": "identity",
+        }
+        if via_rf:
+            headers["X-License-Key"] = lic_key
+            headers["X-Device-HWID"] = get_hwid()
+            headers["X-User-API-Key"] = cur_key
+        if provider == "openrouter":
+            headers["HTTP-Referer"] = "https://no-itmo.app"
+            headers["X-Title"] = "NO ITMO"
+        try:
+            resp = _SESSION.post(
+                url,
+                headers=headers,
+                data=body_bytes,
+                stream=True,
+                timeout=req_timeout,
+            )
+        except requests.RequestException as exc:
+            last_err = f"Сбой сети ({model}): {exc}"
+            if has_next_attempt:
+                delay = (0.2 if via_rf else 0.0) if has_next_key else retry_delays[min(attempt, len(retry_delays) - 1)]
+                if _sleep_cancelable(delay, cancel):
+                    return
                 continue
-            if parsed.get("error"):
-                raise APIError(str(parsed["error"]))
-            for ch in parsed.get("choices") or []:
-                delta = (ch.get("delta") or {}).get("content")
-                if isinstance(delta, str) and delta:
-                    got = True
-                    yield ("delta", delta)
-        if not got and not (cancel and cancel.is_set()):
-            raise APIError("Модель вернула пустой ответ.")
-    finally:
-        resp.close()
+            raise APIError(last_err) from exc
+
+        should_retry = False
+        try:
+            if resp.status_code >= 400:
+                err_txt = _extract_error(resp)
+                last_err, last_code = err_txt, resp.status_code
+                low_err = err_txt.lower()
+                is_transient = (
+                    resp.status_code in (429, 500, 502, 503, 504)
+                    or "high demand" in low_err
+                    or "overloaded" in low_err
+                    or "temporarily" in low_err
+                    or "unavailable" in low_err
+                )
+                if is_transient and has_next_attempt:
+                    should_retry = True
+                else:
+                    raise APIError(err_txt, status_code=resp.status_code)
+            else:
+                got = False
+                for raw in _iter_sse(resp, cancel):
+                    if cancel and cancel.is_set():
+                        return
+                    if raw.strip() == "[DONE]":
+                        break
+                    try:
+                        parsed = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if parsed.get("error"):
+                        err_obj = parsed["error"]
+                        err_m = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj)
+                        last_err = err_m
+                        if not got and has_next_attempt:
+                            should_retry = True
+                            break
+                        raise APIError(err_m)
+                    for ch in parsed.get("choices") or []:
+                        delta = (ch.get("delta") or {}).get("content")
+                        if isinstance(delta, str) and delta:
+                            got = True
+                            yield ("delta", delta)
+                if got or (cancel and cancel.is_set()):
+                    return
+                if not should_retry:
+                    last_err = "Модель вернула пустой ответ."
+                    if has_next_attempt:
+                        should_retry = True
+                    else:
+                        raise APIError(last_err)
+        finally:
+            resp.close()
+
+        if should_retry:
+            delay = (0.2 if via_rf else 0.0) if has_next_key else retry_delays[min(attempt, len(retry_delays) - 1)]
+            if _sleep_cancelable(delay, cancel):
+                return
+            continue
+    raise APIError(last_err or "Не удалось получить ответ от модели.", status_code=last_code)
 
 
 def stream_solve(

@@ -361,10 +361,12 @@
       has_used_trial: !emptyPreview,
       api_url: "https://no-itmo-scandal099.waw0.amvera.tech",
       bot_username: "no_itmo_bot",
-      download_url_win: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/NO_ITMO_v4_Setup.exe",
-      download_url_mac: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.dmg",
-      download_url_mac_arm_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.dmg",
-      download_url_mac_intel_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-x86_64.dmg",
+      download_url_win: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO_v4_Setup.exe",
+      download_url_mac: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.dmg",
+      download_url_mac_arm_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.dmg",
+      download_url_mac_arm_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.pkg",
+      download_url_mac_intel_dmg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.dmg",
+      download_url_mac_intel_pkg: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.pkg",
       download_win_tg_file: false,
       download_mac_tg_file: false,
       tickets: [
@@ -507,6 +509,21 @@
     if (!d) return;
 
     document.getElementById("no-tg-notice").hidden = true;
+    const subGateEl = document.getElementById("sub-gate-notice");
+    const tabBarEl = document.querySelector(".tab-bar");
+    if (d.sub_required && !PREVIEW_MODE) {
+      if (subGateEl) {
+        subGateEl.hidden = false;
+        const joinBtn = document.getElementById("sub-gate-join-btn");
+        if (joinBtn && d.sub_channel_url) joinBtn.href = d.sub_channel_url;
+      }
+      if (tabBarEl) tabBarEl.hidden = true;
+      document.getElementById("app-main").hidden = true;
+      document.getElementById("live-chip").textContent = "SUB REQ";
+      return;
+    }
+    if (subGateEl) subGateEl.hidden = true;
+    if (tabBarEl) tabBarEl.hidden = false;
     document.getElementById("app-main").hidden = false;
     document.getElementById("live-chip").textContent = "ONLINE";
 
@@ -1109,7 +1126,7 @@
     }
   }
 
-  async function loadBootstrap() {
+  async function loadBootstrap(forceCheckSub) {
     if (PREVIEW_MODE) {
       state.data = buildPreviewData();
       renderAll();
@@ -1117,12 +1134,15 @@
     }
     if (!state.initData) {
       document.getElementById("no-tg-notice").hidden = false;
+      const subGateEl = document.getElementById("sub-gate-notice");
+      if (subGateEl) subGateEl.hidden = true;
       document.getElementById("app-main").hidden = true;
       document.getElementById("live-chip").textContent = "LOCKED";
       return;
     }
     try {
-      state.data = await apiFetch("/v1/webapp/bootstrap", { method: "GET" });
+      const qs = forceCheckSub ? "?check_sub=1" : "";
+      state.data = await apiFetch("/v1/webapp/bootstrap" + qs, { method: "GET" });
       renderAll();
     } catch (err) {
       document.getElementById("live-chip").textContent = "ERR";
@@ -1213,11 +1233,15 @@
     const botUser = d.bot_username || "no_itmo_bot";
     let url = "";
     if (osKey === "win") {
-      url = d.download_url_win || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/NO_ITMO_v4_Setup.exe";
+      url = d.download_url_win || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO_v4_Setup.exe";
+    } else if (osKey === "mac_arm_pkg") {
+      url = d.download_url_mac_arm_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.pkg";
     } else if (osKey === "mac_intel") {
-      url = d.download_url_mac_intel_dmg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-x86_64.dmg";
+      url = d.download_url_mac_intel_dmg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.dmg";
+    } else if (osKey === "mac_intel_pkg") {
+      url = d.download_url_mac_intel_pkg || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-x86_64.pkg";
     } else {
-      url = d.download_url_mac_arm_dmg || d.download_url_mac || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.0/RuntimeBroker-macOS-arm64.dmg";
+      url = d.download_url_mac_arm_dmg || d.download_url_mac || "https://github.com/Scandal099/no-itmo/releases/download/v4.0.2/NO_ITMO-macOS-arm64.dmg";
     }
     const hasFile = osKey === "win" ? d.download_win_tg_file : d.download_mac_tg_file;
     if (url && /^https?:\/\//i.test(url) && !/t\.me\/no_itmo_bot\/?$/i.test(url)) {
@@ -1258,8 +1282,47 @@
   if (dlMacBtn) dlMacBtn.addEventListener("click", () => openAppDownload("mac_arm"));
   const dlMacArmBtn = document.getElementById("dl-mac-arm-btn");
   if (dlMacArmBtn) dlMacArmBtn.addEventListener("click", () => openAppDownload("mac_arm"));
+  const dlMacArmPkgBtn = document.getElementById("dl-mac-arm-pkg-btn");
+  if (dlMacArmPkgBtn) dlMacArmPkgBtn.addEventListener("click", () => openAppDownload("mac_arm_pkg"));
   const dlMacIntelBtn = document.getElementById("dl-mac-intel-btn");
   if (dlMacIntelBtn) dlMacIntelBtn.addEventListener("click", () => openAppDownload("mac_intel"));
+  const dlMacIntelPkgBtn = document.getElementById("dl-mac-intel-pkg-btn");
+  if (dlMacIntelPkgBtn) dlMacIntelPkgBtn.addEventListener("click", () => openAppDownload("mac_intel_pkg"));
+
+  const subGateJoinBtn = document.getElementById("sub-gate-join-btn");
+  if (subGateJoinBtn) {
+    subGateJoinBtn.addEventListener("click", (e) => {
+      const url = (state.data && state.data.sub_channel_url) || subGateJoinBtn.href;
+      if (tg && typeof tg.openTelegramLink === "function" && /^https:\/\/t\.me\//i.test(url)) {
+        e.preventDefault();
+        try {
+          tg.openTelegramLink(url);
+        } catch (err) {
+          window.open(url, "_blank", "noopener");
+        }
+      }
+    });
+  }
+  const subGateCheckBtn = document.getElementById("sub-gate-check-btn");
+  if (subGateCheckBtn) {
+    subGateCheckBtn.addEventListener("click", async () => {
+      subGateCheckBtn.disabled = true;
+      subGateCheckBtn.textContent = "ПРОВЕРЯЮ…";
+      try {
+        await loadBootstrap(true);
+        if (state.data && state.data.sub_required) {
+          haptic("error");
+          showToast("Подписка ещё не найдена. Подпишитесь и проверьте снова.");
+        } else {
+          haptic("success");
+          showToast("Подписка подтверждена! Добро пожаловать.");
+        }
+      } finally {
+        subGateCheckBtn.disabled = false;
+        subGateCheckBtn.textContent = "✓ ПРОВЕРИТЬ ПОДПИСКУ";
+      }
+    });
+  }
   const sbpBtnEl = document.getElementById("pay-sbp-btn");
   if (sbpBtnEl) sbpBtnEl.addEventListener("click", () => startPayment("sbp"));
   const sbpStubBack = document.getElementById("sbp-stub-back-btn");

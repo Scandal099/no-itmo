@@ -11,7 +11,7 @@ from typing import Any
 
 APP_BRAND = "NO ITMO"
 STEALTH_TITLE = "RuntimeBroker"
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.0.2"
 
 from .winapi import hide_file  # noqa: E402
 
@@ -90,7 +90,8 @@ GEMINI_FREE_GUIDE_HTML = (
     "• <b>Pro:</b> <code>gemini-helium</code> (thinking=HIGH) — <b>бесплатно на Free Tier Google (0 ₽)</b>, глубокое мышление для сложного кода, матана и ГОСТов.<br>"
     "• <b>Ultra:</b> <code>gemini-4-carbon</code> — старший флагман Google (<b>только с платным ключом</b> Google Cloud Billing или OpenRouter — не входит в Free Tier).<br><br>"
     "<b>Совет:</b> ваш ключ нигде не сохраняется на сервере — РФ-хост просто прокидывает трафик без блокировок. "
-    "При лимите Free Tier <code>429</code> подождите 20 сек или переключите модель на <code>gemini-3.5-flash-lite</code>."
+    "Можно вставить сразу 2–3 бесплатных ключа Gemini через запятую — NO ITMO будет автоматически ротировать их "
+    "на <code>gemini-helium</code> без пауз при нагрузке Google (503/429)."
 )
 
 DEFAULT_HOTKEYS: dict[str, str] = {
@@ -192,7 +193,11 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     cfg["direct_base_url"] = str(cfg.get("direct_base_url", "") or "").strip() or prov["base_url"]
     for mk in ("fast", "balanced", "pro", "ultra"):
         key = f"direct_model_{mk}"
-        cfg[key] = str(cfg.get(key, "") or "").strip() or prov[f"model_{mk}"]
+        raw_m = str(cfg.get(key, "") or "").strip()
+        # Автомиграция устаревших имён Hydrogen -> актуальный Helium
+        if raw_m.lower() in ("gemini-hydrogen", "google/gemini-hydrogen"):
+            raw_m = prov[f"model_{mk}"]
+        cfg[key] = raw_m or prov[f"model_{mk}"]
 
     cfg["image_max_side"] = int(max(640, min(2560, int(cfg.get("image_max_side", 1536)))))
     cfg["jpeg_quality"] = int(max(50, min(95, int(cfg.get("jpeg_quality", 85)))))
@@ -315,3 +320,58 @@ def is_configured(cfg: dict[str, Any]) -> bool:
         return bool(cfg.get("license_key")) and bool(cfg.get("server_url"))
     # Прямой режим (BYOK) также требует активный лицензионный ключ с правом allow_byok.
     return bool(direct_api_key_for(cfg)) and bool(cfg.get("license_key")) and bool(cfg.get("server_url"))
+
+
+def history_path() -> Path:
+    """Путь к скрытому файлу истории ответов рядом с постоянным конфигом."""
+    return PERSISTENT_CONFIG_PATH.parent / "noitmo_history.json"
+
+
+def load_history(path: Path | None = None, *, limit: int = 30) -> list[dict[str, str]]:
+    """Загрузить сохранённую историю ответов (безопасно, без падений на битом файле)."""
+    target = path or history_path()
+    try:
+        if not target.exists():
+            return []
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, str]] = []
+        for it in raw[-limit:]:
+            if not isinstance(it, dict):
+                continue
+            txt = str(it.get("text") or "").strip()
+            if not txt:
+                continue
+            out.append(
+                {
+                    "text": txt,
+                    "time": str(it.get("time") or "--:--:--")[:16],
+                    "mode": str(it.get("mode") or "FAST")[:16],
+                    "preview": str(it.get("preview") or txt.splitlines()[0][:45])[:80],
+                }
+            )
+        return out[-limit:]
+    except Exception:
+        return []
+
+
+def save_history(items: list[dict[str, str]], path: Path | None = None, *, limit: int = 30) -> None:
+    """Атомарно сохранить историю ответов в скрытый JSON-файл."""
+    target = path or history_path()
+    payload = [
+        {
+            "text": str(it.get("text") or ""),
+            "time": str(it.get("time") or ""),
+            "mode": str(it.get("mode") or "FAST"),
+            "preview": str(it.get("preview") or ""),
+        }
+        for it in items[-limit:]
+        if isinstance(it, dict) and str(it.get("text") or "").strip()
+    ]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+    hide_file(target)
+
