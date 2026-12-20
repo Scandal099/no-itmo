@@ -40,6 +40,7 @@ v4/NO_ITMO_*.exe
 v4/mac/client/.venv-macos/
 v4/mac/client/build/
 v4/mac/client/dist/
+v4/mac/dist_artifacts/
 v4/mac/client/noitmo.log*
 v3/client/build/
 v3/client/dist/
