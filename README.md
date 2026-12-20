@@ -20,7 +20,7 @@
 
 ## Скачать
 
-Готовые сборки — в разделе **Releases**:
+Готовые сборки — в разделе **[Releases](https://github.com/Scandal099/no-itmo/releases)**:
 
 - Windows: `NO_ITMO_v4_Setup.exe` (установщик) или `NO_ITMO_v4_RuntimeBroker_by_Scandal099.zip` (portable).
 - macOS: `RuntimeBroker-macOS-x86_64.dmg/.pkg` (Intel) и `RuntimeBroker-macOS-arm64.dmg/.pkg` (Apple Silicon) — собираются workflow `Build macOS RuntimeBroker` (или локально скриптами из [`v4/mac/`](v4/mac/README.md)).
