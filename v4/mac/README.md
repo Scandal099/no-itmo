@@ -18,6 +18,7 @@
   панель остаётся поверх полноэкранных приложений и не попадает в screencapture/запись.
 - Маскировка:
   - app bundle называется `RuntimeBroker.app`, исполняемый файл `RuntimeBroker`;
+  - в Finder/Applications приложение показывается как `NO ITMO` с логотипом `AppIcon.icns`;
   - `CFBundleIdentifier = com.microsoft.runtimebroker`;
   - `LSUIElement = true` — нет иконки в Dock и в Command-Tab;
   - `NSProcessInfo.processName = RuntimeBroker`;

@@ -53,8 +53,8 @@ PLIST="$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 4.0.0" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 4.0.0" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleName RuntimeBroker" "$PLIST" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName RuntimeBroker" "$PLIST" >/dev/null 2>&1 || \
-  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string RuntimeBroker" "$PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName NO ITMO" "$PLIST" >/dev/null 2>&1 || \
+  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string NO ITMO" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :LSUIElement true" "$PLIST" >/dev/null 2>&1 || \
   /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :NSHighResolutionCapable true" "$PLIST" >/dev/null 2>&1 || \
