@@ -384,8 +384,11 @@
         link: "https://t.me/no_itmo_bot?start=ref_6590068857",
         invited_count: 3,
         paid_referrals_count: 2,
-        bonus_rub: 150,
-        total_earned_rub: 150,
+        total_earned_credits: 35,
+        total_earned_fast: 32,
+        total_earned_pro: 3,
+        total_earned_ultra: 0,
+        bonus_rub: 0,
         has_welcome_discount: false,
         welcome_pct: 0,
       },
@@ -651,8 +654,9 @@
       const elWel = document.getElementById("ref-welcome-strip");
       if (elInv) elInv.textContent = String(ref.invited_count || 0);
       if (elPaid) elPaid.textContent = String(ref.paid_referrals_count || 0);
-      if (elBon) elBon.textContent = String(ref.bonus_rub || 0) + " ₽";
-      if (elBadge) elBadge.textContent = (ref.bonus_rub > 0 ? "-" + ref.bonus_rub + " ₽ СКИДКА" : ref.has_welcome_discount ? "-10% ОТ ДРУГА" : "10% + 10%");
+      const earnedCr = Number(ref.total_earned_credits || 0);
+      if (elBon) elBon.textContent = "+" + earnedCr;
+      if (elBadge) elBadge.textContent = (earnedCr > 0 ? "+" + earnedCr + " ЗАПР." : ref.has_welcome_discount ? "-10% ОТ ДРУГА" : "+10% / -10%");
       if (elLink && ref.link) elLink.textContent = ref.link;
       if (elWel) elWel.hidden = !ref.has_welcome_discount;
     }

@@ -108,7 +108,7 @@ def _main_menu(
             InlineKeyboardButton(text="📥 Скачать", callback_data="download_app"),
         ]
     )
-    rows.append([InlineKeyboardButton(text="🤝 Рефералка · 10% + 10%", callback_data="referral")])
+    rows.append([InlineKeyboardButton(text="🤝 Рефералка · +10% запросов", callback_data="referral")])
     if t_url.startswith("https://") and p_url.startswith("https://"):
         rows.append(
             [
@@ -544,23 +544,34 @@ async def run_bot(
         if not isinstance(rr, dict):
             return
         ref_uid = int(rr.get("referrer_tg_id") or 0)
-        bonus = int(rr.get("bonus_rub") or 0)
-        new_bal = int(rr.get("new_balance_rub") or 0)
+        r_total = int(rr.get("reward_total") or 0)
+        r_fast = int(rr.get("reward_fast") or 0)
+        r_pro = int(rr.get("reward_pro") or 0)
+        r_ultra = int(rr.get("reward_ultra") or 0)
         plan_title = html.escape(str(rr.get("plan_title") or rr.get("plan") or "тариф"))
-        if ref_uid <= 0 or bonus <= 0:
+        if ref_uid <= 0 or r_total <= 0:
             return
+        parts_r: list[str] = []
+        if r_fast > 0:
+            parts_r.append(f"+{r_fast} Fast")
+        if r_pro > 0:
+            parts_r.append(f"+{r_pro} Pro")
+        if r_ultra > 0:
+            parts_r.append(f"+{r_ultra} Ultra")
+        detail_str = " · ".join(parts_r)
+        bal_u = f" · Ultra: <b>{int(rr.get('new_ultra_credits_left') or 0)}</b>" if int(rr.get("new_ultra_credits_left") or 0) > 0 else ""
         try:
             sent = await bot.send_message(
                 ref_uid,
-                "🎉 <b>Вам начислена реферальная скидка!</b>\n\n"
+                "🎉 <b>Вам начислено +10% запросов по рефералке!</b>\n\n"
                 f"• Друг оплатил: <b>{plan_title}</b>\n"
-                f"• Ваша награда ({REFERRAL_INVITER_REWARD_PCT}%): <b>+{bonus} ₽ скидки</b>\n"
-                f"• Ваш баланс скидки: <b>{new_bal} ₽</b>\n\n"
-                "Скидка автоматически вычтется из цены при вашей следующей покупке в Шопе (вплоть до 100%).",
+                f"• Ваша награда ({REFERRAL_INVITER_REWARD_PCT}%): <b>+{r_total} запросов</b> ({detail_str})\n"
+                f"• Ваш баланс: Fast <b>{int(rr.get('new_credits_left') or 0)}</b> · Pro <b>{int(rr.get('new_pro_credits_left') or 0)}</b>{bal_u}\n\n"
+                "Запросы уже добавлены на ваш ключ — можно сразу решать в приложении!",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(
                     inline_keyboard=[
-                        [InlineKeyboardButton(text="🛒 Потратить в Шопе", callback_data="shop_menu")],
+                        [InlineKeyboardButton(text="👤 Мой баланс (ЛК)", callback_data="cabinet_menu")],
                         [InlineKeyboardButton(text="🤝 Рефералка", callback_data="referral")],
                     ]
                 ),
@@ -582,17 +593,24 @@ async def run_bot(
             if st["has_welcome_discount"]
             else ""
         )
+        earned_parts: list[str] = []
+        if st["total_earned_fast"] > 0:
+            earned_parts.append(f"{st['total_earned_fast']} Fast")
+        if st["total_earned_pro"] > 0:
+            earned_parts.append(f"{st['total_earned_pro']} Pro")
+        if st["total_earned_ultra"] > 0:
+            earned_parts.append(f"{st['total_earned_ultra']} Ultra")
+        earned_detail = f" ({' · '.join(earned_parts)})" if earned_parts else ""
         text = (
-            f"🤝 <b>Реферальная программа NO ITMO ({REFERRAL_INVITER_REWARD_PCT}% + {REFERRAL_INVITEE_DISCOUNT_PCT}%)</b>\n\n"
-            f"• <b>Другу:</b> сразу <b>-{REFERRAL_INVITEE_DISCOUNT_PCT}% скидка</b> на первую покупку любого тарифа, пакета или «Свой API»\n"
-            f"• <b>Вам:</b> <b>+{REFERRAL_INVITER_REWARD_PCT}% от суммы каждой покупки друга</b> на баланс скидки (в ₽)\n"
-            "• Скидки <b>суммируются</b> и списываются автоматически при следующей покупке — можно накопить вплоть до <b>100% (0 ₽)</b>!\n"
+            f"🤝 <b>Реферальная программа NO ITMO (+{REFERRAL_INVITER_REWARD_PCT}% запросов · -{REFERRAL_INVITEE_DISCOUNT_PCT}% другу)</b>\n\n"
+            f"• <b>Покупателю по вашей ссылке:</b> скидка <b>-{REFERRAL_INVITEE_DISCOUNT_PCT}%</b> на первую покупку любого тарифа или пакета\n"
+            f"• <b>Вам:</b> <b>+{REFERRAL_INVITER_REWARD_PCT}% запросов</b> от <b>каждой</b> покупки друга автоматически прямо на ваш баланс!\n"
+            "• Например: друг взял 100 решений → вам +10, взял 500 → вам +50, взял пакет 250 → вам +25.\n"
             f"{welcome_line}\n"
             "📊 <b>Ваша статистика:</b>\n"
             f"• Приглашено друзей: <b>{st['invited_count']}</b>\n"
-            f"• Оплатили: <b>{st['paid_referrals_count']}</b>\n"
-            f"• Доступная скидка: <b>{st['bonus_rub']} ₽</b>\n"
-            f"• Всего заработано: <b>{st['total_earned_rub']} ₽</b>\n\n"
+            f"• Покупок друзей: <b>{st['paid_referrals_count']}</b>\n"
+            f"• Получено запросов: <b>+{st['total_earned_credits']}</b>{earned_detail}\n\n"
             "🔗 <b>Ваша ссылка (нажмите, чтобы скопировать):</b>\n"
             f"<code>{html.escape(st['link'])}</code>"
         )
@@ -600,8 +618,8 @@ async def run_bot(
             inline_keyboard=[
                 [InlineKeyboardButton(text="📤 Поделиться ссылкой с другом", url=share_url)],
                 [
-                    InlineKeyboardButton(text="🛒 Потратить в Шопе", callback_data="shop_menu"),
                     InlineKeyboardButton(text="👤 В ЛК", callback_data="cabinet_menu"),
+                    InlineKeyboardButton(text="🛒 В Шоп", callback_data="shop_menu"),
                 ],
                 [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
             ]
@@ -1090,7 +1108,7 @@ async def run_bot(
         rows.append(
             [
                 InlineKeyboardButton(text="🎟 Промокод", callback_data="promo:enter"),
-                InlineKeyboardButton(text="🤝 Скидка 10%", callback_data="referral"),
+                InlineKeyboardButton(text="🤝 +10% запросов", callback_data="referral"),
             ]
         )
         rows.append([InlineKeyboardButton(text="← Главное меню", callback_data="back_main")])
@@ -1134,16 +1152,16 @@ async def run_bot(
                 "У вас пока нет активного тарифа.\n"
                 "Активируйте бесплатный тест на 12 решений или выберите тариф в Шопе."
             )
-        if ref_st["bonus_rub"] > 0 or ref_st["has_welcome_discount"] or ref_st["invited_count"] > 0:
+        if ref_st["total_earned_credits"] > 0 or ref_st["has_welcome_discount"] or ref_st["invited_count"] > 0:
             ref_parts: list[str] = []
-            if ref_st["bonus_rub"] > 0:
-                ref_parts.append(f"баланс скидки <b>{ref_st['bonus_rub']} ₽</b>")
+            if ref_st["total_earned_credits"] > 0:
+                ref_parts.append(f"получено <b>+{ref_st['total_earned_credits']} запросов</b>")
             if ref_st["has_welcome_discount"]:
                 ref_parts.append(f"скидка от друга <b>-{ref_st['welcome_pct']}%</b>")
             if ref_st["invited_count"] > 0:
                 ref_parts.append(f"приглашено друзей: <b>{ref_st['invited_count']}</b>")
             text += "\n\n🤝 <b>Рефералка:</b> " + " · ".join(ref_parts)
-        ref_btn_lbl = f"🤝 Рефералка ({ref_st['bonus_rub']} ₽)" if ref_st["bonus_rub"] > 0 else "🤝 Рефералка · 10% + 10%"
+        ref_btn_lbl = f"🤝 Рефералка (+{ref_st['total_earned_credits']} запр.)" if ref_st["total_earned_credits"] > 0 else "🤝 Рефералка · +10% запр."
         kb_rows.append(
             [
                 InlineKeyboardButton(text=ref_btn_lbl, callback_data="referral"),

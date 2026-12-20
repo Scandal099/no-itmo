@@ -438,19 +438,30 @@ def create_app(
         if not isinstance(rr, dict):
             return
         ref_uid = int(rr.get("referrer_tg_id") or 0)
-        bonus = int(rr.get("bonus_rub") or 0)
-        new_bal = int(rr.get("new_balance_rub") or 0)
-        plan_title = str(rr.get("plan_title") or rr.get("plan") or "тариф").replace("<", "").replace(">", "")
+        r_total = int(rr.get("reward_total") or 0)
+        r_fast = int(rr.get("reward_fast") or 0)
+        r_pro = int(rr.get("reward_pro") or 0)
+        r_ultra = int(rr.get("reward_ultra") or 0)
+        plan_title = html.escape(str(rr.get("plan_title") or rr.get("plan") or "тариф"))
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-        if ref_uid <= 0 or bonus <= 0 or not bot_token:
+        if ref_uid <= 0 or r_total <= 0 or not bot_token:
             return
+        parts_r: list[str] = []
+        if r_fast > 0:
+            parts_r.append(f"+{r_fast} Fast")
+        if r_pro > 0:
+            parts_r.append(f"+{r_pro} Pro")
+        if r_ultra > 0:
+            parts_r.append(f"+{r_ultra} Ultra")
+        detail_str = " · ".join(parts_r)
+        bal_u = f" · Ultra: <b>{int(rr.get('new_ultra_credits_left') or 0)}</b>" if int(rr.get("new_ultra_credits_left") or 0) > 0 else ""
         tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
         msg_html = (
-            "🎉 <b>Вам начислена реферальная скидка!</b>\n\n"
+            "🎉 <b>Вам начислено +10% запросов по рефералке!</b>\n\n"
             f"• Друг оплатил: <b>{plan_title}</b>\n"
-            f"• Ваша награда (10%): <b>+{bonus} ₽ скидки</b>\n"
-            f"• Ваш баланс скидки: <b>{new_bal} ₽</b>\n\n"
-            "Скидка автоматически вычтется при вашей следующей покупке в Шопе (вплоть до 100%)."
+            f"• Ваша награда: <b>+{r_total} запросов</b> ({detail_str})\n"
+            f"• Ваш баланс: Fast <b>{int(rr.get('new_credits_left') or 0)}</b> · Pro <b>{int(rr.get('new_pro_credits_left') or 0)}</b>{bal_u}\n\n"
+            "Запросы уже начислены на ваш ключ — можно сразу решать в приложении!"
         )
         try:
             await router_inst.start()

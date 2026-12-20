@@ -258,7 +258,32 @@ PACK_PLAN_CODES = ("pack50", "pack100", "pack250", "pack_ultra")
 _PLAN_RANK = {"trial": 0, "starter": 1, "standard": 2, "pro": 3, "byok": 4}
 
 REFERRAL_INVITEE_DISCOUNT_PCT = 10  # Скидка -10% приглашённому другу на первую покупку
-REFERRAL_INVITER_REWARD_PCT = 10    # Бонус +10% от суммы каждой покупки друга на баланс скидок пригласившему
+REFERRAL_INVITER_REWARD_PCT = 10    # Бонус +10% запросов от каждой покупки друга прямо на баланс пригласившего
+
+
+def compute_referral_credit_reward(plan_code: str, *, pct: int = REFERRAL_INVITER_REWARD_PCT) -> dict[str, int]:
+    """Посчитать награду +10% запросов (Fast / Pro / Ultra) пригласившему за покупку тарифа/пакета."""
+    spec = PLANS.get(plan_code)
+    if not spec or plan_code == "trial":
+        return {"fast": 0, "pro": 0, "ultra": 0, "total": 0}
+    f_base = max(0, int(spec.get("credits", 0) or 0))
+    p_base = max(0, int(spec.get("pro_credits", 0) or 0))
+    u_base = max(0, int(spec.get("ultra_credits", 0) or 0))
+    total_base = f_base + p_base + u_base
+    if total_base <= 0 or pct <= 0:
+        return {"fast": 0, "pro": 0, "ultra": 0, "total": 0}
+    target_total = max(1, int(round(total_base * (pct / 100.0))))
+    r_ultra = max(1, int(round(u_base * (pct / 100.0)))) if u_base > 0 else 0
+    r_pro = max(1, int(round(p_base * (pct / 100.0)))) if p_base > 0 else 0
+    if f_base > 0:
+        r_fast = max(1, target_total - r_pro - r_ultra)
+    else:
+        r_fast = 0
+        if p_base > 0 and u_base == 0:
+            r_pro = max(1, target_total)
+        elif u_base > 0 and p_base == 0:
+            r_ultra = max(1, target_total)
+    return {"fast": r_fast, "pro": r_pro, "ultra": r_ultra, "total": r_fast + r_pro + r_ultra}
 
 
 def apply_discount_to_plan(
@@ -568,6 +593,20 @@ class Database:
                 self._conn.execute("ALTER TABLE payments ADD COLUMN ref_bonus_used INTEGER NOT NULL DEFAULT 0")
             if "paid_rub_equiv" not in p_cols:
                 self._conn.execute("ALTER TABLE payments ADD COLUMN paid_rub_equiv INTEGER NOT NULL DEFAULT 0")
+            rb_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(referral_balances)").fetchall()
+            }
+            for col_name in ("total_earned_credits", "total_earned_fast", "total_earned_pro", "total_earned_ultra"):
+                if col_name not in rb_cols:
+                    self._conn.execute(f"ALTER TABLE referral_balances ADD COLUMN {col_name} INTEGER NOT NULL DEFAULT 0")
+            rr_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(referral_rewards)").fetchall()
+            }
+            for col_name in ("reward_fast", "reward_pro", "reward_ultra", "reward_total"):
+                if col_name not in rr_cols:
+                    self._conn.execute(f"ALTER TABLE referral_rewards ADD COLUMN {col_name} INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def _row_to_license(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -1392,6 +1431,50 @@ class Database:
             return max(0, int(round(base_rub * ratio)))
         return base_rub
 
+    def _grant_referral_credits_unlocked(
+        self, referrer_tg_id: int, *, fast: int, pro: int, ultra: int
+    ) -> dict[str, Any] | None:
+        """Начислить реферальные +10% запросов напрямую на лицензию пригласившего (или создать новый ключ, если его ещё нет)."""
+        uid = int(referrer_tg_id or 0)
+        if uid <= 0 or (fast <= 0 and pro <= 0 and ultra <= 0):
+            return None
+        if self._is_user_banned_unlocked(uid):
+            return None
+        now = time.time()
+        min_exp = now + 30 * 86400
+        existing = self._conn.execute(
+            "SELECT * FROM licenses WHERE tg_user_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+            (uid,),
+        ).fetchone()
+        if existing is None:
+            return self._create_license_unlocked(
+                "pack50",
+                tg_user_id=uid,
+                days=30,
+                credits=max(0, int(fast)),
+                pro_credits=max(0, int(pro)),
+                ultra_credits=max(0, int(ultra)),
+                allow_byok=False,
+                pro_tier="argon" if ultra > 0 else "hydrogen",
+                note="referral_reward",
+            )
+        key = str(existing["license_key"])
+        new_fast = int(existing["credits_left"]) + max(0, int(fast))
+        new_pro = int(existing["pro_credits_left"]) + max(0, int(pro))
+        new_ultra = int(existing["ultra_credits_left"] or 0) + max(0, int(ultra))
+        new_exp = max(float(existing["expires_at"]), min_exp)
+        new_tier = "argon" if (str(existing["pro_tier"] or "") == "argon" or ultra > 0) else str(existing["pro_tier"] or "hydrogen")
+        self._conn.execute(
+            """
+            UPDATE licenses
+            SET credits_left = ?, pro_credits_left = ?, ultra_credits_left = ?, expires_at = ?, pro_tier = ?
+            WHERE license_key = ?
+            """,
+            (new_fast, new_pro, new_ultra, new_exp, new_tier, key),
+        )
+        row = self._conn.execute("SELECT * FROM licenses WHERE license_key = ?", (key,)).fetchone()
+        return self._row_to_license(row)
+
     def _complete_payment_unlocked(self, invoice_id: str) -> dict[str, Any] | None:
         inv = str(invoice_id)
         now = time.time()
@@ -1450,7 +1533,7 @@ class Database:
                     (actual_deduct, actual_deduct, now, uid_int),
                 )
 
-        # Рефералка: гасим приветственную -10% другу на 1-й оплате и начисляем +10% от покупки пригласившему!
+        # Рефералка: гасим приветственную -10% другу на 1-й оплате и начисляем +10% ЗАПРОСОВ пригласившему прямо на его баланс!
         referral_reward: dict[str, Any] | None = None
         if uid_int > 0 and plan_str != "trial":
             ref_row = self._conn.execute(
@@ -1464,42 +1547,71 @@ class Database:
                         "UPDATE referrals SET welcome_used = 1 WHERE referred_tg_id = ?",
                         (uid_int,),
                     )
-                if referrer_id > 0 and referrer_id != uid_int and prov_str != "ref_bonus" and paid_rub > 0:
-                    reward_rub = max(1, int(round(paid_rub * (REFERRAL_INVITER_REWARD_PCT / 100.0))))
+                rew = compute_referral_credit_reward(plan_str)
+                if (
+                    referrer_id > 0
+                    and referrer_id != uid_int
+                    and prov_str != "ref_bonus"
+                    and rew["total"] > 0
+                    and not self._is_user_banned_unlocked(referrer_id)
+                ):
                     cur_ins = self._conn.execute(
                         """
                         INSERT OR IGNORE INTO referral_rewards
-                        (invoice_id, referrer_tg_id, referred_tg_id, plan, purchase_rub, bonus_rub, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (invoice_id, referrer_tg_id, referred_tg_id, plan, purchase_rub, bonus_rub,
+                         reward_fast, reward_pro, reward_ultra, reward_total, created_at)
+                        VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                         """,
-                        (inv, referrer_id, uid_int, plan_str, paid_rub, reward_rub, now),
+                        (
+                            inv,
+                            referrer_id,
+                            uid_int,
+                            plan_str,
+                            paid_rub,
+                            rew["fast"],
+                            rew["pro"],
+                            rew["ultra"],
+                            rew["total"],
+                            now,
+                        ),
                     )
                     if cur_ins.rowcount == 1:
+                        ref_lic = self._grant_referral_credits_unlocked(
+                            referrer_id,
+                            fast=rew["fast"],
+                            pro=rew["pro"],
+                            ultra=rew["ultra"],
+                        )
                         self._conn.execute(
                             """
                             INSERT INTO referral_balances
-                            (tg_user_id, bonus_rub, total_earned_rub, total_spent_rub, paid_referrals_count, updated_at)
-                            VALUES (?, ?, ?, 0, 1, ?)
+                            (tg_user_id, bonus_rub, total_earned_rub, total_spent_rub, paid_referrals_count,
+                             total_earned_credits, total_earned_fast, total_earned_pro, total_earned_ultra, updated_at)
+                            VALUES (?, 0, 0, 0, 1, ?, ?, ?, ?, ?)
                             ON CONFLICT(tg_user_id) DO UPDATE SET
-                                bonus_rub = bonus_rub + excluded.bonus_rub,
-                                total_earned_rub = total_earned_rub + excluded.total_earned_rub,
                                 paid_referrals_count = paid_referrals_count + 1,
+                                total_earned_credits = total_earned_credits + excluded.total_earned_credits,
+                                total_earned_fast = total_earned_fast + excluded.total_earned_fast,
+                                total_earned_pro = total_earned_pro + excluded.total_earned_pro,
+                                total_earned_ultra = total_earned_ultra + excluded.total_earned_ultra,
                                 updated_at = excluded.updated_at
                             """,
-                            (referrer_id, reward_rub, reward_rub, now),
+                            (referrer_id, rew["total"], rew["fast"], rew["pro"], rew["ultra"], now),
                         )
-                        new_bal_row = self._conn.execute(
-                            "SELECT bonus_rub FROM referral_balances WHERE tg_user_id = ?",
-                            (referrer_id,),
-                        ).fetchone()
                         referral_reward = {
                             "referrer_tg_id": referrer_id,
                             "referred_tg_id": uid_int,
                             "plan": plan_str,
                             "plan_title": PLANS.get(plan_str, {}).get("title", plan_str),
                             "purchase_rub": paid_rub,
-                            "bonus_rub": reward_rub,
-                            "new_balance_rub": int(new_bal_row["bonus_rub"]) if new_bal_row else reward_rub,
+                            "reward_total": rew["total"],
+                            "reward_fast": rew["fast"],
+                            "reward_pro": rew["pro"],
+                            "reward_ultra": rew["ultra"],
+                            "new_credits_left": int(ref_lic["credits_left"]) if ref_lic else rew["fast"],
+                            "new_pro_credits_left": int(ref_lic["pro_credits_left"]) if ref_lic else rew["pro"],
+                            "new_ultra_credits_left": int(ref_lic.get("ultra_credits_left", 0)) if ref_lic else rew["ultra"],
+                            "referrer_license_key": str(ref_lic["license_key"]) if ref_lic else "",
                         }
 
         return {
@@ -1761,7 +1873,11 @@ class Database:
                 ).fetchone()[0]
             )
             bal = self._conn.execute(
-                "SELECT bonus_rub, total_earned_rub, total_spent_rub, paid_referrals_count FROM referral_balances WHERE tg_user_id = ?",
+                """
+                SELECT bonus_rub, total_earned_rub, total_spent_rub, paid_referrals_count,
+                       total_earned_credits, total_earned_fast, total_earned_pro, total_earned_ultra
+                FROM referral_balances WHERE tg_user_id = ?
+                """,
                 (uid,),
             ).fetchone()
             me_ref = self._conn.execute(
@@ -1776,7 +1892,11 @@ class Database:
             "inviter_pct": REFERRAL_INVITER_REWARD_PCT,
             "invited_count": invited_cnt,
             "paid_referrals_count": int(bal["paid_referrals_count"]) if bal else 0,
-            "bonus_rub": int(bal["bonus_rub"]) if bal else 0,
+            "total_earned_credits": int(bal["total_earned_credits"]) if bal else 0,
+            "total_earned_fast": int(bal["total_earned_fast"]) if bal else 0,
+            "total_earned_pro": int(bal["total_earned_pro"]) if bal else 0,
+            "total_earned_ultra": int(bal["total_earned_ultra"]) if bal else 0,
+            "bonus_rub": 0,
             "total_earned_rub": int(bal["total_earned_rub"]) if bal else 0,
             "total_spent_rub": int(bal["total_spent_rub"]) if bal else 0,
             "has_welcome_discount": has_welcome,
@@ -1785,20 +1905,17 @@ class Database:
         }
 
     def get_user_pricing_context(self, tg_user_id: int) -> dict[str, Any]:
-        """Единый контекст всех скидок пользователя (промокод + приветственная -10% + накопленный реф.-баланс в ₽)."""
+        """Единый контекст скидок пользователя (промокод + приветственная скидка -10% другу на первую покупку)."""
         uid = int(tg_user_id or 0)
         disc = self.get_user_discount(uid)
         with self._lock:
-            bal = self._conn.execute(
-                "SELECT bonus_rub FROM referral_balances WHERE tg_user_id = ?", (uid,)
-            ).fetchone()
             me_ref = self._conn.execute(
                 "SELECT welcome_used FROM referrals WHERE referred_tg_id = ?", (uid,)
             ).fetchone()
         return {
             "discount": disc,
             "ref_welcome_pct": REFERRAL_INVITEE_DISCOUNT_PCT if (me_ref is not None and int(me_ref["welcome_used"] or 0) == 0) else 0,
-            "ref_bonus_rub": max(0, int(bal["bonus_rub"])) if bal is not None else 0,
+            "ref_bonus_rub": 0,
         }
 
     def price_plan_for_user(self, tg_user_id: int, plan_code: str) -> dict[str, Any]:
