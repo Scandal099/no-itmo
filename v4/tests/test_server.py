@@ -517,22 +517,26 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(r_tar.status_code, 200)
                 self.assertIn("1500 ₽", r_tar.text)
                 self.assertIn("199 ₽", r_tar.text)
-                self.assertIn("200 ★", r_tar.text)
+                self.assertIn("150 ★", r_tar.text)
+                self.assertIn("1500 ★", r_tar.text)
                 self.assertIn("Купить · 250 ₽ (СБП)", r_tar.text)
                 self.assertIn("sbp-checkout-dialog", r_tar.text)
                 self.assertIn("/privacy", r_tar.text)
                 self.assertIn("/terms", r_tar.text)
 
-                # Проверка новых цен (250₽ = 200★, пакет 50 = 199₽) и авто-подтягивания tg_username в /v1/me
+                # Проверка новых цен (0.6 ★/₽: 250₽ = 150★, 2500₽ = 1500★, пакет 50 = 199₽) и авто-подтягивания tg_username в /v1/me
                 from server.db import PLANS as _PLANS
                 self.assertEqual(_PLANS["starter"]["price_rub"], 250)
-                self.assertEqual(_PLANS["starter"]["price_stars"], 200)
-                self.assertEqual(_PLANS["standard"]["price_stars"], 400)
-                self.assertEqual(_PLANS["pro"]["price_stars"], 1200)
-                self.assertEqual(_PLANS["byok"]["price_stars"], 2000)
+                self.assertEqual(_PLANS["starter"]["price_stars"], 150)
+                self.assertEqual(_PLANS["standard"]["price_stars"], 300)
+                self.assertEqual(_PLANS["pro"]["price_stars"], 900)
+                self.assertEqual(_PLANS["byok"]["price_stars"], 1500)
                 self.assertEqual(_PLANS["pack50"]["price_rub"], 199)
-                self.assertEqual(_PLANS["pack50"]["price_stars"], 160)
+                self.assertEqual(_PLANS["pack50"]["price_stars"], 120)
+                self.assertEqual(_PLANS["pack100"]["price_stars"], 210)
+                self.assertEqual(_PLANS["pack250"]["price_stars"], 450)
                 self.assertEqual(_PLANS["pack_ultra"]["price_rub"], 390)
+                self.assertEqual(_PLANS["pack_ultra"]["price_stars"], 235)
 
                 self.db.upsert_tg_user(777001, "scandal_auto", "Scandal")
                 auto_lic = self.db.create_license("starter", tg_user_id=777001)
@@ -613,7 +617,7 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(rb_disc["active_discount"]["code"], "SALE40")
                 self.assertEqual(rb_disc["plans"]["starter"]["price_rub"], 150)
                 self.assertEqual(rb_disc["plans"]["starter"]["orig_price_rub"], 250)
-                self.assertEqual(rb_disc["plans"]["starter"]["price_stars"], 120)
+                self.assertEqual(rb_disc["plans"]["starter"]["price_stars"], 90)
                 self.assertEqual(rb_disc["plans"]["pro"]["price_rub"], 900)
                 r_buy_disc = client.post(
                     "/v1/webapp/buy",
