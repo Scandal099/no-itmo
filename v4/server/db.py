@@ -12,15 +12,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Актуальные релизные установщики NO ITMO v4.0.3 (GitHub Releases — прямые HTTPS-ссылки, без лимита 50 МБ Telegram)
+# Актуальные релизные установщики NO ITMO v4.0.4 (GitHub Releases — прямые HTTPS-ссылки, без лимита 50 МБ Telegram)
 DEFAULT_DOWNLOADS: dict[str, str] = {
-    "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO_v4_Setup.exe",
-    "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO_v4_RuntimeBroker_by_Scandal099.zip",
-    "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.dmg",
-    "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-arm64.pkg",
-    "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.dmg",
-    "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.3/NO_ITMO-macOS-x86_64.pkg",
-    "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v4.0.3",
+    "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO_v4_Setup.exe",
+    "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO_v4_RuntimeBroker_by_Scandal099.zip",
+    "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.dmg",
+    "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.pkg",
+    "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.dmg",
+    "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.pkg",
+    "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v4.0.4",
 }
 
 
@@ -86,6 +86,19 @@ def is_member_status_subscribed(status: str, is_member: bool | None = None) -> b
     if st == "restricted":
         return bool(is_member) if is_member is not None else False
     return False
+
+
+# Временное переключение тарифа «Свой API · Навсегда» (2500 ₽) — False скрывает его везде и синхронизирует витрину/документы
+BYOK_PLAN_ENABLED: bool = False
+
+
+def is_plan_purchasable(code: str) -> bool:
+    """Доступен ли тариф к покупке/отображению в Шопе, Mini App и на /tariffs."""
+    if code == "trial" or code not in PLANS:
+        return False
+    if code == "byok" and not BYOK_PLAN_ENABLED:
+        return False
+    return bool(PLANS[code].get("enabled", True))
 
 
 # Каталог тарифов (цены в RUB / USDT / Telegram Stars легко менять в одном месте).
@@ -1643,8 +1656,8 @@ class Database:
 
             if kind == "free_plan":
                 spec = PLANS.get(p_code)
-                if not spec:
-                    return False, "Тариф промокода больше не доступен.", None
+                if not spec or not is_plan_purchasable(p_code):
+                    return False, "Тариф промокода временно недоступен.", None
                 if self._is_user_banned_unlocked(uid):
                     return False, "Аккаунт заблокирован. Обратитесь в поддержку.", None
                 cur_u = self._conn.execute(

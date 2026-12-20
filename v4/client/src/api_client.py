@@ -159,8 +159,7 @@ def verify_byok_access(cfg: dict[str, Any], *, force: bool = False) -> dict[str,
     key = str(cfg.get("license_key", "") or "").strip().upper()
     if not server_url or not key:
         raise APIError(
-            "Режим «Свой API-ключ» требует лицензию «Свой API · Навсегда» (2500 ₽). "
-            "Активируйте ключ на вкладке «Лицензионный ключ»."
+            "Режим «Свой API-ключ» недоступен. Переключитесь на «Лицензионный ключ (Сервер)» в настройках (⚙)."
         )
     hwid = get_hwid()
     cache_key = (server_url, key, hwid)
@@ -175,10 +174,11 @@ def verify_byok_access(cfg: dict[str, Any], *, force: bool = False) -> dict[str,
     with _CACHE_LOCK:
         _BYOK_CACHE[cache_key] = (allowed, now, lic if allowed else None)
     if not allowed:
-        raise APIError(
-            "Ваш текущий ключ не включает режим «Свой API». "
-            "Откройте доступ навсегда (2500 ₽ + гайд бесплатного Gemini) в Telegram-боте."
+        err = APIError(
+            "Ваш текущий ключ не включает режим «Свой API». Переключитесь на серверный режим в настройках (⚙)."
         )
+        err.license_info = lic  # type: ignore[attr-defined]
+        raise err
     return lic
 
 
@@ -948,7 +948,7 @@ def stream_solve(
 ) -> Iterator[tuple[str, Any]]:
     """Единый потоковый интерфейс: ('meta', {...}) и ('delta', text)."""
     if cfg.get("connection_mode", "server") == "server":
-        return _stream_server(
+        yield from _stream_server(
             cfg,
             jpeg,
             mode=mode,
@@ -961,16 +961,47 @@ def stream_solve(
             audio_mime=audio_mime,
             cancel=cancel,
         )
-    return _stream_direct(
-        cfg,
-        jpeg,
-        mode=mode,
-        subject=subject,
-        anchors_enabled=anchors_enabled,
-        with_explanations=with_explanations,
-        followup_question=followup_question,
-        previous_answer=previous_answer,
-        audio_wav=audio_wav,
-        audio_mime=audio_mime,
-        cancel=cancel,
-    )
+        return
+    try:
+        yield from _stream_direct(
+            cfg,
+            jpeg,
+            mode=mode,
+            subject=subject,
+            anchors_enabled=anchors_enabled,
+            with_explanations=with_explanations,
+            followup_question=followup_question,
+            previous_answer=previous_answer,
+            audio_wav=audio_wav,
+            audio_mime=audio_mime,
+            cancel=cancel,
+        )
+    except APIError as exc:
+        lic = getattr(exc, "license_info", None)
+        # Если доступ «Свой API» был отозван, но на ключе есть активные серверные решения —
+        # автоматически и бесшовно переключаем клиента на серверный режим вместо ошибки!
+        if isinstance(lic, dict) and not bool(lic.get("allow_byok", False)) and not bool(lic.get("expired", False)):
+            has_srv = (
+                int(lic.get("credits_left", 0) or 0) > 0
+                or int(lic.get("pro_credits_left", 0) or 0) > 0
+                or int(lic.get("ultra_credits_left", 0) or 0) > 0
+            )
+            if has_srv:
+                cfg["connection_mode"] = "server"
+                cfg["byok_verified"] = False
+                yield ("meta", {"fallback_to_server": True, "license": lic})
+                yield from _stream_server(
+                    cfg,
+                    jpeg,
+                    mode=mode,
+                    subject=subject,
+                    anchors_enabled=anchors_enabled,
+                    with_explanations=with_explanations,
+                    followup_question=followup_question,
+                    previous_answer=previous_answer,
+                    audio_wav=audio_wav,
+                    audio_mime=audio_mime,
+                    cancel=cancel,
+                )
+                return
+        raise

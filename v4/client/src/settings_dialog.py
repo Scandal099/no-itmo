@@ -560,7 +560,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         mode_row = QtWidgets.QHBoxLayout()
         self.rb_server = QtWidgets.QRadioButton("Лицензионный ключ (сервер — без VPN в РФ)")
-        self.rb_direct = QtWidgets.QRadioButton("Свой API-ключ (BYOK · 2500 ₽ навсегда)")
+        self.rb_direct = QtWidgets.QRadioButton("Свой API-ключ (временно закрыт)")
         self.rb_server.toggled.connect(self._update_mode_stack)
         mode_row.addWidget(self.rb_server)
         mode_row.addSpacing(10)
@@ -627,14 +627,14 @@ class SettingsDialog(QtWidgets.QDialog):
         lock_lay.setContentsMargins(12, 10, 12, 10)
         lock_lay.setSpacing(8)
         self.byok_lock_lbl = QtWidgets.QLabel(
-            "<b>ДОСТУП ЗАКРЫТ · Режим «Свой API» + РФ-хост без VPN</b><br>"
-            "Оформите тариф <b>«Свой API · Навсегда» (2500 ₽)</b> в @no_itmo_bot и войдите через Telegram. "
-            "В комплекте — наш РФ-хост для Google Gemini/OpenRouter (работает без VPN!) и гайд 0 ₽."
+            "<b>РЕЖИМ «СВОЙ API» ВРЕМЕННО ОТКЛЮЧЁН</b><br>"
+            "Используйте серверные подписки и пакеты решений в <b>@no_itmo_bot</b> — "
+            "они работают в РФ без VPN и без настройки API-ключей."
         )
         self.byok_lock_lbl.setWordWrap(True)
         lock_lay.addWidget(self.byok_lock_lbl)
         lock_btns = QtWidgets.QHBoxLayout()
-        self.byok_buy_btn = QtWidgets.QPushButton("Купить доступ навсегда в боте ->")
+        self.byok_buy_btn = QtWidgets.QPushButton("Открыть тарифы в боте ->")
         self.byok_buy_btn.setProperty("variant", "primary")
         self.byok_buy_btn.clicked.connect(lambda: webbrowser.open(self._cfg.get("telegram_bot_url", "https://t.me/no_itmo_bot")))
         lock_btns.addWidget(self.byok_buy_btn)
@@ -1400,12 +1400,18 @@ class SettingsDialog(QtWidgets.QDialog):
         if ok and isinstance(payload, dict):
             self._lic = payload
             tg_u = str(payload.get("tg_username") or "").strip().lstrip("@")
+            byok_ok = bool(payload.get("allow_byok", False))
+            self._cfg["byok_verified"] = byok_ok
+            if not byok_ok and self._cfg.get("connection_mode") == "direct":
+                self._cfg["connection_mode"] = "server"
+                self.rb_server.setChecked(True)
+                self._update_mode_stack()
             if tg_u:
                 self._cfg["tg_username"] = tg_u
-                try:
-                    save_config(self._cfg)
-                except OSError:
-                    pass
+            try:
+                save_config(self._cfg)
+            except OSError:
+                pass
             self._render_license_card(payload)
             self._sync_byok_ui()
             if not silent:
@@ -1445,7 +1451,7 @@ class SettingsDialog(QtWidgets.QDialog):
         if new_cfg["connection_mode"] == "direct":
             if not self._has_byok():
                 self.error_lbl.setText(
-                    "Режим «Свой API» требует активированный тариф «Свой API · Навсегда» (2500 ₽)."
+                    "Режим «Свой API» временно недоступен — переключитесь на «Лицензионный ключ (сервер)»."
                 )
                 return
             if not new_cfg["direct_api_key"] and not direct_api_key_for(new_cfg):

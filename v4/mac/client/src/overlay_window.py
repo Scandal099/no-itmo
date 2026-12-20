@@ -2293,6 +2293,14 @@ class OverlayWindow(QtWidgets.QWidget):
     def _on_solve_meta(self, gen: int, meta: dict) -> None:
         if gen != self._gen:
             return
+        if meta.get("fallback_to_server"):
+            self.cfg["connection_mode"] = "server"
+            self.cfg["byok_verified"] = False
+            if isinstance(meta.get("license"), dict):
+                self._license_info = meta["license"]
+            self._schedule_save()
+            self._sync_plan_pill()
+            return
         self._last_model = str(meta.get("model", ""))
         if self._is_unlimited_byok_active() or meta.get("unlimited"):
             self._sync_plan_pill()
@@ -2996,7 +3004,11 @@ class OverlayWindow(QtWidgets.QWidget):
         warmup_connection(self.cfg)
 
     def _is_unlimited_byok_active(self) -> bool:
-        return self.cfg.get("connection_mode") == "direct" and bool(direct_api_key_for(self.cfg))
+        return (
+            self.cfg.get("connection_mode") == "direct"
+            and bool(self.cfg.get("byok_verified", False))
+            and bool(direct_api_key_for(self.cfg))
+        )
 
     def _sync_plan_pill(self) -> None:
         if self._is_unlimited_byok_active():
@@ -3027,6 +3039,9 @@ class OverlayWindow(QtWidgets.QWidget):
         byok_flag = bool(lic.get("allow_byok", False))
         if bool(self.cfg.get("byok_verified", False)) != byok_flag:
             self.cfg["byok_verified"] = byok_flag
+            changed = True
+        if not byok_flag and self.cfg.get("connection_mode") == "direct":
+            self.cfg["connection_mode"] = "server"
             changed = True
         if changed:
             self._schedule_save()

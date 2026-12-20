@@ -25,10 +25,12 @@ from pydantic import BaseModel, Field
 
 from .admin_bot import notify_admin_ticket
 from .db import (
+    BYOK_PLAN_ENABLED,
     PLANS,
     Database,
     apply_discount_to_plan,
     is_member_status_subscribed,
+    is_plan_purchasable,
     resolve_download_links,
     resolve_required_channel,
 )
@@ -273,7 +275,7 @@ def create_app(
 
     app = FastAPI(
         title="NO ITMO API",
-        version="4.0.3",
+        version="4.0.4",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
@@ -355,7 +357,7 @@ def create_app(
         return {
             "ok": True,
             "service": "NO ITMO API",
-            "version": "4.0.3",
+            "version": "4.0.4",
             "webapp": "/app",
             "tariffs": "/tariffs",
             "terms": "/terms",
@@ -495,7 +497,7 @@ def create_app(
                 ),
             }
             for code, spec in PLANS.items()
-            if code != "trial"
+            if is_plan_purchasable(code)
         }
         pub_base = (
             os.getenv("PUBLIC_API_URL", "").strip().rstrip("/")
@@ -527,6 +529,7 @@ def create_app(
                 "ping": f"{pub_base}/v1/byok/ping",
             },
             "plans": public_plans,
+            "byok_plan_enabled": BYOK_PLAN_ENABLED,
             "active_discount": active_disc,
             "referral": ref_stats,
             "api_url": pub_base,
@@ -680,8 +683,8 @@ def create_app(
             raise HTTPException(status_code=403, detail="Аккаунт заблокирован. Обратитесь в поддержку.")
         code = req.plan
         p = PLANS.get(code)
-        if not p or code == "trial":
-            raise HTTPException(status_code=404, detail="Тариф не найден.")
+        if not p or not is_plan_purchasable(code):
+            raise HTTPException(status_code=404, detail="Тариф временно недоступен.")
         eff = db_inst.price_plan_for_user(uid, code)
         eff_rub = int(eff["price_rub"])
         eff_usdt = float(eff["price_usdt"])
@@ -881,8 +884,8 @@ def create_app(
 
         code = req.plan.strip()
         p = PLANS.get(code)
-        if not p or code == "trial":
-            raise HTTPException(status_code=404, detail="Тариф не найден.")
+        if not p or not is_plan_purchasable(code):
+            raise HTTPException(status_code=404, detail="Тариф временно недоступен.")
         if gw_inst.platega.enabled:
             uname = req.tg_username.strip().lstrip("@")
             if not uname:
@@ -938,7 +941,7 @@ def create_app(
 
     @app.get("/v1/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "version": "4.0.3", "ts": int(time.time())}
+        return {"ok": True, "version": "4.0.4", "ts": int(time.time())}
 
     @app.post("/v1/auth/activate")
     async def activate(req: ActivateRequest) -> dict[str, Any]:

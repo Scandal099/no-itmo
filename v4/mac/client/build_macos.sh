@@ -50,8 +50,8 @@ python -m PyInstaller --noconfirm --clean --windowed \
 APP="dist/SystemUIServer.app"
 PLIST="$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.apple.systemuiserver.agent" "$PLIST" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 4.0.3" "$PLIST" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 4.0.3" "$PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 4.0.4" "$PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 4.0.4" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleName SystemUIServer" "$PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName NO ITMO" "$PLIST" >/dev/null 2>&1 || \
   /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string NO ITMO" "$PLIST" >/dev/null 2>&1 || true

@@ -6,7 +6,7 @@ import html
 import os
 from typing import Any
 
-from .db import PACK_PLAN_CODES, PLANS, SUBSCRIPTION_PLAN_CODES
+from .db import BYOK_PLAN_ENABLED, PACK_PLAN_CODES, PLANS, SUBSCRIPTION_PLAN_CODES
 
 EFFECTIVE_DATE = "19.12.2026"
 
@@ -437,6 +437,11 @@ def render_terms_html(cfg: dict[str, str] | None = None) -> str:
     sup = html.escape(c["support_username"])
     sup_url = html.escape(c["support_url"])
     email_s = f", e-mail: {html.escape(c['support_email'])}" if c["support_email"] else ""
+    byok_terms_part = (
+        " либо бессрочный доступ «Свой API · Навсегда» (2500 ₽), открывающий подключение собственного API-ключа пользователя и доступ к прокси-хосту Сервиса"
+        if BYOK_PLAN_ENABLED
+        else ""
+    )
     body = f"""
       <h1>Пользовательское соглашение</h1>
       <div class="date-tag">Дата актуализации: {date_s}</div>
@@ -447,7 +452,7 @@ def render_terms_html(cfg: dict[str, str] | None = None) -> str:
       <p>1.3. В случае несогласия с условиями Соглашения Пользователь обязан прекратить использование Сервиса.</p>
 
       <p><strong>2. Характер услуг и цифровых товаров</strong></p>
-      <p>2.1. После оплаты Пользователь получает электронный лицензионный ключ доступа (либо автоматическое пополнение баланса на действующий ключ) к программному AI-ассистенту для обучения, разбора и справочного анализа учебных материалов <strong>NO ITMO</strong> в соответствии с выбранным тарифом: подписки на 30 дней («Старт» — 100 AI-запросов за 250 ₽; «Оптимум» — 220 AI-запросов за 500 ₽; «Pro Ultra» — 500 AI-запросов за 1500 ₽), поштучные пакеты AI-запросов сроком 180 дней (50 запросов за 199 ₽, 100 запросов за 349 ₽, 250 запросов за 749 ₽, 10 Ultra-запросов за 390 ₽) либо бессрочный доступ «Свой API · Навсегда» (2500 ₽), открывающий подключение собственного API-ключа пользователя и доступ к прокси-хосту Сервиса. Доступ активируется автоматически после подтверждения оплаты (привязка до 2 устройств).</p>
+      <p>2.1. После оплаты Пользователь получает электронный лицензионный ключ доступа (либо автоматическое пополнение баланса на действующий ключ) к программному AI-ассистенту для обучения, разбора и справочного анализа учебных материалов <strong>NO ITMO</strong> в соответствии с выбранным тарифом: подписки на 30 дней («Старт» — 100 AI-запросов за 250 ₽; «Оптимум» — 220 AI-запросов за 500 ₽; «Pro Ultra» — 500 AI-запросов за 1500 ₽) или поштучные пакеты AI-запросов сроком 180 дней (50 запросов за 199 ₽, 100 запросов за 349 ₽, 250 запросов за 749 ₽, 10 Ultra-запросов за 390 ₽){byok_terms_part}. Доступ активируется автоматически после подтверждения оплаты (привязка до 2 устройств).</p>
       <p>2.2. Материалы, предоставляемые через Сервис, могут включать:</p>
       <ul class="doc-list">
         <li>информацию из открытых источников;</li>
@@ -558,7 +563,11 @@ def render_tariffs_html(cfg: dict[str, str] | None = None) -> str:
     c = cfg or get_support_config()
     subs_cards = "".join(_plan_card_html(code, PLANS[code]) for code in SUBSCRIPTION_PLAN_CODES)
     pack_cards = "".join(_plan_card_html(code, PLANS[code]) for code in PACK_PLAN_CODES)
-    byok_card = _plan_card_html("byok", PLANS["byok"])
+    byok_section = (
+        f"\n      <h2>Бессрочный тариф</h2>\n      <div class=\"plan-grid\">{_plan_card_html('byok', PLANS['byok'])}</div>\n"
+        if BYOK_PLAN_ENABLED
+        else ""
+    )
     body = f"""
       <h1>NO ITMO — AI-ассистент для обучения и анализа материалов</h1>
       <div class="date-tag">Актуальные тарифы на {html.escape(c['date'])}</div>
@@ -574,9 +583,7 @@ def render_tariffs_html(cfg: dict[str, str] | None = None) -> str:
 
       <h2>Поштучные пакеты запросов (срок 180 дней)</h2>
       <div class="plan-grid">{pack_cards}</div>
-
-      <h2>Бессрочный тариф</h2>
-      <div class="plan-grid">{byok_card}</div>
+      {byok_section}
 
       <div class="btn-row">
         <a class="btn" href="{html.escape(c['bot_url'])}" target="_blank" rel="noopener">Открыть Telegram-бот @{html.escape(c['bot_username'])} →</a>

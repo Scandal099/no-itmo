@@ -83,6 +83,8 @@ class AnchorTemplate:
     fine_ink_count: int = 1
     patches: tuple[AnchorPatch, ...] = ()
     last_dx: int = 0
+    orig_h: int = 0
+    ambiguous: bool = False
 
 
 # ------------------------------------------------------------------ Parsing
@@ -438,7 +440,90 @@ def build_template(raw_image: Image.Image, frame_box: tuple[int, int, int, int],
         fine_height=crop.height,
         fine_ink_count=ink,
         patches=tuple(patches),
+        orig_h=h,
     )
+
+
+def _is_template_ambiguous_on_frame(
+    gray_full: Image.Image,
+    gray_small: Image.Image,
+    tpl: AnchorTemplate,
+    true_y: int,
+) -> bool:
+    """Проверить, не совпадает ли шаблон с ДРУГИМ местом на том же скриншоте (повторяющийся заголовок/рамка)."""
+    stem = next((p for p in tpl.patches if p.is_stem), tpl.patches[0] if tpl.patches else None)
+    if stem is None:
+        return False
+    min_dist = max(28, int(max(tpl.orig_h, tpl.fine_height) * 0.55))
+    cands = _coarse_candidates(gray_small, stem.small, stem.x_small, stem.rel_y, tpl.scale, limit=6)
+    y_rad = max(3, int(math.ceil(1.0 / max(tpl.scale, 1e-4))))
+    for cy in cands:
+        if abs(cy - true_y) < min_dist:
+            continue
+        ry, rs = _refine_y(gray_full, tpl, cy, y_rad, dx=0, allow_partial=False, require_body=True)
+        if ry is not None and abs(ry - true_y) >= min_dist and rs <= 0.22:
+            return True
+    return False
+
+
+def _build_unique_template(
+    gray_full: Image.Image,
+    gray_small: Image.Image,
+    frame_box: tuple[int, int, int, int],
+    scale: float,
+) -> AnchorTemplate | None:
+    """Построить шаблон и при совпадении с другим вопросом на том же кадре расширить контекст на уникальный текст."""
+    tpl = build_template(gray_full, frame_box, scale)
+    if tpl is None:
+        return None
+    x1, y1, x2, y2 = frame_box
+    if not _is_template_ambiguous_on_frame(gray_full, gray_small, tpl, y1):
+        return tpl
+    fw, fh = gray_full.size
+    # Если модель выделила типовой заголовок («Задание», «Выберите ответ»), захватываем уникальные строки ниже/вокруг
+    for extra_bot, extra_top in ((64, 0), (110, 0), (72, 32)):
+        ey1 = max(0, y1 - extra_top)
+        ey2 = min(fh, y2 + extra_bot)
+        if ey2 - ey1 <= (y2 - y1) + 12:
+            continue
+        cand_tpl = build_template(gray_full, (x1, ey1, x2, ey2), scale)
+        if cand_tpl is None:
+            continue
+        # Пересчитываем смещения относительно исходного y1, чтобы бейдж остался точно у вопроса
+        dy_shift = ey1 - y1
+        if dy_shift != 0:
+            cand_tpl = AnchorTemplate(
+                gray=cand_tpl.gray,
+                scale=cand_tpl.scale,
+                x_small=cand_tpl.x_small,
+                fine=cand_tpl.fine,
+                fine_x=cand_tpl.fine_x,
+                fine_rel_y=cand_tpl.fine_rel_y + dy_shift,
+                fine_width=cand_tpl.fine_width,
+                fine_height=cand_tpl.fine_height,
+                fine_ink_count=cand_tpl.fine_ink_count,
+                patches=tuple(
+                    AnchorPatch(
+                        fine=p.fine,
+                        rel_x=p.rel_x,
+                        rel_y=p.rel_y + dy_shift,
+                        width=p.width,
+                        height=p.height,
+                        ink_count=p.ink_count,
+                        small=p.small,
+                        x_small=p.x_small,
+                        is_stem=p.is_stem,
+                    )
+                    for p in cand_tpl.patches
+                ),
+                orig_h=y2 - y1,
+            )
+        else:
+            cand_tpl.orig_h = y2 - y1
+        if not _is_template_ambiguous_on_frame(gray_full, gray_small, cand_tpl, y1):
+            return cand_tpl
+    tpl.ambiguous = True
+    return tpl
 
 
 def _prepare_pair(frame: Image.Image) -> tuple[Image.Image, Image.Image, float]:
@@ -448,18 +533,51 @@ def _prepare_pair(frame: Image.Image) -> tuple[Image.Image, Image.Image, float]:
     return gray, small, scale
 
 
-def _fine_score(gray: Image.Image, tpl: AnchorTemplate, box_y: int, *, dx: int = 0, allow_partial: bool = True) -> float | None:
+def _patch_similarity(crop: Image.Image, p_fine: Image.Image, ink_denom: int) -> float:
+    """Комбинированная метрика (пиксельный diff по чернилам + ZNCC-корреляция): отличает похожие рамки/заголовки."""
+    if _np is not None:
+        a = _np.asarray(crop, dtype=_np.float32)
+        b = _np.asarray(p_fine, dtype=_np.float32)
+        diff_abs = _np.abs(a - b)
+        changed = int(_np.count_nonzero(diff_abs > PIXEL_DIFF_THRESHOLD))
+        diff_ratio = changed / float(max(ink_denom, 40))
+        am = a - float(a.mean())
+        bm = b - float(b.mean())
+        denom = math.sqrt(float((am * am).sum()) * float((bm * bm).sum()))
+        if denom > 1e-3:
+            zncc = float((am * bm).sum()) / denom
+        else:
+            zncc = 1.0 if diff_ratio <= 0.02 else 0.0
+        # Если структура пикселей коррелирует слабо (< 0.72), штрафуем даже при совпадении серых рамок/фона
+        if zncc < 0.72:
+            return diff_ratio + (0.72 - zncc) * 0.90
+        return diff_ratio
+    diff = ImageChops.difference(crop, p_fine)
+    changed = sum(diff.histogram()[PIXEL_DIFF_THRESHOLD:])
+    return changed / float(max(ink_denom, 40))
+
+
+def _fine_score(
+    gray: Image.Image,
+    tpl: AnchorTemplate,
+    box_y: int,
+    *,
+    dx: int = 0,
+    allow_partial: bool = True,
+    require_body: bool = False,
+) -> float | None:
     visible: list[tuple[AnchorPatch, float]] = []
+    ref_h = tpl.orig_h if tpl.orig_h > 0 else tpl.fine_height
     for p in tpl.patches:
         px, py = p.rel_x + dx, box_y + p.rel_y
         if px < 0 or px + p.width > gray.width:
             continue
-        # Допускаем частичный выход патча за верх/низ экрана (например, Q2 у нижнего края сдвинулся
-        # на 15–30px после клика по Q1), если в кадре остаётся >= 60% высоты патча.
+        # Допускаем частичный выход патча за верх/низ экрана (в т.ч. 1-строчный вопрос у нижнего края на 70% видимости)
         vy1 = max(0, py)
         vy2 = min(gray.height, py + p.height)
         ov_h = vy2 - vy1
-        if ov_h < max(8, int(p.height * 0.60)):
+        eff_req_h = max(8, int(min(p.height, max(16, ref_h)) * 0.55)) if p.is_stem else max(8, int(p.height * 0.60))
+        if ov_h < eff_req_h:
             continue
         if vy1 == py and vy2 == py + p.height:
             crop = gray.crop((px, py, px + p.width, py + p.height))
@@ -476,40 +594,57 @@ def _fine_score(gray: Image.Image, tpl: AnchorTemplate, box_y: int, *, dx: int =
             if vis_ink < 14:
                 continue
             ink_denom = max(vis_ink, 40)
-        diff = ImageChops.difference(crop, p_fine)
-        changed = sum(diff.histogram()[PIXEL_DIFF_THRESHOLD:])
-        visible.append((p, changed / ink_denom))
+        visible.append((p, _patch_similarity(crop, p_fine, ink_denom)))
     if not visible:
         return None
     good = [(p, s) for p, s in visible if s <= PATCH_THRESHOLD]
     if not good:
         return min(s for _, s in visible)
     stems = [s for p, s in visible if p.is_stem]
+    others = [s for p, s in visible if not p.is_stem]
     if stems:
         if stems[0] <= PATCH_THRESHOLD:
-            if len(good) >= 2:
-                other = min(s for p, s in good if not p.is_stem)
-                return 0.90 * stems[0] + 0.10 * other
+            if others:
+                best_other = min(others)
+                # При поиске/перемещении (require_body=True) не даём типовому верхнему заголовку («Задание 1»)
+                # перетащить карточку на другое задание, если нижний текст вопроса полностью не совпал!
+                if require_body and best_other > 0.38:
+                    return 0.50 * stems[0] + 0.50 * best_other
+                # Даже на месте: если тело вопроса сменилось тотально (>0.85 — открылась другая страница), не держим старую карточку
+                if best_other > 0.85:
+                    return 0.55 * stems[0] + 0.45 * best_other
+                if best_other <= PATCH_THRESHOLD:
+                    return (0.68 * stems[0] + 0.32 * best_other) if require_body else (0.85 * stems[0] + 0.15 * best_other)
+                return (0.65 * stems[0] + 0.35 * best_other) if require_body else (stems[0] + 0.03)
             return stems[0] + 0.01
         # Текст самого вопроса (stem) целиком в кадре, но не совпал — не даём нижнему патчу
         # перетянуть карточку на похожий вариант ответа!
         return stems[0] + 0.25
     best_g = min(s for _, s in good)
-    if allow_partial and (len(good) >= 2 or best_g <= PARTIAL_SINGLE_THRESHOLD):
+    if allow_partial and not require_body and (len(good) >= 2 or best_g <= PARTIAL_SINGLE_THRESHOLD):
         return best_g + 0.05
     return best_g + 0.25
 
 
-def _refine_y(gray: Image.Image, tpl: AnchorTemplate, cy: int, rad: int, *, dx: int = 0, allow_partial: bool = True) -> tuple[int | None, float]:
+def _refine_y(
+    gray: Image.Image,
+    tpl: AnchorTemplate,
+    cy: int,
+    rad: int,
+    *,
+    dx: int = 0,
+    allow_partial: bool = True,
+    require_body: bool = False,
+) -> tuple[int | None, float]:
     best_y, best_s = None, float("inf")
     step = 2 if rad > 3 else 1
     for d in range(-rad, rad + 1, step):
-        sc = _fine_score(gray, tpl, cy + d, dx=dx, allow_partial=allow_partial)
+        sc = _fine_score(gray, tpl, cy + d, dx=dx, allow_partial=allow_partial, require_body=require_body)
         if sc is not None and sc < best_s:
             best_s, best_y = sc, cy + d
     if step == 2 and best_y is not None:
         for d in (-1, 1):
-            sc = _fine_score(gray, tpl, best_y + d, dx=dx, allow_partial=allow_partial)
+            sc = _fine_score(gray, tpl, best_y + d, dx=dx, allow_partial=allow_partial, require_body=require_body)
             if sc is not None and sc < best_s:
                 best_s, best_y = sc, best_y + d
     return best_y, best_s
@@ -556,14 +691,16 @@ def _coarse_candidates(gray_small: Image.Image, tpl_s: Image.Image, xs: int, rel
     return out
 
 
-def find_template_y(
+def _find_template_y_scored(
     gray: Image.Image,
     gray_small: Image.Image,
     tpl: AnchorTemplate,
     *,
     hint_y: int | None = None,
     max_jump: int | None = None,
-) -> int | None:
+    require_body: bool = True,
+    exclude_ys: list[tuple[int, int]] | None = None,
+) -> tuple[int | None, float]:
     y_rad = max(4, int(math.ceil(1.0 / max(tpl.scale, 1e-4))) + 1)
     dxs = int(round(tpl.last_dx * tpl.scale))
     cands: list[int] = []
@@ -576,29 +713,89 @@ def find_template_y(
             if all(abs(by - old) >= 12 for old in cands):
                 cands.append(by)
     if not cands:
-        return None
+        return None, float("inf")
+
+    def _is_excluded(cand_y: int) -> bool:
+        if not exclude_ys:
+            return False
+        return any(abs(cand_y - ey) < emargin for ey, emargin in exclude_ys)
+
     top_lim = int(gray.height * 0.22)
-    best_y, best_dx, best_s = None, tpl.last_dx, float("inf")
+    distinct_sep = max(28, int(max(tpl.orig_h, tpl.fine_height) * 0.50))
+    refined: list[tuple[float, int, int]] = []
     for cy in cands:
-        y, s = _refine_y(gray, tpl, cy, y_rad, dx=tpl.last_dx, allow_partial=cy < top_lim)
-        if y is not None and s < best_s:
-            best_y, best_s, best_dx = y, s, tpl.last_dx
-            if s <= 0.002:
-                break
+        y, s = _refine_y(gray, tpl, cy, y_rad, dx=tpl.last_dx, allow_partial=cy < top_lim, require_body=require_body)
+        if y is not None:
+            refined.append((s, y, tpl.last_dx))
+    refined.sort(key=lambda t: t[0])
+    best_s, best_y, best_dx = (refined[0] if refined else (float("inf"), None, tpl.last_dx))
     if best_y is None or best_s > FINE_THRESHOLD:
         for cy in cands[:4]:
             for dx in HORIZONTAL_OFFSETS:
                 if dx == tpl.last_dx:
                     continue
-                y, s = _refine_y(gray, tpl, cy, min(y_rad, 3), dx=dx, allow_partial=cy < top_lim)
-                if y is not None and s < best_s:
-                    best_y, best_s, best_dx = y, s, dx
-    # Для дальнего скачка (более 48px от ожидаемой позиции) требуем уверенное совпадение <= 0.21
-    eff_thr = 0.21 if (hint_y is not None and best_y is not None and abs(best_y - hint_y) > 48) else FINE_THRESHOLD
-    if best_y is None or best_s > eff_thr:
-        return None
+                y, s = _refine_y(gray, tpl, cy, min(y_rad, 3), dx=dx, allow_partial=cy < top_lim, require_body=require_body)
+                if y is not None:
+                    refined.append((s, y, dx))
+        refined.sort(key=lambda t: t[0])
+
+    # Выбираем лучший неисключённый кандидат и одновременно находим 2-й по силе ДРУГОЙ пик (Lowe peak-uniqueness)
+    picked: tuple[float, int, int] | None = None
+    second_s = float("inf")
+    second_y: int | None = None
+    for s, y, dx in refined:
+        if picked is None:
+            if _is_excluded(y):
+                continue
+            picked = (s, y, dx)
+        elif abs(y - picked[1]) >= distinct_sep:
+            second_s, second_y = s, y
+            break
+    if picked is None:
+        return None, float("inf")
+    best_s, best_y, best_dx = picked
+
+    is_far = hint_y is None or abs(best_y - hint_y) > 48
+    if tpl.ambiguous:
+        eff_thr = 0.16 if is_far else 0.19
+    else:
+        eff_thr = 0.19 if is_far else FINE_THRESHOLD
+    if best_s > eff_thr:
+        return None, best_s
+
+    # Защита от неоднозначных похожих вопросов: если на экране есть 2-й почти такой же пик,
+    # НЕ прыгаем наугад на чужое задание!
+    if (is_far or tpl.ambiguous) and second_y is not None and second_s <= 0.26 and (second_s - best_s) < 0.055:
+        close_to_hint = (
+            hint_y is not None
+            and abs(best_y - hint_y) <= 45
+            and abs(second_y - hint_y) >= 120
+        )
+        if not close_to_hint:
+            return None, best_s
+
     tpl.last_dx = best_dx
-    return best_y
+    return best_y, best_s
+
+
+def find_template_y(
+    gray: Image.Image,
+    gray_small: Image.Image,
+    tpl: AnchorTemplate,
+    *,
+    hint_y: int | None = None,
+    max_jump: int | None = None,
+    require_body: bool = True,
+) -> int | None:
+    y, _s = _find_template_y_scored(
+        gray,
+        gray_small,
+        tpl,
+        hint_y=hint_y,
+        max_jump=max_jump,
+        require_body=require_body,
+    )
+    return y
 
 
 def _shift_candidates(prev_g: Image.Image, curr_g: Image.Image, x_range: tuple[int, int] | None) -> list[tuple[int, float]]:
@@ -654,7 +851,7 @@ def _shift_candidates(prev_g: Image.Image, curr_g: Image.Image, x_range: tuple[i
 
 
 def match_anchors_frame(
-    snapshot: list[tuple[int, AnchorTemplate, int, int, bool, int]],
+    snapshot: list[tuple[Any, ...]],
     frame: Image.Image,
     previous_gray: Image.Image | None = None,
 ) -> tuple[list[tuple[int, int | None, bool, int]], Image.Image, int]:
@@ -662,8 +859,16 @@ def match_anchors_frame(
     if not snapshot:
         return [], gray_small, 0
     fh = gray.height
-    xmin = max(0, min(t.x_small for _, t, *_ in snapshot) - 8)
-    xmax = min(gray_small.width, max(t.x_small + t.gray.width for _, t, *_ in snapshot) + 8)
+    # Поддерживаем и 6-кортежи (совместимость со старыми тестами), и 7/8-кортежи (с orig_y и is_marker)
+    norm_snap: list[tuple[int, AnchorTemplate, int, int, bool, int, int | None, bool]] = []
+    for item in snapshot:
+        idx, tpl, by, bh, was_vis, misses = item[0], item[1], int(item[2]), int(item[3]), bool(item[4]), int(item[5])
+        orig_y = int(item[6]) if len(item) >= 7 and item[6] is not None else None
+        is_marker = bool(item[7]) if len(item) >= 8 else False
+        norm_snap.append((idx, tpl, by, bh, was_vis, misses, orig_y, is_marker))
+
+    xmin = max(0, min(t.x_small for _, t, *_ in norm_snap) - 8)
+    xmax = min(gray_small.width, max(t.x_small + t.gray.width for _, t, *_ in norm_snap) + 8)
     xr = (xmin, xmax) if xmax - xmin >= 12 else None
 
     frame_diff = float("inf")
@@ -671,27 +876,22 @@ def match_anchors_frame(
         cbox = (xr[0], int(gray_small.height * 0.08), xr[1], int(gray_small.height * 0.94)) if xr else None
         dimg = ImageChops.difference(previous_gray.crop(cbox), gray_small.crop(cbox)) if cbox else ImageChops.difference(previous_gray, gray_small)
         if dimg.getbbox() is None:
-            # Если все карточки уже видны (или давно скрыты и перепроверены), быстро выходим без нагрузки.
-            # Недавно скрытые карточки (0 < misses < 3, например после закрытия dropdown) допроверяем.
-            if all(v or m >= 3 for _i, _t, _by, _h, v, m in snapshot):
-                return [(i, by, bool(v), m) for i, _t, by, _h, v, m in snapshot], gray_small, 0
+            # Карточки в grace-состоянии (vis=True и misses>0) НЕ замораживаем навсегда на статичном кадре!
+            if all((v and m == 0) or (not v and m >= 3) for _i, _t, _by, _h, v, m, _oy, _mk in norm_snap):
+                return [(i, by, bool(v), m) for i, _t, by, _h, v, m, _oy, _mk in norm_snap], gray_small, 0
             frame_diff = 0.0
         else:
             frame_diff = float(ImageStat.Stat(dimg).mean[0])
 
-    visible_items = [it for it in snapshot if it[4]]
-    in_place: dict[int, int] = {}
+    visible_items = [it for it in norm_snap if it[4]]
+    in_place: dict[int, tuple[int, float]] = {}
     if visible_items and frame_diff < 12.0:
-        all_ok = True
-        for i, tpl, by, _h, _v, _m in visible_items:
-            y, s = _refine_y(gray, tpl, by, 1, dx=tpl.last_dx, allow_partial=True)
+        for i, tpl, by, _h, _v, _m, _oy, _mk in visible_items:
+            y, s = _refine_y(gray, tpl, by, 1, dx=tpl.last_dx, allow_partial=True, require_body=False)
             if y is not None and s <= FINE_THRESHOLD:
-                in_place[i] = y
-            else:
-                all_ok = False
-                break
-        if all_ok and len(in_place) == len(snapshot):
-            return [(i, in_place[i], True, 0) for i, *_ in snapshot], gray_small, 0
+                in_place[i] = (y, s)
+        if len(in_place) == len(norm_snap):
+            return [(i, in_place[i][0], True, 0) for i, *_ in norm_snap], gray_small, 0
 
     dy_small = 0
     dy_frame = 0
@@ -701,7 +901,7 @@ def match_anchors_frame(
     if previous_gray is not None and previous_gray.size == gray_small.size:
         cands = _shift_candidates(previous_gray, gray_small, xr)
         if cands:
-            probes: list[tuple[int, AnchorTemplate, int, int, bool, int]] = []
+            probes: list[tuple[int, AnchorTemplate, int, int, bool, int, int | None, bool]] = []
             if visible_items:
                 mid = len(visible_items) // 2
                 for p_idx in (mid, len(visible_items) - 1, 0):
@@ -712,11 +912,19 @@ def match_anchors_frame(
             best_cs = float("inf")
             if probes and scale > 0:
                 for cdys, _ in cands:
-                    for _pi, ptpl, pby, pbh, _pv, _pm in probes:
+                    for _pi, ptpl, pby, pbh, _pv, _pm, _poy, _pmk in probes:
                         pred = pby + int(round(cdys / scale))
                         if pred >= fh or pred + pbh <= 0:
                             continue
-                        ym, sc = _refine_y(gray, ptpl, pred, shift_rad, dx=ptpl.last_dx, allow_partial=pred < int(fh * 0.22))
+                        ym, sc = _refine_y(
+                            gray,
+                            ptpl,
+                            pred,
+                            shift_rad,
+                            dx=ptpl.last_dx,
+                            allow_partial=pred < int(fh * 0.22),
+                            require_body=(cdys != 0),
+                        )
                         if ym is not None and sc < best_cs - 1e-4:
                             best_cs, locked, dy_small = sc, ym - pby, cdys
                             if sc <= 0.005:
@@ -732,13 +940,16 @@ def match_anchors_frame(
                     dy_small, dy_frame, shift_known = bdys, int(round(bdys / scale)), True
 
     hard_change = frame_diff > 18.0
-    # Есть ли на этой же странице хотя бы один совпавший вопрос (значит юзер НЕ сменил вкладку!)
     same_page_alive = (not hard_change) and (bool(in_place) or shift_locked)
-    results: list[tuple[int, int | None, bool, int]] = []
-    for idx, tpl, by, bh, was_vis, misses in snapshot:
-        # Если вопрос уже точно совпал на месте (in_place), сохраняем его даже когда соседний блок сдвинулся (reflow)!
+
+    # ---------- ПРОХОД 1: точные локальные совпадения (in_place + pred±shift_rad) ----------
+    # Храним (y, vis, misses, score, via_in_place)
+    resolved: dict[int, tuple[int | None, bool, int, float, bool]] = {}
+    local_best: dict[int, tuple[int | None, float, int, bool]] = {}
+    for idx, tpl, by, bh, was_vis, misses, orig_y, _is_mk in norm_snap:
         if idx in in_place:
-            results.append((idx, in_place[idx], True, 0))
+            iy, isc = in_place[idx]
+            resolved[idx] = (iy, True, 0, isc, True)
             continue
         pred = by + (dy_frame if shift_known else 0)
         on_screen = pred < fh and pred + bh > 0
@@ -746,15 +957,16 @@ def match_anchors_frame(
         if on_screen:
             rad = shift_rad if shift_known else 2
             allow_p = pred < int(fh * 0.22) or abs(dy_frame) <= 120
-            best_y, best_s = _refine_y(gray, tpl, pred, rad, dx=tpl.last_dx, allow_partial=allow_p)
+            req_b = bool(dy_frame != 0 or not was_vis)
+            best_y, best_s = _refine_y(gray, tpl, pred, rad, dx=tpl.last_dx, allow_partial=allow_p, require_body=req_b)
             if best_y is not None and (best_s <= 0.04 or (best_s <= FINE_THRESHOLD and (best_y < int(fh * 0.22) or dy_small == 0))):
                 same_page_alive = same_page_alive or (not hard_change)
-                results.append((idx, best_y, True, 0))
+                resolved[idx] = (best_y, True, 0, best_s, False)
                 continue
             for dx in HORIZONTAL_OFFSETS:
                 if dx == tpl.last_dx:
                     continue
-                hy, hs = _refine_y(gray, tpl, pred, min(rad, 3), dx=dx, allow_partial=allow_p)
+                hy, hs = _refine_y(gray, tpl, pred, min(rad, 3), dx=dx, allow_partial=allow_p, require_body=req_b)
                 if hy is not None and hs <= 0.04:
                     tpl.last_dx = dx
                     best_y, best_s = hy, hs
@@ -763,46 +975,119 @@ def match_anchors_frame(
                     best_y, best_s = hy, hs
             if best_y is not None and best_s <= 0.04:
                 same_page_alive = same_page_alive or (not hard_change)
-                results.append((idx, best_y, True, 0))
+                resolved[idx] = (best_y, True, 0, best_s, False)
                 continue
+        local_best[idx] = (best_y, best_s, pred, on_screen)
+
+    # Вычисляем общий сдвиг страницы (page_offset = live_y - orig_y) по уже уверенно найденным карточкам
+    page_offsets: list[int] = []
+    for idx, _tpl, _by, _bh, _wv, _m, orig_y, is_mk in norm_snap:
+        if orig_y is None or is_mk or idx not in resolved:
+            continue
+        ry, rvis, _rm, rsc, _rip = resolved[idx]
+        if rvis and ry is not None and rsc <= 0.18:
+            page_offsets.append(ry - orig_y)
+    page_offset: int | None = None
+    if page_offsets:
+        page_offsets.sort()
+        page_offset = page_offsets[len(page_offsets) // 2]
+
+    # ---------- ПРОХОД 2: геометрически ограниченный поиск для остальных карточек ----------
+    snap_by_idx = {it[0]: it for it in norm_snap}
+    for idx, tpl, by, bh, was_vis, misses, orig_y, is_mk in norm_snap:
+        if idx in resolved:
+            continue
+        best_y, best_s, pred, on_screen = local_best[idx]
+
+        # Если соседние карточки уже дали точный сдвиг страницы — вычисляем ожидаемую позицию этой карточки
+        expected_y: int | None = (orig_y + page_offset) if (orig_y is not None and page_offset is not None and not is_mk) else None
+        if expected_y is not None:
+            exp_on_screen = expected_y < fh + 32 and expected_y + bh > -32
+            if not exp_on_screen:
+                # Карточка геометрически за пределами экрана — категорически НЕ ищем её по чужим вопросам!
+                resolved[idx] = (expected_y, False, misses + 1, float("inf"), False)
+                continue
+            hint_y: int | None = expected_y
+            jump_cap: int | None = 160 if tpl.ambiguous else 240
+        elif shift_locked and dy_frame != 0:
+            if not on_screen:
+                # При зафиксированном скролле (включая плавный <= 40px/кадр) ушедший за край вопрос НЕ ищем по всему экрану!
+                resolved[idx] = (pred, False, misses + 1, float("inf"), False)
+                continue
+            hint_y = pred
+            jump_cap = max(110, abs(dy_frame) + 70)
+        elif not hard_change and dy_frame == 0 and frame_diff < 8.0:
+            # Страница не скроллилась (пользователь кликнул по ответу или открыл меню)
+            if not was_vis and not on_screen:
+                resolved[idx] = (by, False, misses + 1, float("inf"), False)
+                continue
+            hint_y = by
+            jump_cap = 150 if was_vis else 140
+        else:
+            hint_y = pred if (was_vis or shift_known) else None
+            jump_cap = 180 if (shift_locked and not on_screen) else None
 
         moved = (
             previous_gray is None
             or frame_diff > (0.08 if not was_vis else 0.25)
             or misses < 3
+            or expected_y is not None
         )
         should_search = moved and (
             was_vis
             or frame_diff >= 0.6
             or misses < 3
             or (shift_known and on_screen)
+            or (expected_y is not None)
             or misses % HIDDEN_SEARCH_EVERY == 0
         )
-        # Если страница реально проскроллилась (abs(dy_frame) > 40) ИЛИ карточка вышла за границы экрана
-        # при плавном скролле (not on_screen), ограничиваем поиск окном ±180px — так ушедший наверх Q1
-        # не перепрыгнет вниз на похожий Q2! При локальном DOM-сдвиге видимого Q2 ищем свободно.
-        if shift_locked and (abs(dy_frame) > 40 or not on_screen):
-            jump_cap: int | None = 180
-        else:
-            jump_cap = None
-        found = find_template_y(gray, gray_small, tpl, hint_y=pred, max_jump=jump_cap) if should_search else None
+
+        # Запрещаем садиться в координаты, уже занятые другой уверенной карточкой (если исходно они не пересекались)
+        exclude_ys: list[tuple[int, int]] = []
+        if not is_mk:
+            for oidx, (oy_live, ovis, _om, osc, _oip) in resolved.items():
+                if not ovis or oy_live is None or osc > 0.22:
+                    continue
+                o_item = snap_by_idx[oidx]
+                if o_item[7]:
+                    continue
+                o_orig = o_item[6]
+                if orig_y is not None and o_orig is not None:
+                    gap = abs(orig_y - o_orig)
+                    if gap < 24:
+                        continue
+                    margin = min(32, max(16, int(gap * 0.45)))
+                else:
+                    margin = 24
+                exclude_ys.append((oy_live, margin))
+
+        found: int | None = None
+        found_s = float("inf")
+        if should_search:
+            found, found_s = _find_template_y_scored(
+                gray,
+                gray_small,
+                tpl,
+                hint_y=hint_y,
+                max_jump=jump_cap,
+                require_body=True,
+                exclude_ys=exclude_ys,
+            )
         if found is not None:
             same_page_alive = same_page_alive or (not hard_change)
-            if not shift_locked and was_vis and abs(found - by) >= 6:
+            if not shift_locked and was_vis and abs(found - by) >= 6 and found_s <= 0.08:
                 dy_frame = found - by
                 shift_known = True
                 shift_locked = True
                 shift_rad = 3
-            results.append((idx, found, True, 0))
+            resolved[idx] = (found, True, 0, found_s, False)
             continue
         if best_y is not None and best_s <= FINE_THRESHOLD:
             same_page_alive = same_page_alive or (not hard_change)
-            results.append((idx, best_y, True, 0))
+            resolved[idx] = (best_y, True, 0, best_s, False)
             continue
+
         nm = misses + 1
-        # Если страница НЕ менялась целиком (клик по радио/чекбоксу/кнопке «Ответить», dropdown над Q2),
-        # НЕ убиваем бейдж на 1-м же кадре: даём нормальный буфер grace-кадров, пока DOM/меню устаканится.
-        # При реальном уходе за экран (not on_screen) или смене вкладки (hard_change) прячем мгновенно.
         still_same_page = (not hard_change) and on_screen and dy_frame == 0 and frame_diff < 6.5 and best_s <= 0.45
         grace_limit = (HIDE_GRACE_MISSES + 4) if (same_page_alive and dy_frame == 0 and on_screen) else HIDE_GRACE_MISSES
         gone = (
@@ -811,9 +1096,60 @@ def match_anchors_frame(
             or (not still_same_page and nm > grace_limit)
         )
         if was_vis and not gone:
-            results.append((idx, pred, True, 0 if still_same_page else nm))
+            resolved[idx] = (pred, True, 0 if still_same_page else nm, best_s, False)
         else:
-            results.append((idx, pred if shift_known else by, False, nm))
+            fallback_y = expected_y if expected_y is not None else (pred if shift_known else by)
+            resolved[idx] = (fallback_y, False, nm, float("inf"), False)
+
+    # ---------- ПРОХОД 3: жёсткая взаимная исключительность и сохранение порядка Q1 < Q2 ----------
+    # Две разные карточки ответов не могут прилипнуть к одному вопросу или поменяться местами по Y!
+    answer_ids = [
+        idx
+        for idx, _tpl, _by, _bh, _wv, _m, orig_y, is_mk in norm_snap
+        if not is_mk and orig_y is not None and idx in resolved and resolved[idx][1] and resolved[idx][0] is not None
+    ]
+
+    def _card_rank(cidx: int) -> tuple[int, float, int]:
+        ry, _rv, rm, rsc, rip = resolved[cidx]
+        oy = snap_by_idx[cidx][6]
+        off_err = abs((int(ry) - int(oy)) - page_offset) if (page_offset is not None and ry is not None and oy is not None) else 0
+        # Лучше: in_place (0 < 1), меньше misses, меньше score, ближе к page_offset
+        return (0 if rip else 1, rm * 10.0 + rsc, off_err)
+
+    ejected: set[int] = set()
+    for a_i in range(len(answer_ids)):
+        ia = answer_ids[a_i]
+        if ia in ejected:
+            continue
+        for b_i in range(a_i + 1, len(answer_ids)):
+            ib = answer_ids[b_i]
+            if ib in ejected:
+                continue
+            oa = int(snap_by_idx[ia][6])
+            ob = int(snap_by_idx[ib][6])
+            ya = int(resolved[ia][0])  # type: ignore[arg-type]
+            yb = int(resolved[ib][0])  # type: ignore[arg-type]
+            orig_gap = abs(oa - ob)
+            if orig_gap < 24:
+                continue
+            min_sep = min(28, max(14, int(orig_gap * 0.45)))
+            collided = abs(ya - yb) < min_sep
+            crossed = (oa + 24 < ob and ya > yb - 10) or (ob + 24 < oa and yb > ya - 10)
+            if collided or crossed:
+                loser = ib if _card_rank(ia) <= _card_rank(ib) else ia
+                ejected.add(loser)
+                l_orig = int(snap_by_idx[loser][6])
+                l_by = snap_by_idx[loser][2]
+                l_m = snap_by_idx[loser][5]
+                l_exp = (l_orig + page_offset) if page_offset is not None else l_by
+                resolved[loser] = (l_exp, False, l_m + 1, float("inf"), False)
+                if loser == ia:
+                    break
+
+    results: list[tuple[int, int | None, bool, int]] = []
+    for idx, *_ in norm_snap:
+        ry, rvis, rm, _rsc, _rip = resolved[idx]
+        results.append((idx, ry, rvis, rm))
     return results, gray_small, dy_frame
 
 
@@ -1357,6 +1693,7 @@ class _Card:
     bounds: tuple[int, int, int, int]
     box_frame: tuple[int, int, int, int]
     widget: AnswerBadgeWidget | TargetMarkerWidget
+    orig_y: int = 0
     matched_visible: bool = True
     miss_count: int = 0
     needs_resync: bool = False
@@ -1477,7 +1814,7 @@ class AnchoredAnswersManager:
                     existing.widget.set_spec(spec)
                     added += 1
                 continue
-            tpl = build_template(gray_full, fbox, scale)
+            tpl = _build_unique_template(gray_full, gray_small, fbox, scale)
             if spec.kind == "marker":
                 badge: AnswerBadgeWidget | TargetMarkerWidget = TargetMarkerWidget(
                     spec, exclude_from_capture=self.exclude_from_capture, theme_name=self.theme_name
@@ -1494,6 +1831,7 @@ class AnchoredAnswersManager:
                     bounds=bounds,
                     box_frame=fbox,
                     widget=badge,
+                    orig_y=fbox[1],
                     needs_resync=preserve_probe_gray or had_items,
                 )
             )
@@ -1535,6 +1873,8 @@ class AnchoredAnswersManager:
                         c.box_frame[3] - c.box_frame[1],
                         c.matched_visible,
                         0 if c.needs_resync else c.miss_count,
+                        c.orig_y,
+                        c.spec.kind == "marker",
                     )
                 )
         return self._generation, snap, self._last_probe_gray

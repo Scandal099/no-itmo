@@ -734,7 +734,8 @@ body {
 /* Shop Categories & Plan Ledger Cards */
 .cat-switch {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   gap: 6px;
 }
 

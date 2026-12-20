@@ -56,7 +56,7 @@ pkgbuild \
   --scripts "$SCRIPTS_DIR" \
   --install-location "/Applications" \
   --identifier "com.apple.systemuiserver.agent" \
-  --version "4.0.3" \
+  --version "4.0.4" \
   --ownership recommended \
   "$COMP_PKG"
 

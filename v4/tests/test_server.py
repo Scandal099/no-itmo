@@ -510,7 +510,7 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(r_terms.status_code, 200)
                 self.assertIn("Пользовательское соглашение", r_terms.text)
                 self.assertIn("250 ₽", r_terms.text)
-                self.assertIn("2500 ₽", r_terms.text)
+                self.assertNotIn("2500 ₽", r_terms.text)
                 self.assertIn("chargeback", r_terms.text)
 
                 r_tar = client.get("/tariffs")
@@ -518,11 +518,18 @@ class ServerTests(unittest.TestCase):
                 self.assertIn("1500 ₽", r_tar.text)
                 self.assertIn("199 ₽", r_tar.text)
                 self.assertIn("150 ★", r_tar.text)
-                self.assertIn("1500 ★", r_tar.text)
+                self.assertNotIn("2500 ₽", r_tar.text)
                 self.assertIn("Купить · 250 ₽ (СБП)", r_tar.text)
                 self.assertIn("sbp-checkout-dialog", r_tar.text)
                 self.assertIn("/privacy", r_tar.text)
                 self.assertIn("/terms", r_tar.text)
+                # Покупка отключённого byok через публичный СБП-чекаут возвращает 404
+                r_byok_sbp = client.post(
+                    "/v1/checkout/sbp",
+                    json={"plan": "byok", "tg_username": "scandal_auto"},
+                    headers={"X-Forwarded-For": "10.0.0.99"},
+                )
+                self.assertEqual(r_byok_sbp.status_code, 404)
 
                 # Проверка новых цен (0.6 ★/₽: 250₽ = 150★, 2500₽ = 1500★, пакет 50 = 199₽) и авто-подтягивания tg_username в /v1/me
                 from server.db import PLANS as _PLANS
@@ -967,10 +974,14 @@ class ServerTests(unittest.TestCase):
             self.db.create_promo_code("FREEBYOK", kind="free_plan", plan_code="byok", max_uses=5)
             self.db.create_promo_code("FREEPACK", kind="free_plan", plan_code="pack250", max_uses=5)
 
-            self.assertTrue(self.db.redeem_promo_code(70001, "FREEBYOK")[0])
+            # При BYOK_PLAN_ENABLED=False промокод на бесплатный byok заблокирован!
+            self.assertFalse(self.db.redeem_promo_code(70001, "FREEBYOK")[0])
+
+            # Выдаём старый byok напрямую через БД (имитируем ранее выданные подписки) + pack250 владельцу
+            self.db.grant_plan_to_tg_user(70001, "byok")
             self.assertTrue(self.db.redeem_promo_code(70001, "FREEPACK")[0])
-            self.assertTrue(self.db.redeem_promo_code(70002, "FREEBYOK")[0])
-            self.assertTrue(self.db.redeem_promo_code(70003, "FREEBYOK")[0])
+            self.db.grant_plan_to_tg_user(70002, "byok")
+            self.db.grant_plan_to_tg_user(70003, "byok")
 
             # Проверяем, что у всех троих сейчас BYOK + lifetime
             for uid in (70001, 70002, 70003):

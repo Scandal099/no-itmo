@@ -11,7 +11,7 @@ from typing import Any
 
 APP_BRAND = "NO ITMO"
 STEALTH_TITLE = "RuntimeBroker"
-APP_VERSION = "4.0.3"
+APP_VERSION = "4.0.4"
 IS_MACOS = sys.platform == "darwin"
 
 from .winapi import hide_file  # noqa: E402

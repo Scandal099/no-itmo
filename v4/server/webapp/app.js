@@ -607,10 +607,25 @@
     if (hostOr) hostOr.textContent = hosts.openrouter || ((d.api_url || "") + "/byok/openrouter/v1");
 
     const hasByok = !!(lic && lic.allow_byok && lic.status === "active" && !lic.expired);
+    const byokEnabled = !!(d.byok_plan_enabled && d.plans && d.plans.byok);
+    const byokCatBtn = document.querySelector('.cat-btn[data-cat="byok"]');
+    if (byokCatBtn) {
+      byokCatBtn.hidden = !byokEnabled;
+      if (!byokEnabled && state.activeCat === "byok") {
+        state.activeCat = "sub";
+        document.querySelectorAll(".cat-btn").forEach((b) => {
+          const act = b.dataset.cat === "sub";
+          b.classList.toggle("is-active", act);
+          b.setAttribute("aria-selected", act ? "true" : "false");
+        });
+      }
+    }
+    const byokSection = document.getElementById("byok-host-section");
+    if (byokSection) byokSection.hidden = !(hasByok || byokEnabled);
     const hostUnlocked = document.getElementById("byok-host-unlocked");
     if (hostUnlocked) hostUnlocked.hidden = !hasByok;
     document.getElementById("byok-guide-unlocked").hidden = !hasByok;
-    document.getElementById("byok-guide-locked").hidden = hasByok;
+    document.getElementById("byok-guide-locked").hidden = hasByok || !byokEnabled;
     const byokPlan = d.plans && d.plans.byok;
     if (byokPlan) {
       const bp = Number(byokPlan.price_rub || 2500);

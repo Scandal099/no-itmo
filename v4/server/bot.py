@@ -29,6 +29,7 @@ from aiogram.types import (
 
 from .admin_bot import _extract_forwarded_channel, notify_admin_text, notify_admin_ticket
 from .db import (
+    BYOK_PLAN_ENABLED,
     PACK_PLAN_CODES,
     PLANS,
     REFERRAL_INVITEE_DISCOUNT_PCT,
@@ -37,6 +38,7 @@ from .db import (
     Database,
     apply_discount_to_plan,
     is_member_status_subscribed,
+    is_plan_purchasable,
     resolve_download_links,
     resolve_required_channel,
 )
@@ -410,10 +412,11 @@ async def run_bot(
         )
 
     def _welcome_html() -> str:
+        byok_part = " и <b>«Свой API навсегда»</b> с гайдом бесплатного Gemini" if BYOK_PLAN_ENABLED else " (50 / 100 / 250 / 10 Ultra)"
         return (
             "<b>NO ITMO</b> — 1-bit AI-ассистент по экрану с карточками ответов возле заданий и сверкой по ГОСТам.\n\n"
             "• Работает в РФ напрямую, без VPN\n"
-            "• Подписки <b>100 / 220 / 500</b> решений, пакеты по штукам и <b>«Свой API навсегда»</b> с гайдом бесплатного Gemini\n"
+            f"• Подписки <b>100 / 220 / 500</b> решений и пакеты по штукам{byok_part}\n"
             "• Откройте <b>NO ITMO App</b> ниже — красивый личный кабинет, ключ в 1 клик и мгновенная оплата\n\n"
             "<i>maked by scandal099 · plategatest</i>"
         )
@@ -949,7 +952,8 @@ async def run_bot(
     async def cmd_tariffs(msg: Message) -> None:
         uid = _remember_user(msg.from_user)
         lines = ["💰 <b>Актуальные тарифы и цены NO ITMO:</b>\n"]
-        for code in (*SUBSCRIPTION_PLAN_CODES, *PACK_PLAN_CODES, "byok"):
+        tariff_codes = (*SUBSCRIPTION_PLAN_CODES, *PACK_PLAN_CODES, "byok") if BYOK_PLAN_ENABLED else (*SUBSCRIPTION_PLAN_CODES, *PACK_PLAN_CODES)
+        for code in tariff_codes:
             p = PLANS[code]
             lines.append(f"• <b>{p['title']}</b> — <b>{p['price_rub']} ₽</b> (${p['price_usdt']:g} / {p['price_stars']}⭐)")
         kb = InlineKeyboardMarkup(
@@ -1081,7 +1085,8 @@ async def run_bot(
             rows.append([InlineKeyboardButton(text="🎁 Бесплатный тест (12 решений)", callback_data="trial")])
         rows.append([InlineKeyboardButton(text="📅 Подписки на 30 дней · 250 / 500 / 1500 ₽", callback_data="cat:subs")])
         rows.append([InlineKeyboardButton(text="📦 Пакеты по штукам · 199 / 349 / 749 / 390 ₽", callback_data="cat:packs")])
-        rows.append([InlineKeyboardButton(text="🔓 Свой API навсегда — 2500 ₽ (+ РФ-хост)", callback_data="plan:byok")])
+        if BYOK_PLAN_ENABLED:
+            rows.append([InlineKeyboardButton(text="🔓 Свой API навсегда — 2500 ₽ (+ РФ-хост)", callback_data="plan:byok")])
         rows.append(
             [
                 InlineKeyboardButton(text="🎟 Промокод", callback_data="promo:enter"),
@@ -1089,12 +1094,13 @@ async def run_bot(
             ]
         )
         rows.append([InlineKeyboardButton(text="← Главное меню", callback_data="back_main")])
+        byok_shop_line = "• <b>Свой API навсегда:</b> 2500 ₽ (+ РФ-хост без VPN + гайд 0 ₽ Gemini)\n" if BYOK_PLAN_ENABLED else ""
         await _edit_or_clean(
             cb,
             "🛒 <b>Шоп NO ITMO</b>\n\n"
             "• <b>Подписки на 30 дней:</b> 100 / 220 / 500 решений (250 / 500 / 1500 ₽)\n"
             "• <b>Пакеты по штукам:</b> 50 / 100 / 250 / 10 Ultra (199 / 349 / 749 / 390 ₽)\n"
-            "• <b>Свой API навсегда:</b> 2500 ₽ (+ РФ-хост без VPN + гайд 0 ₽ Gemini)\n"
+            f"{byok_shop_line}"
             f"{disc_banner}\n"
             "Выберите категорию или введите промокод:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -1110,7 +1116,7 @@ async def run_bot(
         kb_rows = []
         if has_byok:
             kb_rows.append([InlineKeyboardButton(text="🌐 РФ-хост API и гайд без VPN", callback_data="byok_guide")])
-        else:
+        elif BYOK_PLAN_ENABLED:
             kb_rows.append([InlineKeyboardButton(text="🌐 РФ-хост API (открыть в Шопе · 2500 ₽)", callback_data="plan:byok")])
         if lic:
             kb_rows.append(
@@ -1157,7 +1163,7 @@ async def run_bot(
     async def cb_byok_guide(cb: CallbackQuery) -> None:
         uid = cb.from_user.id
         if not _user_has_byok(uid):
-            await cb.answer("Гайд и РФ-хост открываются после покупки тарифа «Свой API навсегда» (2500 ₽).", show_alert=True)
+            await cb.answer("Режим «Свой API» временно отключён.", show_alert=True)
             return
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -1298,8 +1304,8 @@ async def run_bot(
         uid = _remember_user(cb.from_user)
         code = cb.data.split(":", 1)[1] if cb.data else "starter"
         p = PLANS.get(code)
-        if not p:
-            await cb.answer("Тариф не найден.", show_alert=True)
+        if not p or not is_plan_purchasable(code):
+            await cb.answer("Этот тариф временно отключён.", show_alert=True)
             return
         pctx = db.get_user_pricing_context(uid)
         eff = _apply_ctx_pricing(code, pctx)
@@ -1337,6 +1343,9 @@ async def run_bot(
     async def cb_pay_ref_bonus(cb: CallbackQuery) -> None:
         uid = _remember_user(cb.from_user)
         code = cb.data.split(":", 1)[1] if cb.data else "starter"
+        if not is_plan_purchasable(code):
+            await cb.answer("Этот тариф временно отключён.", show_alert=True)
+            return
         ok, msg_txt, completed = db.redeem_plan_with_referral_bonus(uid, code)
         if not ok or not completed:
             await cb.answer(msg_txt[:180], show_alert=True)
@@ -1353,8 +1362,8 @@ async def run_bot(
         uid = _remember_user(cb.from_user)
         code = cb.data.split(":", 1)[1] if cb.data else "starter"
         p = PLANS.get(code)
-        if not p or code == "trial":
-            await cb.answer("Тариф не найден.", show_alert=True)
+        if not p or not is_plan_purchasable(code):
+            await cb.answer("Этот тариф временно отключён.", show_alert=True)
             return
         eff = db.price_plan_for_user(uid, code)
         if eff.get("free_by_ref_bonus"):
@@ -1428,8 +1437,8 @@ async def run_bot(
         uid = _remember_user(cb.from_user)
         code = cb.data.split(":", 1)[1] if cb.data else "starter"
         p = PLANS.get(code)
-        if not p or code == "trial" or not crypto.enabled:
-            await cb.answer("Крипто-оплата не настроена.", show_alert=True)
+        if not p or not is_plan_purchasable(code) or not crypto.enabled:
+            await cb.answer("Этот тариф или крипто-оплата временно недоступны.", show_alert=True)
             return
         eff = db.price_plan_for_user(uid, code)
         if eff.get("free_by_ref_bonus"):
@@ -1515,8 +1524,8 @@ async def run_bot(
     async def cb_pay_stars(cb: CallbackQuery) -> None:
         code = cb.data.split(":", 1)[1] if cb.data else "starter"
         p = PLANS.get(code)
-        if not p or code == "trial" or not cb.message:
-            await cb.answer("Тариф не найден.", show_alert=True)
+        if not p or not is_plan_purchasable(code) or not cb.message:
+            await cb.answer("Этот тариф временно отключён.", show_alert=True)
             return
         uid = cb.from_user.id
         eff = db.price_plan_for_user(uid, code)

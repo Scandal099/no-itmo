@@ -502,7 +502,7 @@ class ClientCoreTests(unittest.TestCase):
         self.assertFalse(dlg_locked.byok_tools_box.isVisible())
         self.assertFalse(dlg_locked.direct_form_box.isEnabled())
         dlg_locked._on_save()
-        self.assertIn("2500", dlg_locked.error_lbl.text())
+        self.assertIn("Свой API", dlg_locked.error_lbl.text())
         shot_lock = SHOTS_DIR / "dark_05_byok_locked.png"
         dlg_locked.grab().save(str(shot_lock))
         dlg_locked.close()
@@ -1330,6 +1330,130 @@ class ClientCoreTests(unittest.TestCase):
         self.assertTrue(_api._is_rpm_error("Quota exceeded for quota metric 'API requests' and limit 'Request limit per minute for a region'"))
         self.assertTrue(_api._is_quota_error(429, "You exceeded your current quota, requests per day"))
         self.assertFalse(_api._is_rpm_error("This model is currently experiencing high demand."))
+
+    def test_v404_no_card_hijack_and_byok_auto_fallback(self) -> None:
+        """Регрессии v4.0.4: карточки не перепрыгивают на чужое/похожее задание (OpenEdu) + автопереключение BYOK -> Сервер."""
+        from PIL import Image, ImageDraw, ImageFont
+        from src.anchors import _build_unique_template, _prepare_pair, match_anchors_frame
+        from src import api_client as _api
+        from src.config import DEFAULTS, normalize_config
+        from src.overlay_window import OverlayWindow
+
+        try:
+            font_q = ImageFont.truetype("arial.ttf", 18)
+            font_h = ImageFont.truetype("arial.ttf", 15)
+        except OSError:
+            font_q = font_h = ImageFont.load_default()
+
+        def _render(scroll_y: int, *, reflow: int = 0) -> Image.Image:
+            img = Image.new("L", (1280, 720), 252)
+            dr = ImageDraw.Draw(img)
+            dr.rectangle((0, 0, 1280, 46), fill=236)
+            dr.text((20, 14), "apps.openedu.ru / Тест", fill=40, font=font_h)
+            items = [
+                (90 - scroll_y, "Выберите один или несколько ответов:", "Какие основные средства индивидуальной защиты может взять Шишкин?"),
+                (310 - scroll_y + reflow, "Выберите один или несколько ответов:", "Какие дополнительные средства индивидуальной защиты может взять Шишкин?"),
+            ]
+            for y, hdr, stem in items:
+                if y + 150 > 46 and y < 720:
+                    dr.rectangle((90, y, 1180, y + 150), fill=255, outline=200, width=1)
+                    dr.text((112, y + 10), hdr, fill=85, font=font_h)
+                    dr.text((112, y + 36), stem, fill=18, font=font_q)
+            return img
+
+        fr0 = _render(0)
+        g0, s0, sc = _prepare_pair(fr0)
+        # Специально даём узкий бокс на ОДИНАКОВЫЙ заголовок «Выберите один или несколько ответов:» —
+        # _build_unique_template обязан сам расшириться на уникальный текст вопроса ниже!
+        b0 = (108, 98, 620, 124)
+        b1 = (108, 318, 620, 344)
+        t0 = _build_unique_template(g0, s0, b0, sc)
+        t1 = _build_unique_template(g0, s0, b1, sc)
+        self.assertIsNotNone(t0)
+        self.assertIsNotNone(t1)
+        self.assertFalse(t0.ambiguous)
+
+        state = [
+            (0, t0, b0[1], b0[3] - b0[1], True, 0, b0[1], False),
+            (1, t1, b1[1], b1[3] - b1[1], True, 0, b1[1], False),
+        ]
+        prev = s0
+        # Плавный скролл по 28px/кадр: Q1 уходит за верхний край -> НЕ имеет права перепрыгнуть на Q2!
+        for step in range(1, 10):
+            sy = step * 28
+            fr = _render(sy)
+            res, prev, _ = match_anchors_frame(state, fr, prev)
+            state = [
+                (i, old[1], ny if ny is not None else old[2], old[3], vis, m, old[6], old[7])
+                for (i, ny, vis, m), old in zip(res, state)
+            ]
+            if 98 - sy < -20:
+                self.assertFalse(state[0][4], f"Off-top Q1 hijacked Q2 at scroll={sy}, y={state[0][2]}")
+            self.assertTrue(state[1][4])
+            self.assertLessEqual(abs(state[1][2] - (318 - sy)), 6)
+
+        # Рефлоу +230px после клика по Q1 -> Q1 остаётся на месте, Q2 не теряется!
+        state_r = [
+            (0, t0, b0[1], b0[3] - b0[1], True, 0, b0[1], False),
+            (1, t1, b1[1], b1[3] - b1[1], True, 0, b1[1], False),
+        ]
+        fr_ref = _render(0, reflow=230)
+        res_r, _, _ = match_anchors_frame(state_r, fr_ref, s0)
+        self.assertTrue(res_r[0][2])
+        self.assertLessEqual(abs(res_r[0][1] - b0[1]), 5)
+        self.assertTrue(res_r[1][2])
+        self.assertLessEqual(abs(res_r[1][1] - (b1[1] + 230)), 6)
+
+        # Автопереключение BYOK -> Сервер при отзыве allow_byok (кейс @ssokurov)
+        orig_act = _api.activate_license
+        orig_srv = _api._stream_server
+        try:
+            _api.clear_byok_cache()
+            _api.activate_license = lambda url, key: {
+                "license_key": key,
+                "plan": "pack250",
+                "allow_byok": False,
+                "expired": False,
+                "credits_left": 231,
+                "pro_credits_left": 30,
+                "ultra_credits_left": 0,
+            }
+
+            def _fake_srv(*_a, **_kw):
+                yield ("meta", {"model": "google/gemini-helium", "credits_left": 230, "pro_credits_left": 30})
+                yield ("delta", "**Ответы:**\n1. Ответ 1) выговор")
+
+            _api._stream_server = _fake_srv
+            cfg_fb = normalize_config(
+                {
+                    **DEFAULTS,
+                    "connection_mode": "direct",
+                    "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+                    "license_key": "SL-KCF4-2YFA-5YM3",
+                    "direct_api_key": "AIzaFakeKey",
+                    "byok_verified": True,
+                }
+            )
+            evs = list(_api.stream_solve(cfg_fb, b"jpeg-bytes", mode="fast"))
+            self.assertEqual(cfg_fb["connection_mode"], "server")
+            self.assertFalse(cfg_fb["byok_verified"])
+            self.assertTrue(any(e[0] == "meta" and e[1].get("fallback_to_server") for e in evs))
+            self.assertTrue(any(e[0] == "delta" and "выговор" in e[1] for e in evs))
+
+            # OverlayWindow._on_profile_loaded также автоматически переводит direct -> server
+            win = OverlayWindow(
+                normalize_config({**DEFAULTS, "connection_mode": "direct", "license_key": "SL-KCF4-2YFA-5YM3", "byok_verified": True})
+            )
+            win._on_profile_loaded({"allow_byok": False, "credits_left": 231, "pro_credits_left": 30, "ultra_credits_left": 0})
+            self.assertEqual(win.cfg["connection_mode"], "server")
+            self.assertFalse(win.cfg["byok_verified"])
+            self.assertIn("231", win.plan_pill.text())
+            win.deleteLater()
+            self._app.processEvents()
+        finally:
+            _api.activate_license = orig_act
+            _api._stream_server = orig_srv
+            _api.clear_byok_cache()
 
 
 if __name__ == "__main__":

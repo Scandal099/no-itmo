@@ -111,7 +111,7 @@
         <div class="cat-switch" role="tablist" aria-label="Категории тарифов">
           <button type="button" class="cat-btn is-active" role="tab" aria-selected="true" data-cat="sub">ПОДПИСКИ</button>
           <button type="button" class="cat-btn" role="tab" aria-selected="false" data-cat="pack">ПО ШТУКАМ</button>
-          <button type="button" class="cat-btn" role="tab" aria-selected="false" data-cat="byok">СВОЙ API ∞</button>
+          <button type="button" class="cat-btn" role="tab" aria-selected="false" data-cat="byok" hidden>СВОЙ API ∞</button>
         </div>
 
         <p class="cat-caption" id="cat-caption">
@@ -278,7 +278,7 @@
         </div>
 
         <!-- BYOK API Host & No-VPN Guide (внутри ЛК) -->
-        <div id="byok-host-section">
+        <div id="byok-host-section" hidden>
           <!-- BYOK Host Unlocked -->
           <div class="panel hero-panel has-art" id="byok-host-unlocked" hidden>
             <img class="panel-art panel-art-tr art-dark" src="/app/assets/art_brain_dark.png" alt="" aria-hidden="true">
@@ -375,7 +375,7 @@
         <div class="panel ledger-panel has-art">
           <img class="panel-art panel-art-br art-dark" src="/app/assets/art_shush_dog_dark.png" alt="" aria-hidden="true">
           <img class="panel-art panel-art-br art-light" src="/app/assets/art_shush_dog_light.png" alt="" aria-hidden="true">
-          <div class="eyebrow">СКАЧАТЬ ПРИЛОЖЕНИЕ (NO ITMO v4.0.3)</div>
+          <div class="eyebrow">СКАЧАТЬ ПРИЛОЖЕНИЕ (NO ITMO v4.0.4)</div>
           <div style="margin-top: 8px; margin-bottom: 6px;">
             <button type="button" class="btn btn-primary btn-block" id="dl-win-btn">WINDOWS SETUP (.EXE)</button>
           </div>
