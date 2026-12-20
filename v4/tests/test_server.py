@@ -949,6 +949,94 @@ class ServerTests(unittest.TestCase):
             else:
                 os.environ["TELEGRAM_BOT_TOKEN"] = prev_tok
 
+    def test_revoke_unlimited_and_bootstrap_does_not_regrant(self) -> None:
+        """Отзыв безлимита (BYOK) снимает allow_byok/lifetime, сохраняет non-byok пакет и не возвращается при рестарте."""
+        from server.api import _seed_bootstrap_keys
+
+        prev_env = {k: os.environ.get(k) for k in ("ADMIN_SECRET", "BOOTSTRAP_KEYS", "ADMIN_TG_ID")}
+        os.environ["ADMIN_SECRET"] = "test-revoke-sec"
+        os.environ["BOOTSTRAP_KEYS"] = "NOITMO-TEST-0001:pro:100"
+        os.environ["ADMIN_TG_ID"] = "70001"
+        try:
+            # 1. Владелец (bootstrap + byok + pack250) и два друга (только byok)
+            _seed_bootstrap_keys(self.db)
+            self.db.upsert_tg_user(70001, "owner_u", "Owner")
+            self.db.upsert_tg_user(70002, "friend_a", "FriendA")
+            self.db.upsert_tg_user(70003, "friend_b", "FriendB")
+
+            self.db.create_promo_code("FREEBYOK", kind="free_plan", plan_code="byok", max_uses=5)
+            self.db.create_promo_code("FREEPACK", kind="free_plan", plan_code="pack250", max_uses=5)
+
+            self.assertTrue(self.db.redeem_promo_code(70001, "FREEBYOK")[0])
+            self.assertTrue(self.db.redeem_promo_code(70001, "FREEPACK")[0])
+            self.assertTrue(self.db.redeem_promo_code(70002, "FREEBYOK")[0])
+            self.assertTrue(self.db.redeem_promo_code(70003, "FREEBYOK")[0])
+
+            # Проверяем, что у всех троих сейчас BYOK + lifetime
+            for uid in (70001, 70002, 70003):
+                lic = self.db.get_user_license(uid)
+                self.assertIsNotNone(lic)
+                self.assertTrue(lic["allow_byok"])
+                self.assertTrue(lic["is_lifetime"])
+
+            app = create_app(db=self.db, router=LLMRouter(api_key="sk-or-test"))
+            with TestClient(app) as client:
+                # Без секрета -> 403
+                self.assertEqual(client.post("/v1/admin/licenses/revoke-unlimited").status_code, 403)
+                # С секретом -> отбирает у всех троих
+                r_rev = client.post(
+                    "/v1/admin/licenses/revoke-unlimited",
+                    headers={"X-Admin-Secret": "test-revoke-sec"},
+                )
+                self.assertEqual(r_rev.status_code, 200)
+                body = r_rev.json()
+                self.assertEqual(body["revoked_count"], 3)
+
+                # Владелец: BYOK снят, не lifetime, но сохранён pack250 и его кредиты!
+                lic1 = self.db.get_user_license(70001)
+                self.assertFalse(lic1["allow_byok"])
+                self.assertFalse(lic1["is_lifetime"])
+                self.assertFalse(lic1["expired"])
+                self.assertEqual(lic1["plan"], "pack250")
+                self.assertGreaterEqual(lic1["credits_left"], 225)
+
+                # Друзья: BYOK снят, истёк, 0 кредитов, НЕ забанены -> могут активировать FREEPACK!
+                for uid in (70002, 70003):
+                    lic_f = self.db.get_user_license(uid)
+                    self.assertFalse(lic_f["allow_byok"])
+                    self.assertFalse(lic_f["is_lifetime"])
+                    self.assertTrue(lic_f["expired"])
+                    self.assertEqual(lic_f["credits_left"], 0)
+                    self.assertEqual(lic_f["status"], "active")
+                    self.assertFalse(self.db.is_user_banned(uid))
+
+                # После рестарта (_seed_bootstrap_keys) BYOK НЕ возвращается владельцу!
+                _seed_bootstrap_keys(self.db)
+                lic1_after = self.db.get_user_license(70001)
+                self.assertFalse(lic1_after["allow_byok"])
+                self.assertEqual(lic1_after["plan"], "pack250")
+
+                # BYOK proxy сразу отвечает 403
+                r_byok = client.get(
+                    "/byok/gemini/v1beta/models",
+                    headers={"X-License-Key": lic1["license_key"], "X-Device-HWID": "hwid-rev-1"},
+                )
+                self.assertEqual(r_byok.status_code, 403)
+
+                # Друг может сразу активировать обычный пакет FREEPACK и получить pack250 без BYOK
+                ok_p, _, res_p = self.db.redeem_promo_code(70002, "FREEPACK")
+                self.assertTrue(ok_p)
+                self.assertEqual(res_p["license"]["plan"], "pack250")
+                self.assertFalse(res_p["license"]["allow_byok"])
+                self.assertFalse(res_p["license"]["expired"])
+                self.assertEqual(res_p["license"]["credits_left"], 225)
+        finally:
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

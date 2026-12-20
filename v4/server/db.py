@@ -1006,6 +1006,154 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def list_licenses(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """Список всех лицензий с привязанными Telegram-профилями и числом устройств."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT l.*, u.username AS tg_username, u.first_name AS tg_first_name,
+                       (SELECT COUNT(*) FROM devices d WHERE d.license_key = l.license_key) AS devices_used
+                FROM licenses l
+                LEFT JOIN tg_users u ON l.tg_user_id = u.tg_user_id
+                ORDER BY l.created_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                lic = self._row_to_license(r)
+                if lic is not None:
+                    lic["tg_username"] = str(r["tg_username"] or "")
+                    lic["tg_first_name"] = str(r["tg_first_name"] or "")
+                    lic["devices_used"] = int(r["devices_used"] or 0)
+                    out.append(lic)
+            return out
+
+    def revoke_unlimited_subscriptions(self, *, target: str | None = None) -> list[dict[str, Any]]:
+        """Отобрать безлимитную/бессрочную подписку (allow_byok=1 / plan='byok' / lifetime) у всех или выбранного пользователя.
+
+        Если у пользователя помимо byok есть купленный или активированный промокодом обычный тариф/пакет
+        (например, pack250), он сохраняется с конечным сроком действия, а BYOK и бессрочность снимаются.
+        Если кроме byok других тарифов не было — доступ сбрасывается в истёкший trial (без бана, можно купить/ввести промо).
+        """
+        raw_t = (target or "").strip()
+        filt_key = raw_t.upper() if raw_t and raw_t.upper().startswith(("SL-", "NOITMO-")) else ""
+        filt_uid: int | None = None
+        if raw_t and not filt_key:
+            u = self.find_tg_user(raw_t)
+            if u:
+                filt_uid = int(u["tg_user_id"])
+            elif raw_t.lstrip("@").isdigit():
+                filt_uid = int(raw_t.lstrip("@"))
+            else:
+                return []
+
+        now = time.time()
+        revoked: list[dict[str, Any]] = []
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                """
+                SELECT l.*, u.username AS tg_username, u.first_name AS tg_first_name
+                FROM licenses l
+                LEFT JOIN tg_users u ON l.tg_user_id = u.tg_user_id
+                WHERE l.allow_byok = 1
+                   OR l.plan = 'byok'
+                   OR (l.expires_at - l.created_at) >= ?
+                ORDER BY l.created_at DESC
+                """,
+                (3650 * 86400,),
+            ).fetchall()
+
+            for r in rows:
+                key = str(r["license_key"])
+                uid = int(r["tg_user_id"]) if r["tg_user_id"] is not None else None
+                if filt_key and key != filt_key:
+                    continue
+                if filt_uid is not None and uid != filt_uid:
+                    continue
+
+                prev_plan = str(r["plan"])
+                prev_byok = bool(r["allow_byok"])
+                prev_fast = int(r["credits_left"])
+                prev_pro = int(r["pro_credits_left"])
+                prev_ultra = int(r["ultra_credits_left"] or 0)
+
+                # Ищем последний не-byok оплаченный тариф или промокод на бесплатный не-byok тариф
+                alt_plan: str | None = None
+                alt_ts: float = now
+                if uid and uid > 0:
+                    pay_r = self._conn.execute(
+                        """
+                        SELECT plan, COALESCE(paid_at, created_at) AS ts
+                        FROM payments
+                        WHERE tg_user_id = ? AND status = 'paid' AND plan NOT IN ('byok', 'trial')
+                        ORDER BY ts DESC LIMIT 1
+                        """,
+                        (uid,),
+                    ).fetchone()
+                    promo_r = self._conn.execute(
+                        """
+                        SELECT pc.plan_code AS plan, pr.applied_at AS ts
+                        FROM promo_redemptions pr
+                        JOIN promo_codes pc ON pc.code = pr.code
+                        WHERE pr.tg_user_id = ? AND pc.kind = 'free_plan' AND pc.plan_code NOT IN ('', 'byok', 'trial')
+                        ORDER BY pr.applied_at DESC LIMIT 1
+                        """,
+                        (uid,),
+                    ).fetchone()
+                    cands: list[tuple[float, str]] = []
+                    if pay_r and str(pay_r["plan"]) in PLANS:
+                        cands.append((float(pay_r["ts"] or now), str(pay_r["plan"])))
+                    if promo_r and str(promo_r["plan"]) in PLANS:
+                        cands.append((float(promo_r["ts"] or now), str(promo_r["plan"])))
+                    if cands:
+                        cands.sort(key=lambda x: x[0], reverse=True)
+                        alt_ts, alt_plan = cands[0]
+
+                if alt_plan is not None:
+                    spec = PLANS[alt_plan]
+                    days = min(int(spec.get("days", 30)), 365)
+                    new_plan = alt_plan
+                    new_exp = max(now, alt_ts) + days * 86400
+                    new_fast, new_pro, new_ultra = prev_fast, prev_pro, prev_ultra
+                else:
+                    new_plan = "trial"
+                    new_exp = now - 60.0
+                    new_fast, new_pro, new_ultra = 0, 0, 0
+
+                self._conn.execute(
+                    """
+                    UPDATE licenses
+                    SET allow_byok = 0,
+                        plan = ?,
+                        credits_left = ?,
+                        pro_credits_left = ?,
+                        ultra_credits_left = ?,
+                        expires_at = ?
+                    WHERE license_key = ?
+                    """,
+                    (new_plan, new_fast, new_pro, new_ultra, new_exp, key),
+                )
+                self._byok_buckets.pop(key, None)
+                revoked.append(
+                    {
+                        "license_key": key,
+                        "tg_user_id": uid,
+                        "tg_username": str(r["tg_username"] or ""),
+                        "prev_plan": prev_plan,
+                        "prev_allow_byok": prev_byok,
+                        "new_plan": new_plan,
+                        "new_allow_byok": False,
+                        "credits_left": new_fast,
+                        "pro_credits_left": new_pro,
+                        "ultra_credits_left": new_ultra,
+                        "expired": new_exp < now,
+                        "kept_non_byok_plan": alt_plan is not None,
+                    }
+                )
+        return revoked
+
     # ------------------------------------------------------------------ devices / HWID
 
     def _activate_device_unlocked(

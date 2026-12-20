@@ -225,6 +225,7 @@ def _admin_home_html() -> str:
         "• <code>/channel</code> · <code>/set_channel</code> — обязательная подписка на ТГК\n"
         "• <code>/treasury</code> · <code>/split_now</code> — казначейство\n"
         "• <code>/genkey [тариф] [дни] [кредиты]</code> · <code>/ban КЛЮЧ</code>\n"
+        "• <code>/revoke_byok [all|@user|КЛЮЧ]</code> — отобрать безлимит (BYOK)\n"
         "• <code>/set_win</code> · <code>/set_mac</code> — файлы/ссылки на скачивание"
     )
 
@@ -398,7 +399,8 @@ async def run_admin_bot(
             "• Создать ключ: <code>/genkey [тариф] [дни] [кредиты]</code>\n"
             f"  Тарифы: <code>{plans_list}</code>\n"
             "  Пример: <code>/genkey pro 30 500</code> или <code>/genkey byok</code>\n"
-            "• Заблокировать ключ: <code>/ban SL-XXXX-XXXX-XXXX</code>",
+            "• Заблокировать ключ: <code>/ban SL-XXXX-XXXX-XXXX</code>\n"
+            "• Отобрать безлимит (BYOK): <code>/revoke_byok all</code> или <code>/revoke_byok @user</code>",
             parse_mode="HTML",
             reply_markup=_admin_menu_kb(),
         )
@@ -784,6 +786,31 @@ async def run_admin_bot(
             return
         ok = db.set_status(args[0], "banned")
         await msg.answer("🚫 Ключ заблокирован." if ok else "Ключ не найден.")
+
+    @dp.message(Command("revoke_byok"))
+    async def cmd_revoke_byok(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user.id):
+            return
+        args = (msg.text or "").split()[1:]
+        if not args:
+            await msg.answer(
+                "Использование:\n"
+                "• <code>/revoke_byok all</code> — отобрать безлимит у всех\n"
+                "• <code>/revoke_byok @username</code> или <code>/revoke_byok SL-XXXX-XXXX-XXXX</code>",
+                parse_mode="HTML",
+            )
+            return
+        target = None if args[0].strip().lower() in ("all", "*", "все") else args[0].strip()
+        revoked = db.revoke_unlimited_subscriptions(target=target)
+        if not revoked:
+            await msg.answer("ℹ️ Активных безлимитных (BYOK) подписок по этому запросу не найдено.")
+            return
+        lines = [f"✅ <b>Отобрано безлимитных подписок: {len(revoked)}</b>\n"]
+        for it in revoked:
+            who = f"@{html.escape(it['tg_username'])}" if it["tg_username"] else f"ID {it['tg_user_id'] or '-'}"
+            st = f"оставлен {it['new_plan']} ({it['credits_left']}F/{it['pro_credits_left']}P/{it['ultra_credits_left']}U)" if it["kept_non_byok_plan"] else "сброшен (0 решений, истёк)"
+            lines.append(f"• {who} · <code>{html.escape(it['license_key'])}</code> → {st}")
+        await msg.answer("\n".join(lines), parse_mode="HTML")
 
     @dp.message(Command("promo_free"))
     async def cmd_promo_free(msg: Message) -> None:

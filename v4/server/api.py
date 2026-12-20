@@ -82,6 +82,10 @@ class AdminCreateKeyRequest(BaseModel):
     note: str = ""
 
 
+class AdminRevokeUnlimitedRequest(BaseModel):
+    target: str | None = Field(None, max_length=64)
+
+
 class WebAppBuyRequest(BaseModel):
     plan: str = Field(..., min_length=2, max_length=32)
     provider: Literal["sbp", "platega", "cryptobot", "stars", "ref_bonus"] = "sbp"
@@ -169,33 +173,32 @@ def _seed_bootstrap_keys(db: Database) -> None:
         credits = int(parts[2]) if len(parts) > 2 and parts[2].strip().isdigit() else 500
         existing = db.get_license(key)
         if existing is not None:
-            # Для bootstrap-ключа владельца гарантируем полный доступ (Carbon/Argon + BYOK) и привязку к ADMIN_TG_ID.
-            with db._lock, db._conn:
-                if admin_tg_id > 0 and not first_bound and (existing.get("tg_user_id") is None or int(existing.get("tg_user_id") or 0) == admin_tg_id):
+            # Не перезаписываем allow_byok / plan / credits / expires_at на существующем ключе (уважаем ручной отзыв).
+            if admin_tg_id > 0 and not first_bound and existing.get("tg_user_id") is None:
+                with db._lock, db._conn:
                     db._conn.execute(
-                        "UPDATE licenses SET allow_byok = 1, pro_tier = 'argon', ultra_credits_left = MAX(ultra_credits_left, 50), tg_user_id = ?, created_at = MAX(created_at, ?) WHERE license_key = ? AND note = 'bootstrap'",
-                        (admin_tg_id, time.time(), key),
+                        "UPDATE licenses SET tg_user_id = ? WHERE license_key = ? AND note = 'bootstrap' AND tg_user_id IS NULL",
+                        (admin_tg_id, key),
                     )
-                    first_bound = True
-                else:
-                    db._conn.execute(
-                        "UPDATE licenses SET allow_byok = 1, pro_tier = 'argon', ultra_credits_left = MAX(ultra_credits_left, 50) WHERE license_key = ? AND note = 'bootstrap'",
-                        (key,),
-                    )
+                first_bound = True
+            elif admin_tg_id > 0 and int(existing.get("tg_user_id") or 0) == admin_tg_id:
+                first_bound = True
             continue
         now = time.time()
         bind_uid = admin_tg_id if (admin_tg_id > 0 and not first_bound) else None
         if bind_uid:
             first_bound = True
+        allow_byok_init = 1 if plan == "byok" else 0
+        pro_tier_init = "argon" if plan == "pro" else "hydrogen"
         with db._lock, db._conn:
             db._conn.execute(
                 """
                 INSERT OR IGNORE INTO licenses
                 (license_key, tg_user_id, plan, credits_left, pro_credits_left, ultra_credits_left,
                  expires_at, max_devices, status, created_at, note, allow_byok, pro_tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 5, 'active', ?, 'bootstrap', 1, 'argon')
+                VALUES (?, ?, ?, ?, ?, ?, ?, 5, 'active', ?, 'bootstrap', ?, ?)
                 """,
-                (key, bind_uid, plan, credits, max(50, credits // 3), 50, now + 365 * 86400, now),
+                (key, bind_uid, plan, credits, max(50, credits // 3), 50, now + 365 * 86400, now, allow_byok_init, pro_tier_init),
             )
         log.info("Добавлен bootstrap-ключ %s (plan=%s, credits=%d)", key, plan, credits)
 
@@ -1493,6 +1496,16 @@ def create_app(
             note=req.note,
         )
         return {"ok": True, "license": _public_license(lic)}
+
+    @app.get("/v1/admin/licenses", dependencies=[Depends(require_admin)])
+    async def admin_list_licenses(limit: int = 200) -> dict[str, Any]:
+        return {"ok": True, "licenses": db_inst.list_licenses(limit=limit)}
+
+    @app.post("/v1/admin/licenses/revoke-unlimited", dependencies=[Depends(require_admin)])
+    async def admin_revoke_unlimited(req: AdminRevokeUnlimitedRequest | None = None) -> dict[str, Any]:
+        target = (req.target or "").strip() if req else ""
+        revoked = db_inst.revoke_unlimited_subscriptions(target=target or None)
+        return {"ok": True, "revoked_count": len(revoked), "revoked": revoked}
 
     @app.get("/v1/admin/stats", dependencies=[Depends(require_admin)])
     async def admin_stats() -> dict[str, Any]:
