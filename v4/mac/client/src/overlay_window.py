@@ -1233,8 +1233,8 @@ class OverlayWindow(QtWidgets.QWidget):
         if not is_configured(self.cfg):
             return (
                 f"Добро пожаловать в {APP_BRAND} v4",
-                "Откройте Настройки, чтобы ввести ключ из Telegram-бота\n"
-                "или подключить свой API-ключ (OpenRouter / Gemini).",
+                "Войдите через Telegram или введите лицензионный ключ\n"
+                "из @no_itmo_bot.",
             )
         hk_s = self.cfg["hotkeys"].get("solve", "F8")
         hk_sn = self.cfg["hotkeys"].get("snip", "Alt+S")
@@ -1859,12 +1859,12 @@ class OverlayWindow(QtWidgets.QWidget):
     def _render_idle(self) -> None:
         self._last_error = None
         if not is_configured(self.cfg):
-            self._set_status("Активируйте ключ или API в настройках ⚙", "error")
+            self._set_status("Войдите через Telegram или ключ из @no_itmo_bot", "error")
             self.viewer.setHtml(
                 render_placeholder_html(
                     f"Добро пожаловать в {APP_BRAND} v4",
-                    "Откройте Настройки, чтобы ввести ключ из Telegram-бота\n"
-                    "или подключить свой API-ключ (OpenRouter / Gemini).",
+                    "Войдите через Telegram или введите лицензионный ключ\n"
+                    "из @no_itmo_bot.",
                     self._theme_name,
                 )
             )

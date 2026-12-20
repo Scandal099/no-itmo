@@ -470,7 +470,8 @@ class ClientCoreTests(unittest.TestCase):
         self._app.processEvents()
 
     def test_byok_gate_lock_unlock_and_screenshots(self) -> None:
-        """Проверка: режим «Свой API» заблокирован без allow_byok и открывается с пресетом/гайдом после BYOK-ключа."""
+        """Проверка: при BYOK_UI_ENABLED=False вкладка «Свой API» полностью скрыта, а при включении флага BYOK-гейт работает."""
+        from src import settings_dialog as sd_mod
         from src.api_client import APIError, clear_byok_cache, verify_byok_access
 
         clear_byok_cache()
@@ -479,7 +480,6 @@ class ClientCoreTests(unittest.TestCase):
         with self.assertRaises(APIError):
             verify_byok_access({**cfg, "license_key": ""})
 
-        # 1. Заблокированный BYOK (обычная подписка без allow_byok)
         std_lic = {
             "license_key": "SL-STD-0001",
             "plan": "starter",
@@ -493,53 +493,94 @@ class ClientCoreTests(unittest.TestCase):
             "pro_tier": "hydrogen",
             "is_lifetime": False,
         }
-        dlg_locked = SettingsDialog(cfg, license_info=std_lic)
-        dlg_locked.rb_direct.setChecked(True)
-        dlg_locked.show()
-        dlg_locked.finish_entrance_animation()
-        self._app.processEvents()
-        self.assertTrue(dlg_locked.byok_lock_box.isVisible())
-        self.assertFalse(dlg_locked.byok_tools_box.isVisible())
-        self.assertFalse(dlg_locked.direct_form_box.isEnabled())
-        dlg_locked._on_save()
-        self.assertIn("Свой API", dlg_locked.error_lbl.text())
-        shot_lock = SHOTS_DIR / "dark_05_byok_locked.png"
-        dlg_locked.grab().save(str(shot_lock))
-        dlg_locked.close()
 
-        # 2. Разблокированный BYOK («Свой API · Навсегда») — пресет бесплатного Gemini + гайд
-        byok_lic = {
-            "license_key": "SL-BYOK-9999",
-            "plan": "byok",
-            "plan_title": "Свой API · Навсегда",
-            "credits_left": 15,
-            "pro_credits_left": 3,
-            "expires_at": 4950000000.0,
-            "max_devices": 2,
-            "devices_used": 1,
-            "allow_byok": True,
-            "pro_tier": "hydrogen",
-            "is_lifetime": True,
-        }
-        cfg_byok = normalize_config({**cfg, "license_key": "SL-BYOK-9999", "ui": {**cfg["ui"], "theme": "light"}})
-        dlg_open = SettingsDialog(cfg_byok, license_info=byok_lic)
-        dlg_open.rb_direct.setChecked(True)
-        dlg_open._apply_free_gemini_preset()
-        dlg_open.show()
-        dlg_open.finish_entrance_animation()
+        # 0. По умолчанию BYOK_UI_ENABLED=False — вкладка «Аккаунт» без переключателя «Свой API»
+        self.assertFalse(sd_mod.BYOK_UI_ENABLED)
+        dlg_hidden = SettingsDialog(
+            normalize_config({**cfg, "connection_mode": "direct"}),
+            license_info=std_lic,
+        )
+        dlg_hidden.show()
+        dlg_hidden.finish_entrance_animation()
         self._app.processEvents()
-        self.assertFalse(dlg_open.byok_lock_box.isVisible())
-        self.assertTrue(dlg_open.byok_tools_box.isVisible())
-        self.assertTrue(dlg_open.direct_form_box.isEnabled())
-        self.assertEqual(dlg_open.prov_combo.currentData(), "gemini")
-        self.assertEqual(dlg_open.model_bal_edit.text(), "gemini-helium")
-        self.assertTrue(dlg_open.chk_rf_host.isChecked())
-        shot_open = SHOTS_DIR / "light_05_byok_unlocked.png"
-        dlg_open.grab().save(str(shot_open))
-        dlg_open.close()
+        self.assertEqual(dlg_hidden.tabs.tabText(0), "Аккаунт")
+        self.assertFalse(dlg_hidden.mode_row_widget.isVisible())
+        self.assertFalse(dlg_hidden.rb_direct.isVisible())
+        self.assertEqual(dlg_hidden.mode_stack.currentIndex(), 0)
+        saved_hidden: list[dict] = []
+        dlg_hidden.settings_saved.connect(lambda c, _l: saved_hidden.append(c))
+        shot_clean_dark = SHOTS_DIR / "dark_05_account_no_byok.png"
+        dlg_hidden.grab().save(str(shot_clean_dark))
+        dlg_hidden._on_save()
+        self.assertEqual(len(saved_hidden), 1)
+        self.assertEqual(saved_hidden[0]["connection_mode"], "server")
+        dlg_hidden.close()
 
-        self.assertTrue(shot_lock.exists() and shot_lock.stat().st_size > 1000)
-        self.assertTrue(shot_open.exists() and shot_open.stat().st_size > 1000)
+        dlg_hidden_l = SettingsDialog(
+            normalize_config({**cfg, "ui": {**cfg["ui"], "theme": "light"}}),
+            license_info=std_lic,
+        )
+        dlg_hidden_l.show()
+        dlg_hidden_l.finish_entrance_animation()
+        self._app.processEvents()
+        shot_clean_light = SHOTS_DIR / "light_05_account_no_byok.png"
+        dlg_hidden_l.grab().save(str(shot_clean_light))
+        dlg_hidden_l.close()
+        self.assertTrue(shot_clean_dark.exists() and shot_clean_dark.stat().st_size > 1000)
+        self.assertTrue(shot_clean_light.exists() and shot_clean_light.stat().st_size > 1000)
+
+        # 1-2. Проверка, что при возврате флага BYOK_UI_ENABLED=True вся логика lock/unlock сохранена
+        orig_flag = sd_mod.BYOK_UI_ENABLED
+        sd_mod.BYOK_UI_ENABLED = True
+        try:
+            dlg_locked = SettingsDialog(cfg, license_info=std_lic)
+            dlg_locked.rb_direct.setChecked(True)
+            dlg_locked.show()
+            dlg_locked.finish_entrance_animation()
+            self._app.processEvents()
+            self.assertTrue(dlg_locked.byok_lock_box.isVisible())
+            self.assertFalse(dlg_locked.byok_tools_box.isVisible())
+            self.assertFalse(dlg_locked.direct_form_box.isEnabled())
+            dlg_locked._on_save()
+            self.assertIn("Свой API", dlg_locked.error_lbl.text())
+            shot_lock = SHOTS_DIR / "dark_05_byok_locked.png"
+            dlg_locked.grab().save(str(shot_lock))
+            dlg_locked.close()
+
+            byok_lic = {
+                "license_key": "SL-BYOK-9999",
+                "plan": "byok",
+                "plan_title": "Свой API · Навсегда",
+                "credits_left": 15,
+                "pro_credits_left": 3,
+                "expires_at": 4950000000.0,
+                "max_devices": 2,
+                "devices_used": 1,
+                "allow_byok": True,
+                "pro_tier": "hydrogen",
+                "is_lifetime": True,
+            }
+            cfg_byok = normalize_config({**cfg, "license_key": "SL-BYOK-9999", "ui": {**cfg["ui"], "theme": "light"}})
+            dlg_open = SettingsDialog(cfg_byok, license_info=byok_lic)
+            dlg_open.rb_direct.setChecked(True)
+            dlg_open._apply_free_gemini_preset()
+            dlg_open.show()
+            dlg_open.finish_entrance_animation()
+            self._app.processEvents()
+            self.assertFalse(dlg_open.byok_lock_box.isVisible())
+            self.assertTrue(dlg_open.byok_tools_box.isVisible())
+            self.assertTrue(dlg_open.direct_form_box.isEnabled())
+            self.assertEqual(dlg_open.prov_combo.currentData(), "gemini")
+            self.assertEqual(dlg_open.model_bal_edit.text(), "gemini-helium")
+            self.assertTrue(dlg_open.chk_rf_host.isChecked())
+            shot_open = SHOTS_DIR / "light_05_byok_unlocked.png"
+            dlg_open.grab().save(str(shot_open))
+            dlg_open.close()
+
+            self.assertTrue(shot_lock.exists() and shot_lock.stat().st_size > 1000)
+            self.assertTrue(shot_open.exists() and shot_open.stat().st_size > 1000)
+        finally:
+            sd_mod.BYOK_UI_ENABLED = orig_flag
 
     def test_light_theme_no_stretch_mouse_hotkeys_auto_countdown_history_and_guide(self) -> None:
         """Проверка: белая тема не растягивает окно, хоткеи биндятся по клику (в т.ч. мышь), таймер авто, история и гайд."""
@@ -1094,20 +1135,26 @@ class ClientCoreTests(unittest.TestCase):
                 "ui": {**DEFAULTS["ui"], "collapsed": False, "theme": "dark"},
             }
         )
-        dlg_b = SettingsDialog(cfg_byok, lic_byok_zero)
-        dlg_b.direct_key_edit.setText("sk-or-v1-test-unlimited-key")
-        self._app.processEvents()
-        # Автоопределение провайдера (OpenRouter) + автопереключение на прямой режим + баннер ∞
-        self.assertEqual(dlg_b.prov_combo.currentData(), "openrouter")
-        self.assertTrue(dlg_b.rb_direct.isChecked())
-        self.assertIn("∞", dlg_b.byok_unlimited_lbl.text())
-        self.assertIn("∞ Безлимит", dlg_b.lic_card.text())
-        saved_holder: list[dict] = []
-        dlg_b.settings_saved.connect(lambda c, _l: saved_holder.append(c))
-        dlg_b._on_save()
-        self.assertEqual(len(saved_holder), 1)
-        self.assertEqual(saved_holder[0]["connection_mode"], "direct")
-        dlg_b.close()
+        from src import settings_dialog as _sd_mod
+        _orig_byok_ui = _sd_mod.BYOK_UI_ENABLED
+        _sd_mod.BYOK_UI_ENABLED = True
+        try:
+            dlg_b = SettingsDialog(cfg_byok, lic_byok_zero)
+            dlg_b.direct_key_edit.setText("sk-or-v1-test-unlimited-key")
+            self._app.processEvents()
+            # Автоопределение провайдера (OpenRouter) + автопереключение на прямой режим + баннер ∞
+            self.assertEqual(dlg_b.prov_combo.currentData(), "openrouter")
+            self.assertTrue(dlg_b.rb_direct.isChecked())
+            self.assertIn("∞", dlg_b.byok_unlimited_lbl.text())
+            self.assertIn("∞ Безлимит", dlg_b.lic_card.text())
+            saved_holder: list[dict] = []
+            dlg_b.settings_saved.connect(lambda c, _l: saved_holder.append(c))
+            dlg_b._on_save()
+            self.assertEqual(len(saved_holder), 1)
+            self.assertEqual(saved_holder[0]["connection_mode"], "direct")
+            dlg_b.close()
+        finally:
+            _sd_mod.BYOK_UI_ENABLED = _orig_byok_ui
 
         w_inf = OverlayWindow(saved_holder[0])
         self.assertEqual(w_inf.plan_pill.text(), "∞ · Свой API")

@@ -47,6 +47,9 @@ from .pixel_fx import PIXEL_GLYPHS, UI_GLYPHS, PixelDissolveOverlay, TextScrambl
 from .prompts import SUBJECT_LABELS
 from .winapi import apply_capture_stealth
 
+# Временно скрываем вкладку/переключатель «Свой API» в клиенте (синхронно с BYOK_PLAN_ENABLED на сервере).
+BYOK_UI_ENABLED: bool = False
+
 _QT_KEY_TO_VK: dict[int, int] = {
     int(QtCore.Qt.Key.Key_Space): 0x20,
     int(QtCore.Qt.Key.Key_Return): 0x0D,
@@ -527,7 +530,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         # Вкладки
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(self._build_account_tab(), "Аккаунт и API")
+        self.tabs.addTab(self._build_account_tab(), "Аккаунт и API" if BYOK_UI_ENABLED else "Аккаунт")
         self.tabs.addTab(self._build_capture_tab(), "Захват и точность")
         self.tabs.addTab(self._build_ui_tab(), "Дизайн и хоткеи")
         root.addWidget(self.tabs, 1)
@@ -558,7 +561,9 @@ class SettingsDialog(QtWidgets.QDialog):
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(12)
 
-        mode_row = QtWidgets.QHBoxLayout()
+        self.mode_row_widget = QtWidgets.QWidget()
+        mode_row = QtWidgets.QHBoxLayout(self.mode_row_widget)
+        mode_row.setContentsMargins(0, 0, 0, 0)
         self.rb_server = QtWidgets.QRadioButton("Лицензионный ключ (сервер — без VPN в РФ)")
         self.rb_direct = QtWidgets.QRadioButton("Свой API-ключ (временно закрыт)")
         self.rb_server.toggled.connect(self._update_mode_stack)
@@ -566,7 +571,8 @@ class SettingsDialog(QtWidgets.QDialog):
         mode_row.addSpacing(10)
         mode_row.addWidget(self.rb_direct)
         mode_row.addStretch()
-        lay.addLayout(mode_row)
+        self.mode_row_widget.setVisible(BYOK_UI_ENABLED)
+        lay.addWidget(self.mode_row_widget)
 
         self.mode_stack = QtWidgets.QStackedWidget()
         lay.addWidget(self.mode_stack, 1)
@@ -1129,7 +1135,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _load_values(self) -> None:
         c = self._cfg
-        if c.get("connection_mode") == "direct":
+        if BYOK_UI_ENABLED and c.get("connection_mode") == "direct":
             self.rb_direct.setChecked(True)
         else:
             self.rb_server.setChecked(True)
@@ -1175,7 +1181,14 @@ class SettingsDialog(QtWidgets.QDialog):
             ed.setText(str(c["hotkeys"].get(act, "")))
 
     def _update_mode_stack(self) -> None:
-        self.mode_stack.setCurrentIndex(0 if self.rb_server.isChecked() else 1)
+        if not BYOK_UI_ENABLED:
+            if not self.rb_server.isChecked():
+                self.rb_server.blockSignals(True)
+                self.rb_server.setChecked(True)
+                self.rb_server.blockSignals(False)
+            self.mode_stack.setCurrentIndex(0)
+        else:
+            self.mode_stack.setCurrentIndex(0 if self.rb_server.isChecked() else 1)
         if hasattr(self, "lic_card"):
             self._render_license_card(self._lic)
 
@@ -1258,8 +1271,10 @@ class SettingsDialog(QtWidgets.QDialog):
         )
 
     def _sync_byok_ui(self) -> None:
-        unlocked = self._has_byok()
-        self.byok_lock_box.setVisible(not unlocked)
+        if hasattr(self, "mode_row_widget"):
+            self.mode_row_widget.setVisible(BYOK_UI_ENABLED)
+        unlocked = BYOK_UI_ENABLED and self._has_byok()
+        self.byok_lock_box.setVisible(BYOK_UI_ENABLED and not unlocked)
         self.byok_tools_box.setVisible(unlocked)
         self.direct_form_box.setEnabled(unlocked)
         self._sync_byok_unlimited_banner()
@@ -1433,7 +1448,9 @@ class SettingsDialog(QtWidgets.QDialog):
     def _on_save(self) -> None:
         self.error_lbl.setText("")
         new_cfg = copy.deepcopy(self._cfg)
-        new_cfg["connection_mode"] = "server" if self.rb_server.isChecked() else "direct"
+        new_cfg["connection_mode"] = (
+            ("server" if self.rb_server.isChecked() else "direct") if BYOK_UI_ENABLED else "server"
+        )
         if isinstance(self._lic, dict):
             new_cfg["byok_verified"] = bool(self._lic.get("allow_byok", False))
             tg_u = str(self._lic.get("tg_username") or "").strip().lstrip("@")
