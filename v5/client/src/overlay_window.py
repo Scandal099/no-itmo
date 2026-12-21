@@ -1662,10 +1662,15 @@ class OverlayWindow(QtWidgets.QWidget):
             try:
                 if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
                     msg = ctypes.wintypes.MSG.from_address(int(message))
-                    if msg.message in (0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0207, 0x0208):
+                    if msg.message in (0x0200, 0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0207, 0x0208):
                         x = ctypes.c_short(msg.lParam & 0xFFFF).value
                         y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
                         pt = QtCore.QPoint(x, y)
+                        global_pt = self.mapToGlobal(pt)
+                        if msg.message == 0x0200:
+                            if self._apply_pointer_move(global_pt):
+                                return True, 0
+                            return super().nativeEvent(eventType, message)
                         if msg.message == 0x0201:
                             btn = self._button_at(pt)
                             self._seb_pressed_btn = btn
@@ -1674,10 +1679,24 @@ class OverlayWindow(QtWidgets.QWidget):
                                     btn.setDown(True)
                                 except Exception:
                                     pass
+                            else:
+                                edges = self._resize_edges_at(QtCore.QPointF(x, y))
+                                if edges:
+                                    self._begin_native_resize(edges, global_pt)
+                                elif y <= PILL_HEIGHT + 18:
+                                    self._begin_native_move(global_pt)
                         elif msg.message == 0x0202:
                             btn = self._button_at(pt)
                             pressed = self._seb_pressed_btn
                             self._seb_pressed_btn = None
+                            if self._resize_origin is not None:
+                                self._resize_origin = None
+                                self._remember_geometry()
+                                return True, 0
+                            if self._drag_offset is not None:
+                                self._drag_offset = None
+                                self._remember_geometry()
+                                return True, 0
                             if pressed is not None:
                                 try:
                                     pressed.setDown(False)
@@ -1770,23 +1789,10 @@ class OverlayWindow(QtWidgets.QWidget):
         self.finish_entrance_animation()
         self._resize_origin = (global_pos, QtCore.QRect(self.geometry()), edges)
 
-    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
-        if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            edges = self._resize_edges_at(event.position())
-            if edges:
-                self._begin_native_resize(edges, event.globalPosition().toPoint())
-                event.accept()
-                return
-            if event.position().y() <= PILL_HEIGHT + 18:
-                self._begin_native_move(event.globalPosition().toPoint())
-                event.accept()
-                return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+    def _apply_pointer_move(self, global_pos: QtCore.QPoint) -> bool:
         if self._resize_origin is not None:
             origin_pt, origin_rect, edges = self._resize_origin
-            diff = event.globalPosition().toPoint() - origin_pt
+            diff = global_pos - origin_pt
             g = QtCore.QRect(origin_rect)
             min_w = MIN_EXPANDED_W
             min_h = PILL_HEIGHT if self._collapsed else MIN_EXPANDED_H
@@ -1802,10 +1808,27 @@ class OverlayWindow(QtWidgets.QWidget):
                     nh = max(min_h, origin_rect.height() - diff.y())
                     g.setTop(origin_rect.bottom() - nh + 1)
             self.setGeometry(g)
-            event.accept()
-            return
+            return True
         if self._drag_offset is not None:
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            self.move(global_pos - self._drag_offset)
+            return True
+        return False
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            edges = self._resize_edges_at(event.position())
+            if edges:
+                self._begin_native_resize(edges, event.globalPosition().toPoint())
+                event.accept()
+                return
+            if event.position().y() <= PILL_HEIGHT + 18:
+                self._begin_native_move(event.globalPosition().toPoint())
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._apply_pointer_move(event.globalPosition().toPoint()):
             event.accept()
             return
         self._update_edge_cursor(event.position())
@@ -1944,13 +1967,12 @@ class OverlayWindow(QtWidgets.QWidget):
             self._expanded_w = max(MIN_EXPANDED_W, self.width())
             self._expanded_h = max(MIN_EXPANDED_H, self.height())
         geom = {
+            "x": self.x(),
+            "y": self.y(),
             "w": self._expanded_w,
             "h": self._expanded_h,
             "collapsed": self._collapsed,
         }
-        if not self._desktop_child:
-            geom["x"] = self.x()
-            geom["y"] = self.y()
         self.cfg["ui"].update(geom)
         self._schedule_save()
 
