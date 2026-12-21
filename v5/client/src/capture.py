@@ -86,7 +86,7 @@ def _get_mss() -> mss.MSS:
 
 
 def _ensure_capture_desktop() -> None:
-    """Потоки захвата наследуют Default-desktop — перепривязываем к SEB-desktop."""
+    """Потоки захвата наследуют Default-desktop — перепривязываем к активному desktop."""
     try:
         if ensure_thread_on_active_desktop():
             close_thread_mss()

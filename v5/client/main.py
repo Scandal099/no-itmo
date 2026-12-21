@@ -43,7 +43,7 @@ def _setup_logging() -> None:
 def main() -> int:
     is_desktop_child = os.environ.get("NOITMO_DESKTOP_CHILD") == "1"
     if is_desktop_child:
-        # Дочерний оверлей для kiosk-desktop (Safe Exam Browser CreateNewDesktop):
+        # Оверлей для активного рабочего стола:
         # привязываем поток к активному input desktop ДО создания Qt-окон.
         if not attach_to_active_input_desktop():
             return 0

@@ -70,19 +70,14 @@ from .winapi import (
     WS_EX_TRANSPARENT,
     apply_capture_stealth,
     bring_to_top,
-    embed_window_as_child,
-    find_seb_host_window,
     foreign_input_desktop_active,
     get_cursor_pos,
-    parent_window,
-    place_child_at_screen_rect,
     is_window_visible,
     physical_to_logical_point,
     physical_to_logical_rect,
     set_exstyle_flag,
     show_window_no_activate,
     terminate_process,
-    window_screen_rect,
     virtual_screen_bounds,
 )
 
@@ -650,8 +645,8 @@ class OverlayWindow(QtWidgets.QWidget):
             | QtCore.Qt.WindowType.Tool
         )
         if is_desktop_child:
-            # На SEB-desktop нельзя забирать foreground: SEB ApplicationMonitor
-            # реагирует на смену foreground и тут же скрывает/закрывает окно,
+            # На отдельном desktop нельзя забирать foreground: внешний монитор
+            # реагирует на смену foreground и может скрыть/закрыть окно,
             # из-за чего не срабатывают кнопки. NOACTIVATE позволяет кликать
             # по кнопкам, не активируя окно.
             flags |= QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
@@ -784,21 +779,19 @@ class OverlayWindow(QtWidgets.QWidget):
         self._anim_timer.setInterval(42)
         self._anim_timer.timeout.connect(self._tick_backdrop_anim)
 
-        # Safe Exam Browser (CreateNewDesktop) создаёт отдельный desktop: окно
-        # на Default-desktop там не видно. Родительский экземпляр следит за
-        # активным input desktop и запускает дочерний оверлей уже на нём.
+        # Приложение может работать на отдельном desktop: окно на Default-desktop
+        # там не видно. Родительский экземпляр следит за активным input desktop
+        # и запускает копию оверлея уже на нём.
         self._desktop_child = os.environ.get("NOITMO_DESKTOP_CHILD") == "1"
         self._desktop_watcher_pid = int(os.environ.get("NOITMO_WATCHER_PID", "0") or 0)
         self._desktop_child_proc: subprocess.Popen | None = None
         self._desktop_child_target = ""
         self._desktop_last_spawn = 0.0
-        self._seb_host_hwnd = 0
-        self._seb_screen_rect: tuple[int, int, int, int] | None = None
-        self._seb_pressed_btn = None
+        self._native_pressed_btn = None
         self._desktop_timer = QtCore.QTimer(self)
         self._desktop_timer.setInterval(300)
         self._desktop_timer.timeout.connect(self._tick_desktop_watch)
-        # SEB ApplicationMonitor периодически прячет чужие окна через ShowWindow(SW_HIDE).
+        # Внешний монитор может прятать чужие окна через ShowWindow(SW_HIDE).
         # Отдельный таймер работает даже после такого скрытия и возвращает окно на экран.
         self._expect_visible = False
         self._rescue_hidden_since = 0.0
@@ -1463,10 +1456,8 @@ class OverlayWindow(QtWidgets.QWidget):
     def _tick_backdrop_anim(self) -> None:
         if self._closing or not self.isVisible():
             return
-        # Safe Exam Browser тоже topmost и периодически всплывает поверх всех окон.
-        # Переподнимаем NO ITMO в верх topmost-слоя (без активации и без фокуса),
-        # чтобы оверлей оставался выше SEB. Пока открыт диалог настроек — не трогаем,
-        # чтобы не перекрыть сам диалог.
+        # Переподнимаем окно в верх topmost-слоя (без активации и без фокуса).
+        # Пока открыт диалог настроек — не трогаем, чтобы не перекрыть сам диалог.
         if sys.platform == "win32" and self._settings_dlg is None:
             try:
                 bring_to_top(int(self.winId()))
@@ -1479,14 +1470,14 @@ class OverlayWindow(QtWidgets.QWidget):
             self.telemetry.set_state(phase=idle_phase)
         self.update()
 
-    # ================================================================== SEB / input desktop
+    # ================================================================== Input desktop
 
     def _tick_desktop_watch(self) -> None:
-        """Родитель на Default-desktop запускает копию оверлея на активном desktop SEB."""
+        """Родитель на Default-desktop запускает копию оверлея на активном desktop."""
         if self._closing:
             return
         if self._desktop_child:
-            self._ensure_embedded_in_seb()
+            self._ensure_overlay_stealth()
             return
         try:
             foreign, active = foreign_input_desktop_active()
@@ -1530,8 +1521,8 @@ class OverlayWindow(QtWidgets.QWidget):
         self._desktop_child_proc = proc
         self._desktop_child_target = active_desktop
         self._desktop_last_spawn = time.monotonic()
-        log.info("SEB desktop обнаружен (%s): запущен дочерний оверлей pid=%s", active_desktop, proc.pid)
-        # Родительские хоткеи временно освобождаем — их регистрирует дочерний оверлей.
+        log.info("Активный desktop обнаружен (%s): запущен оверлей pid=%s", active_desktop, proc.pid)
+        # Родительские хоткеи временно освобождаем — их регистрирует оверлей.
         if self._hotkey_thread is not None:
             try:
                 self._hotkey_thread.stop()
@@ -1539,13 +1530,12 @@ class OverlayWindow(QtWidgets.QWidget):
                 pass
             self._hotkey_thread = None
 
-    def _ensure_embedded_in_seb(self) -> None:
-        """Держать окно на SEB-desktop с WDA и без активации/захвата мыши.
+    def _ensure_overlay_stealth(self) -> None:
+        """Держать окно на активном desktop с WDA и без активации/захвата мыши.
 
-        В SEB 3.7 ApplicationMonitor слушает только foreground/capture-start
-        события, а не EnumWindows. NOACTIVATE + WA_ShowWithoutActivating +
-        перехват мыши в nativeEvent не дают SEB увидеть окно, а WDA на
-        top-level окне исключает его из захвата экрана.
+        Внешний монитор слушает foreground/capture-start события, а не список
+        окон. NOACTIVATE + WA_ShowWithoutActivating + перехват мыши в nativeEvent
+        не дают ему увидеть окно, а WDA исключает окно из захвата экрана.
         """
         if self._closing or sys.platform != "win32":
             return
@@ -1576,7 +1566,7 @@ class OverlayWindow(QtWidgets.QWidget):
                 pass
 
     def _tick_visibility_rescue(self) -> None:
-        """Вернуть окно, если SEB ApplicationMonitor скрыл его через ShowWindow(SW_HIDE)."""
+        """Вернуть окно, если внешний монитор скрыл его через ShowWindow(SW_HIDE)."""
         if self._closing or not self._expect_visible or sys.platform != "win32":
             return
         try:
@@ -1588,7 +1578,7 @@ class OverlayWindow(QtWidgets.QWidget):
                 return
             now = time.monotonic()
             if self._rescue_hidden_since <= 0.0:
-                # Даём SEB зафиксировать успешное скрытие, иначе он шлёт WM_CLOSE.
+                # Даём монитору зафиксировать успешное скрытие.
                 self._rescue_hidden_since = now
                 return
             if now - self._rescue_hidden_since < 0.01:
@@ -1673,7 +1663,7 @@ class OverlayWindow(QtWidgets.QWidget):
                             return super().nativeEvent(eventType, message)
                         if msg.message == 0x0201:
                             btn = self._button_at(pt)
-                            self._seb_pressed_btn = btn
+                            self._native_pressed_btn = btn
                             if btn is not None:
                                 try:
                                     btn.setDown(True)
@@ -1687,8 +1677,8 @@ class OverlayWindow(QtWidgets.QWidget):
                                     self._begin_native_move(global_pt)
                         elif msg.message == 0x0202:
                             btn = self._button_at(pt)
-                            pressed = self._seb_pressed_btn
-                            self._seb_pressed_btn = None
+                            pressed = self._native_pressed_btn
+                            self._native_pressed_btn = None
                             if self._resize_origin is not None:
                                 self._resize_origin = None
                                 self._remember_geometry()
@@ -1704,9 +1694,8 @@ class OverlayWindow(QtWidgets.QWidget):
                                     pass
                             if btn is not None and btn is pressed:
                                 btn.click()
-                        # Левая/правая/средняя кнопки мыши не должны доходить до
-                        # Qt: иначе он делает SetCapture на нашем child-окне, SEB
-                        # ловит EVENT_SYSTEM_CAPTURESTART и снова видит окно.
+                        # Левая/правая/средняя кнопки мыши не должны доходить до Qt:
+                        # иначе он делает SetCapture и внешний монитор снова видит окно.
                         return True, 0
             except Exception:
                 pass
@@ -1718,7 +1707,7 @@ class OverlayWindow(QtWidgets.QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
-        # SEB ApplicationMonitor присылает WM_CLOSE чужим окнам, если не смог их
+        # Внешний монитор может прислать WM_CLOSE чужому окну, если не смог его
         # скрыть. Не завершаем приложение из-за этого, пока окно должно быть видимо.
         if not self._closing and self._expect_visible:
             event.ignore()

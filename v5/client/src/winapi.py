@@ -163,7 +163,7 @@ def set_exstyle_flag(hwnd: int, flag: int, enabled: bool) -> None:
 
 
 def _set_affinity(hwnd: int, mode: int) -> bool:
-    """SetWindowDisplayAffinity с обходом ошибки 8 у layered-окон (WA_TranslucentBackground).
+    """SetWindowDisplayAffinity с обработкой ошибки 8 у layered-окон (WA_TranslucentBackground).
 
     Qt рисует прозрачные окна через WS_EX_LAYERED/UpdateLayeredWindow, и Windows
     может отказывать в WDA с ERROR_NOT_ENOUGH_MEMORY. Временно снимаем бит
@@ -623,7 +623,7 @@ def kill_previous_instances() -> int:
     return len(killed)
 
 
-# --------------------------------------------------------------------------- Desktops (SEB kiosk)
+# --------------------------------------------------------------------------- Desktops
 
 DESKTOP_READOBJECTS = 0x0001
 DESKTOP_CREATEWINDOW = 0x0002
@@ -664,8 +664,8 @@ def current_desktop_name() -> str:
 def _open_input_desktop():
     if not IS_WINDOWS or _user32 is None:
         return None
-    # CreateNewDesktop у Safe Exam Browser создаёт новый desktop; его можно
-    # открыть как input desktop. Для SetThreadDesktop нужен DESKTOP_CREATEWINDOW.
+    # Если приложение работает на отдельном desktop, его можно открыть как
+    # input desktop. Для SetThreadDesktop нужен DESKTOP_CREATEWINDOW.
     for access in (
         DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS,
         DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP,
@@ -759,7 +759,7 @@ def is_window_visible(hwnd: int) -> bool:
 
 
 def show_window_no_activate(hwnd: int) -> bool:
-    """Показать окно, не забирая фокус (нужно после того, как SEB скрыл окно)."""
+    """Показать окно, не забирая фокус после того, как его скрыли."""
     if not IS_WINDOWS or not hwnd or _user32 is None:
         return False
     try:
@@ -769,122 +769,6 @@ def show_window_no_activate(hwnd: int) -> bool:
         _user32.SetWindowPos(
             hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
         )
-        return True
-    except Exception:
-        return False
-
-
-def parent_window(hwnd: int) -> int:
-    if not IS_WINDOWS or not hwnd or _user32 is None:
-        return 0
-    try:
-        return int(_user32.GetParent(hwnd) or 0)
-    except Exception:
-        return 0
-
-
-def window_screen_rect(hwnd: int) -> tuple[int, int, int, int] | None:
-    if not IS_WINDOWS or not hwnd or _user32 is None:
-        return None
-    try:
-        rect = wintypes.RECT()
-        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return None
-        return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
-    except Exception:
-        return None
-
-
-def place_child_at_screen_rect(
-    hwnd: int, host_hwnd: int, left: int, top: int, right: int, bottom: int
-) -> bool:
-    """Переместить child-окно так, чтобы его экранные координаты были (left, top)."""
-    if not IS_WINDOWS or not hwnd or not host_hwnd or _user32 is None:
-        return False
-    try:
-        pt = wintypes.POINT(int(left), int(top))
-        _user32.MapWindowPoints(None, host_hwnd, ctypes.byref(pt), 1)
-        _user32.MoveWindow(
-            hwnd,
-            int(pt.x),
-            int(pt.y),
-            max(1, int(right - left)),
-            max(1, int(bottom - top)),
-            True,
-        )
-        _user32.SetWindowPos(
-            hwnd,
-            wintypes.HWND(HWND_TOP),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        return True
-    except Exception:
-        return False
-
-
-def find_seb_host_window() -> int:
-    """Найти главное окно SafeExamBrowser.Client на текущем desktop."""
-    if not IS_WINDOWS or _user32 is None:
-        return 0
-    best = 0
-    best_area = 0
-    try:
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def _cb(hwnd, _lp):
-            nonlocal best, best_area
-            try:
-                if not _user32.IsWindowVisible(hwnd):
-                    return True
-                cls_buf = ctypes.create_unicode_buffer(256)
-                _user32.GetClassNameW(hwnd, cls_buf, 256)
-                cls = cls_buf.value
-                if not cls.startswith("HwndWrapper[SafeExamBrowser.Client.exe"):
-                    return True
-                title_buf = ctypes.create_unicode_buffer(256)
-                _user32.GetWindowTextW(hwnd, title_buf, 256)
-                if title_buf.value.strip().lower() == "taskbar":
-                    return True
-                rect = wintypes.RECT()
-                _user32.GetWindowRect(hwnd, ctypes.byref(rect))
-                area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
-                if area > best_area:
-                    best = int(hwnd)
-                    best_area = area
-            except Exception:
-                pass
-            return True
-
-        _user32.EnumWindows(_cb, 0)
-    except Exception:
-        return 0
-    return best
-
-
-def embed_window_as_child(hwnd: int, host_hwnd: int) -> bool:
-    """Сделать наше окно дочерним окном SEB, чтобы EnumWindows его не видел."""
-    if not IS_WINDOWS or not hwnd or not host_hwnd or _user32 is None:
-        return False
-    try:
-        rect = wintypes.RECT()
-        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return False
-        w = max(1, rect.right - rect.left)
-        h = max(1, rect.bottom - rect.top)
-        style = int(_get_long(hwnd, GWL_STYLE))
-        new_style = (
-            style
-            & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)
-        ) | WS_CHILD
-        _set_long(hwnd, GWL_STYLE, new_style)
-        _user32.SetParent(hwnd, host_hwnd)
-        pt = wintypes.POINT(rect.left, rect.top)
-        _user32.MapWindowPoints(None, host_hwnd, ctypes.byref(pt), 1)
-        _user32.MoveWindow(hwnd, int(pt.x), int(pt.y), w, h, True)
-        set_exstyle_flag(hwnd, WS_EX_NOACTIVATE, True)
         return True
     except Exception:
         return False
