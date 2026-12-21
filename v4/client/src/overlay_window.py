@@ -65,6 +65,7 @@ from .prompts import SUBJECT_LABELS
 from .settings_dialog import SettingsDialog
 from .snip_overlay import SnipOverlay
 from .winapi import (
+    WS_EX_NOACTIVATE,
     WS_EX_TRANSPARENT,
     apply_capture_stealth,
     bring_to_top,
@@ -636,11 +637,21 @@ class OverlayWindow(QtWidgets.QWidget):
     logged_out = QtCore.Signal()
 
     def __init__(self, cfg: dict[str, Any] | None = None):
-        super().__init__(
-            None,
+        is_desktop_child = os.environ.get("NOITMO_DESKTOP_CHILD") == "1"
+        flags = (
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
-            | QtCore.Qt.WindowType.Tool,
+            | QtCore.Qt.WindowType.Tool
+        )
+        if is_desktop_child:
+            # На SEB-desktop нельзя забирать foreground: SEB ApplicationMonitor
+            # реагирует на смену foreground и тут же скрывает/закрывает окно,
+            # из-за чего не срабатывают кнопки. NOACTIVATE позволяет кликать
+            # по кнопкам, не активируя окно.
+            flags |= QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
+        super().__init__(
+            None,
+            flags,
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle(STEALTH_TITLE)
@@ -1588,6 +1599,10 @@ class OverlayWindow(QtWidgets.QWidget):
         super().showEvent(event)
         self._expect_visible = True
         apply_capture_stealth(self, bool(self.cfg["ui"].get("exclude_from_capture", True)))
+        if sys.platform == "win32" and self._desktop_child:
+            hwnd = int(self.winId())
+            if hwnd:
+                set_exstyle_flag(hwnd, WS_EX_NOACTIVATE, True)
         if not self._anim_timer.isActive():
             self._anim_timer.start()
         self._sync_click_timer()
@@ -1600,6 +1615,11 @@ class OverlayWindow(QtWidgets.QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        # SEB ApplicationMonitor присылает WM_CLOSE чужим окнам, если не смог их
+        # скрыть. Не завершаем приложение из-за этого, пока окно должно быть видимо.
+        if not self._closing and self._expect_visible:
+            event.ignore()
+            return
         if not self._closing:
             self.quit_app()
         event.accept()
@@ -1790,8 +1810,12 @@ class OverlayWindow(QtWidgets.QWidget):
         if x is None or y is None:
             x = sw - self._expanded_w - 28
             y = 32
-        x = max(l - 120, min(int(x), r - 180))
-        y = max(t, min(int(y), b - 60))
+        # Держим окно целиком в пределах виртуального экрана, чтобы оно не
+        # оказывалось под панелью задач / за экраном и кнопки оставались кликабельными.
+        w = max(MIN_EXPANDED_W, int(self._expanded_w))
+        h = max(PILL_HEIGHT, int(self._expanded_h))
+        x = max(l, min(int(x), max(l, r - w)))
+        y = max(t, min(int(y), max(t, b - h)))
         self.move(x, y)
 
     def _apply_opacity(self) -> None:
