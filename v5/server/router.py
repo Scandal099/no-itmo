@@ -162,6 +162,15 @@ class LLMRouter:
         self._openrouter_no_credits_until: float = 0.0
         self._direct_slow_until: dict[str, float] = {}
         self._session: aiohttp.ClientSession | None = None
+        self.on_error: Any = None
+
+    def _emit_error(self, category: str, title: str, detail: str, *, dedupe_key: str | None = None, cooldown_sec: float = 300.0) -> None:
+        cb = self.on_error
+        if callable(cb):
+            try:
+                cb(category, title, detail, dedupe_key=dedupe_key, cooldown_sec=cooldown_sec)
+            except Exception:
+                pass
 
     async def start(self) -> None:
         if self._session is None or self._session.closed:
@@ -523,6 +532,13 @@ class LLMRouter:
                         raw_err = (await resp.text())[:500]
                         if resp.status == 402 and not is_free_route:
                             self._openrouter_no_credits_until = time.monotonic() + 1800
+                            self._emit_error(
+                                "OpenRouter",
+                                f"Нет баланса / HTTP 402 ({route.model})",
+                                raw_err[:400],
+                                dedupe_key="openrouter_http_402",
+                                cooldown_sec=600.0,
+                            )
                             if self.gemini_api_keys or self.gemini_api_key:
                                 log.warning("OpenRouter HTTP 402 (нет баланса) — переключаюсь на прямой GEMINI_API_KEY.")
                                 async for chunk in self._stream_gemini_direct(
@@ -554,6 +570,13 @@ class LLMRouter:
                                 "OpenRouter %s HTTP %d — переключаюсь на прямой Google AI Studio (Helium).",
                                 route.model,
                                 resp.status,
+                            )
+                            self._emit_error(
+                                "OpenRouter",
+                                f"Аварийный откат на Gemini Direct ({route.model} · HTTP {resp.status})",
+                                raw_err[:400],
+                                dedupe_key=f"openrouter_fallback:{resp.status}",
+                                cooldown_sec=300.0,
                             )
                             async for chunk in self._stream_gemini_direct(
                                 route,

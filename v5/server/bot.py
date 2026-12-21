@@ -17,6 +17,7 @@ from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
     ChatMemberUpdated,
+    ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LabeledPrice,
@@ -27,9 +28,16 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from .admin_bot import _extract_forwarded_channel, notify_admin_text, notify_admin_ticket, set_active_admin_db
+from .admin_bot import (
+    _extract_forwarded_channel,
+    notify_admin_error,
+    notify_admin_text,
+    notify_admin_ticket,
+    set_active_admin_db,
+)
 from .db import (
     BYOK_PLAN_ENABLED,
+    MACOS_DOWNLOAD_ENABLED,
     PACK_PLAN_CODES,
     PLANS,
     REFERRAL_INVITEE_DISCOUNT_PCT,
@@ -265,15 +273,38 @@ async def run_bot(
         return links["mac_file_id"], links["mac_arm_dmg"]
 
     def _download_os_keyboard() -> InlineKeyboardMarkup:
+        mac_lbl = (
+            "🍎 macOS (Apple Silicon M1–M4 / Intel)"
+            if MACOS_DOWNLOAD_ENABLED
+            else "🍎 macOS · В разработке 🛠"
+        )
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🪟 Windows (10 / 11 · v5 Setup .exe)", callback_data="dl:win")],
-                [InlineKeyboardButton(text="🍎 macOS (Apple Silicon M1–M4 / Intel)", callback_data="dl:mac")],
+                [InlineKeyboardButton(text=mac_lbl, callback_data="dl:mac")],
                 [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
             ]
         )
 
     async def _deliver_download(uid: int, os_key: str, *, cb: CallbackQuery | None = None) -> None:
+        if os_key == "mac" and not MACOS_DOWNLOAD_ENABLED:
+            text_closed = (
+                "🍎 <b>NO ITMO для macOS — в разработке 🛠</b>\n\n"
+                "Мы готовим обновлённую версию под macOS. Как только выйдет — сразу сообщим в нашем Telegram-канале!\n\n"
+                "Сейчас доступна актуальная версия <b>NO ITMO v5.0.0 для Windows (10 / 11)</b> "
+                "с обходом <b>Safe Exam Browser (SEB)</b>."
+            )
+            kb_closed = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🪟 Скачать для Windows v5", callback_data="dl:win")],
+                    [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
+                ]
+            )
+            if cb is not None:
+                await _edit_or_clean(cb, text_closed, reply_markup=kb_closed)
+            else:
+                await _send_clean(uid, text_closed, reply_markup=kb_closed)
+            return
         links = resolve_download_links(db)
         fid, url = _download_target(os_key)
         is_win = os_key == "win"
@@ -287,7 +318,10 @@ async def run_bot(
                 "2️⃣ При первом запуске введите ваш <b>@username</b> и подтвердите вход в этом боте (логин сохранится на ПК).\n"
                 "3️⃣ Жмите <b>F8</b> (решить экран), <b>Alt+S</b> (выделить область) или <b>Alt+A</b> (слушать звук) — окно скрыто из захвата экрана, обходит <b>Safe Exam Browser (SEB)</b> и подходит для любых вузов и платформ (не только ИТМО)."
             )
-            other_btn = InlineKeyboardButton(text="🍎 Версия для macOS", callback_data="dl:mac")
+            other_btn = InlineKeyboardButton(
+                text=("🍎 Версия для macOS" if MACOS_DOWNLOAD_ENABLED else "🍎 macOS · В разработке"),
+                callback_data="dl:mac",
+            )
         else:
             title = "🍎 <b>NO ITMO v4.0.4 · macOS (Apple Silicon / Intel)</b>"
             steps = (
@@ -702,6 +736,20 @@ async def run_bot(
     _sub_mw = _SubscriptionGateMiddleware()
     dp.message.outer_middleware(_sub_mw)
     dp.callback_query.outer_middleware(_sub_mw)
+
+    @dp.errors()
+    async def on_bot_error(event: ErrorEvent) -> bool:
+        exc = event.exception
+        log.exception("Ошибка обработчика пользовательского бота: %s", exc)
+        await notify_admin_error(
+            "Telegram-бот",
+            f"Ошибка обработчика ({type(exc).__name__})",
+            str(exc),
+            dedupe_key=f"bot_err:{type(exc).__name__}",
+            cooldown_sec=180.0,
+            db=db,
+        )
+        return True
 
     @dp.my_chat_member()
     async def on_bot_channel_membership(event: ChatMemberUpdated) -> None:

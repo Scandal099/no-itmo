@@ -917,6 +917,40 @@ class ServerTests(unittest.TestCase):
                 delivered_chats = {m.get("chat_id") for m in tg_state["sent_messages"]}
                 self.assertIn(111001, delivered_chats)
                 self.assertIn(222002, delivered_chats)
+
+                # 5. Проверка алертов об ошибках с антиспамом + флага скрытия macOS
+                tg_state["sent_messages"].clear()
+                admin_bot._ERROR_ALERT_LAST.clear()
+                admin_bot._ERROR_ALERT_SUPPRESSED.clear()
+                ok_err1 = asyncio.run(
+                    admin_bot.notify_admin_error(
+                        "OpenRouter",
+                        "HTTP 402 Test",
+                        "insufficient credits",
+                        dedupe_key="test_err_402",
+                        cooldown_sec=300.0,
+                        db=self.db,
+                    )
+                )
+                self.assertTrue(ok_err1)
+                self.assertEqual({m.get("chat_id") for m in tg_state["sent_messages"]}, {111001, 222002})
+                # Повтор в пределах cooldown подавляется антиспамом
+                tg_state["sent_messages"].clear()
+                ok_err2 = asyncio.run(
+                    admin_bot.notify_admin_error(
+                        "OpenRouter",
+                        "HTTP 402 Test",
+                        "insufficient credits",
+                        dedupe_key="test_err_402",
+                        cooldown_sec=300.0,
+                        db=self.db,
+                    )
+                )
+                self.assertFalse(ok_err2)
+                self.assertEqual(len(tg_state["sent_messages"]), 0)
+
+                from server.db import MACOS_DOWNLOAD_ENABLED
+                self.assertFalse(MACOS_DOWNLOAD_ENABLED)
             finally:
                 if prev_admin is None:
                     os.environ.pop("ADMIN_TG_ID", None)

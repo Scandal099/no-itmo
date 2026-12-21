@@ -545,6 +545,14 @@
     document.getElementById("app-main").hidden = false;
     document.getElementById("live-chip").textContent = "ONLINE";
 
+    const macDlBlock = document.getElementById("mac-download-block");
+    const macGuideBlock = document.getElementById("mac-guide-block");
+    const macWipStrip = document.getElementById("mac-wip-strip");
+    const showMac = Boolean(d.macos_download_enabled);
+    if (macDlBlock) macDlBlock.hidden = !showMac;
+    if (macGuideBlock) macGuideBlock.hidden = !showMac;
+    if (macWipStrip) macWipStrip.hidden = showMac;
+
     const supLinkEl = document.getElementById("support-direct-link");
     if (supLinkEl && d.legal && d.legal.support_username) {
       const su = String(d.legal.support_username).replace(/^@+/, "");

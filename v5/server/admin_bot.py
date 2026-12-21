@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import os
+import time
 from typing import Any
 
 import aiohttp
@@ -95,6 +96,74 @@ async def notify_admin_text(text: str, *, db: Database | None = None) -> bool:
     except Exception as exc:  # noqa: BLE001
         log.warning("Не удалось отправить уведомление в админ-бот: %s", exc)
     return any_ok
+
+
+_ERROR_ALERT_LAST: dict[str, float] = {}
+_ERROR_ALERT_SUPPRESSED: dict[str, int] = {}
+
+
+async def notify_admin_error(
+    category: str,
+    title: str,
+    detail: str,
+    *,
+    dedupe_key: str | None = None,
+    cooldown_sec: float = 300.0,
+    db: Database | None = None,
+) -> bool:
+    """Отправить уведомление об ошибке сервера/ИИ/оплаты/бота всем создателям с антиспамом."""
+    key = (dedupe_key or f"{category}:{title}").strip().lower()[:140]
+    now = time.monotonic()
+    last = _ERROR_ALERT_LAST.get(key, 0.0)
+    if last > 0 and cooldown_sec > 0 and (now - last) < float(cooldown_sec):
+        _ERROR_ALERT_SUPPRESSED[key] = _ERROR_ALERT_SUPPRESSED.get(key, 0) + 1
+        return False
+    suppressed = _ERROR_ALERT_SUPPRESSED.pop(key, 0)
+    _ERROR_ALERT_LAST[key] = now
+    if len(_ERROR_ALERT_LAST) > 500:
+        cutoff = now - 3600.0
+        for k_old in [k for k, ts in _ERROR_ALERT_LAST.items() if ts < cutoff]:
+            _ERROR_ALERT_LAST.pop(k_old, None)
+            _ERROR_ALERT_SUPPRESSED.pop(k_old, None)
+    sup_line = f"\n<i>(подавлено повторов за паузу: {suppressed})</i>" if suppressed > 0 else ""
+    msg = (
+        f"🚨 <b>Ошибка · {html.escape(str(category)[:80])}</b>\n"
+        f"• <b>{html.escape(str(title)[:200])}</b>\n"
+        f"• Детали: <code>{html.escape(str(detail or '')[:900])}</code>"
+        f"{sup_line}"
+    )
+    return await notify_admin_text(msg, db=db)
+
+
+def fire_admin_error(
+    category: str,
+    title: str,
+    detail: str,
+    *,
+    dedupe_key: str | None = None,
+    cooldown_sec: float = 300.0,
+    db: Database | None = None,
+) -> None:
+    """Неблокирующий запуск notify_admin_error в текущем event loop (не тормозит ответы пользователям)."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _runner() -> None:
+        try:
+            await notify_admin_error(
+                category,
+                title,
+                detail,
+                dedupe_key=dedupe_key,
+                cooldown_sec=cooldown_sec,
+                db=db,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Ошибка фоновой отправки алерта админу: %s", exc)
+
+    loop.create_task(_runner())
 
 
 async def _probe_user_bot_channel_access(chat_id: str, probe_user_id: int) -> tuple[bool, str]:

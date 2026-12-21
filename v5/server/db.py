@@ -179,6 +179,8 @@ def is_member_status_subscribed(status: str, is_member: bool | None = None) -> b
 
 # Временное переключение тарифа «Свой API · Навсегда» (2500 ₽) — False скрывает его везде и синхронизирует витрину/документы
 BYOK_PLAN_ENABLED: bool = False
+# Временное переключение выдачи сборок macOS в боте и Mini App — False скрывает macOS и оставляет только Windows v5
+MACOS_DOWNLOAD_ENABLED: bool = False
 
 
 def is_plan_purchasable(code: str) -> bool:

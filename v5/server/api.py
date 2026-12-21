@@ -19,14 +19,15 @@ from urllib.parse import parse_qsl, unquote
 
 import aiohttp
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .admin_bot import notify_admin_ticket, set_active_admin_db
+from .admin_bot import fire_admin_error, notify_admin_error, notify_admin_ticket, set_active_admin_db
 from .db import (
     BYOK_PLAN_ENABLED,
     DEFAULT_REQUIRED_CHANNEL_URL,
+    MACOS_DOWNLOAD_ENABLED,
     PLANS,
     Database,
     apply_discount_to_plan,
@@ -217,6 +218,8 @@ def create_app(
     set_active_admin_db(db_inst)
     _seed_bootstrap_keys(db_inst)
     router_inst = router or LLMRouter()
+    if getattr(router_inst, "on_error", None) is None:
+        router_inst.on_error = lambda cat, title, detail, **kw: fire_admin_error(cat, title, detail, db=db_inst, **kw)
     gw_inst = gateways or PaymentGateways.from_env()
     treasury_inst = TreasuryEngine(db_inst, gw_inst, router_inst)
     admin_secret = os.getenv("ADMIN_SECRET", "").strip()
@@ -248,8 +251,16 @@ def create_app(
                             break
                         except asyncio.CancelledError:
                             raise
-                        except Exception:
+                        except Exception as exc:
                             log.exception("Встроенный пользовательский Telegram-бот упал — перезапуск через 5с.")
+                            await notify_admin_error(
+                                "Telegram-бот",
+                                "Пользовательский бот упал и перезапускается",
+                                f"{type(exc).__name__}: {exc}",
+                                dedupe_key="embedded_user_bot_crash",
+                                cooldown_sec=120.0,
+                                db=db_inst,
+                            )
                             await asyncio.sleep(5)
 
                 bot_task = asyncio.create_task(_bot_supervisor(), name="embedded-telegram-bot")
@@ -297,6 +308,19 @@ def create_app(
     app.state.router = router_inst
     app.state.gateways = gw_inst
     app.state.treasury = treasury_inst
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(request: Request, exc: Exception):
+        log.exception("Необработанная ошибка API %s %s", request.method, request.url.path)
+        fire_admin_error(
+            "API 500",
+            f"{request.method} {request.url.path}",
+            f"{type(exc).__name__}: {exc}",
+            dedupe_key=f"api500:{request.url.path}:{type(exc).__name__}",
+            cooldown_sec=180.0,
+            db=db_inst,
+        )
+        return JSONResponse(status_code=500, content={"detail": "Внутренняя ошибка сервера."})
 
     _ASSET_BUNDLE: dict[str, bytes] = {}
     _bundle_path = WEBAPP_DIR / "assets_bundle.json"
@@ -616,6 +640,7 @@ def create_app(
             },
             "plans": public_plans,
             "byok_plan_enabled": BYOK_PLAN_ENABLED,
+            "macos_download_enabled": MACOS_DOWNLOAD_ENABLED,
             "active_discount": active_disc,
             "referral": ref_stats,
             "api_url": pub_base,
@@ -808,6 +833,14 @@ def create_app(
                         payment_method=2,
                     )
                 except Exception as exc:
+                    fire_admin_error(
+                        "Оплата",
+                        f"Ошибка создания счёта Platega ({code})",
+                        str(exc),
+                        dedupe_key="pay_create:platega",
+                        cooldown_sec=180.0,
+                        db=db_inst,
+                    )
                     raise HTTPException(status_code=502, detail=f"Ошибка СБП (Platega): {exc}") from exc
                 inv_id = str(inv["invoice_id"])
                 pay_url = str(inv["pay_url"])
@@ -854,6 +887,14 @@ def create_app(
                     payload=f"{uid}:{code}",
                 )
             except Exception as exc:
+                fire_admin_error(
+                    "Оплата",
+                    f"Ошибка создания счёта CryptoBot ({code})",
+                    str(exc),
+                    dedupe_key="pay_create:cryptobot",
+                    cooldown_sec=180.0,
+                    db=db_inst,
+                )
                 raise HTTPException(status_code=502, detail=f"Ошибка @CryptoBot: {exc}") from exc
             inv_id = str(inv["invoice_id"])
             pay_url = inv.get("bot_invoice_url") or inv.get("pay_url") or ""
@@ -912,9 +953,26 @@ def create_app(
             ) as resp:
                 res = await resp.json(content_type=None)
         except Exception as exc:
+            fire_admin_error(
+                "Оплата",
+                f"Ошибка Telegram Stars createInvoiceLink ({code})",
+                str(exc),
+                dedupe_key="pay_create:stars",
+                cooldown_sec=180.0,
+                db=db_inst,
+            )
             raise HTTPException(status_code=502, detail=f"Ошибка Telegram API: {exc}") from exc
         if not res.get("ok") or not res.get("result"):
-            raise HTTPException(status_code=502, detail=str(res.get("description") or "Не удалось создать счёт Stars."))
+            desc_s = str(res.get("description") or "Не удалось создать счёт Stars.")
+            fire_admin_error(
+                "Оплата",
+                f"Отказ Telegram Stars ({code})",
+                desc_s,
+                dedupe_key="pay_create:stars_err",
+                cooldown_sec=180.0,
+                db=db_inst,
+            )
+            raise HTTPException(status_code=502, detail=desc_s)
         return {"ok": True, "provider": "stars", "invoice_link": res["result"], "price_stars": stars_amount, "discount_pct": eff["discount_pct"]}
 
     @app.post("/v1/webapp/check_invoice")
@@ -947,6 +1005,14 @@ def create_app(
         except HTTPException:
             raise
         except Exception as exc:
+            fire_admin_error(
+                "Оплата",
+                f"Ошибка проверки счёта ({prov})",
+                str(exc),
+                dedupe_key=f"pay_check:{prov}",
+                cooldown_sec=180.0,
+                db=db_inst,
+            )
             raise HTTPException(status_code=502, detail=f"Не удалось проверить оплату: {exc}") from exc
 
         if status != "paid":
@@ -1458,6 +1524,14 @@ def create_app(
                             db_inst.refund_credit(key, eff_mode)
                         elapsed_ms = int((time.monotonic() - started) * 1000)
                         db_inst.log_usage(key, hwid, eff_mode, model_used, elapsed_ms, ok=False)
+                        fire_admin_error(
+                            "ИИ / OpenRouter",
+                            f"Сбой /v1/solve (mode={eff_mode}, HTTP {exc.status_code})",
+                            str(exc),
+                            dedupe_key=f"solve_upstream:{eff_mode}:{exc.status_code}",
+                            cooldown_sec=180.0,
+                            db=db_inst,
+                        )
                         err_payload = {"type": "error", "message": str(exc)}
                         yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                     except Exception as exc:  # noqa: BLE001
@@ -1465,6 +1539,14 @@ def create_app(
                         if not got_delta and not refunded:
                             refunded = True
                             db_inst.refund_credit(key, eff_mode)
+                        fire_admin_error(
+                            "ИИ / Сервер",
+                            f"Непредвиденная ошибка /v1/solve ({eff_mode})",
+                            f"{type(exc).__name__}: {exc}",
+                            dedupe_key=f"solve_exc:{type(exc).__name__}",
+                            cooldown_sec=180.0,
+                            db=db_inst,
+                        )
                         err_payload = {"type": "error", "message": f"Ошибка сервера: {exc}"}
                         yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
             finally:

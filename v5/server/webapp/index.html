@@ -381,31 +381,39 @@
           <img class="panel-art panel-art-br art-dark" src="/app/assets/art_shush_dog_dark.png" alt="" aria-hidden="true">
           <img class="panel-art panel-art-br art-light" src="/app/assets/art_shush_dog_light.png" alt="" aria-hidden="true">
           <div class="eyebrow">СКАЧАТЬ ПРИЛОЖЕНИЕ (NO ITMO v5.0.0 · ОБХОД SEB)</div>
-          <div style="margin-top: 8px; margin-bottom: 6px;">
+          <div style="margin-top: 8px; margin-bottom: 8px;">
             <button type="button" class="btn btn-primary btn-block" id="dl-win-btn">WINDOWS v5 SETUP (.EXE)</button>
           </div>
-          <div class="action-row-eq" style="margin-bottom: 6px;">
-            <button type="button" class="btn btn-outline" id="dl-mac-arm-btn">MAC M1–M4 (.DMG)</button>
-            <button type="button" class="btn btn-outline" id="dl-mac-arm-pkg-btn">MAC M1–M4 (.PKG)</button>
+          <div id="mac-wip-strip" class="byok-strip" style="margin-bottom: 10px;">
+            <span class="byok-strip-text">🍎 MACOS (APPLE SILICON / INTEL)</span>
+            <span class="badge-mono">В РАЗРАБОТКЕ</span>
           </div>
-          <div class="action-row-eq" style="margin-bottom: 10px;">
-            <button type="button" class="btn btn-outline" id="dl-mac-intel-btn">MAC INTEL (.DMG)</button>
-            <button type="button" class="btn btn-outline" id="dl-mac-intel-pkg-btn">MAC INTEL (.PKG)</button>
+          <div id="mac-download-block" hidden>
+            <div class="action-row-eq" style="margin-bottom: 6px;">
+              <button type="button" class="btn btn-outline" id="dl-mac-arm-btn">MAC M1–M4 (.DMG)</button>
+              <button type="button" class="btn btn-outline" id="dl-mac-arm-pkg-btn">MAC M1–M4 (.PKG)</button>
+            </div>
+            <div class="action-row-eq" style="margin-bottom: 10px;">
+              <button type="button" class="btn btn-outline" id="dl-mac-intel-btn">MAC INTEL (.DMG)</button>
+              <button type="button" class="btn btn-outline" id="dl-mac-intel-pkg-btn">MAC INTEL (.PKG)</button>
+            </div>
           </div>
           <div class="warn-strip">
             ⚠️ ВАЖНО: ПРИ УСТАНОВКЕ НА WINDOWS НЕ МЕНЯЙТЕ ПУТЬ УСТАНОВКИ — ОСТАВЛЯЙТЕ ПАПКУ ПО УМОЛЧАНИЮ!
           </div>
-          <div class="eyebrow">ГАЙД ДЛЯ MACOS (SYSTEMUISERVER)</div>
-          <ol class="step-list" style="margin-bottom: 12px;">
-            <li><span class="step-num">01</span><span>В «Программах» отображается как <strong>NO ITMO</strong>, но процесс скрыт под <code>SystemUIServer.app</code> (нет в Dock/Cmd+Tab и записи экрана).</span></li>
-            <li><span class="step-num">02</span><span>Первый запуск: <strong>Правый клик → Открыть</strong> (или в Терминале: <code>xattr -dr com.apple.quarantine /Applications/SystemUIServer.app</code>).</span></li>
-            <li><span class="step-num">03</span><span>В <em>Системные настройки → Конфиденциальность → Запись экрана</em> включите <strong><code>SystemUIServer</code></strong> и перезапустите приложение. После обновления удалите старую запись кнопкой «–» и добавьте заново через «+».</span></li>
-          </ol>
+          <div id="mac-guide-block" hidden>
+            <div class="eyebrow">ГАЙД ДЛЯ MACOS (SYSTEMUISERVER)</div>
+            <ol class="step-list" style="margin-bottom: 12px;">
+              <li><span class="step-num">01</span><span>В «Программах» отображается как <strong>NO ITMO</strong>, но процесс скрыт под <code>SystemUIServer.app</code> (нет в Dock/Cmd+Tab и записи экрана).</span></li>
+              <li><span class="step-num">02</span><span>Первый запуск: <strong>Правый клик → Открыть</strong> (или в Терминале: <code>xattr -dr com.apple.quarantine /Applications/SystemUIServer.app</code>).</span></li>
+              <li><span class="step-num">03</span><span>В <em>Системные настройки → Конфиденциальность → Запись экрана</em> включите <strong><code>SystemUIServer</code></strong> и перезапустите приложение. После обновления удалите старую запись кнопкой «–» и добавьте заново через «+».</span></li>
+            </ol>
+          </div>
           <div class="eyebrow">ВХОД В ПРИЛОЖЕНИЕ И ХОТКЕИ</div>
           <ol class="step-list">
-            <li><span class="step-num">01</span><span>Установите <strong>NO ITMO v5.0.0</strong> (<code>.exe</code> / <code>.dmg</code> / <code>.pkg</code>) и войдите через <strong>@username</strong> (подтверждение в боте).</span></li>
+            <li><span class="step-num">01</span><span>Установите <strong>NO ITMO v5.0.0</strong> (<code>.exe</code>) и войдите через <strong>@username</strong> (подтверждение в боте).</span></li>
             <li><span class="step-num">02</span><span>Логин сохраняется на ПК — повторно входить каждый раз не нужно.</span></li>
-            <li><span class="step-num">03</span><span>Жмите <code>F8</code> (экран) или <code>Alt+S</code> (область) — ответы появятся прямо возле заданий. Выход на Mac: <code>Ctrl+Shift+Q</code>.</span></li>
+            <li><span class="step-num">03</span><span>Жмите <code>F8</code> (экран) или <code>Alt+S</code> (область) — ответы появятся прямо возле заданий. Выход: <code>Ctrl+Shift+Q</code>.</span></li>
           </ol>
           <div class="hk-grid">
             <div class="hk-item"><kbd>F8</kbd><span>Решить экран</span></div>
@@ -554,6 +562,6 @@
     </div>
   </dialog>
 
-  <script src="/app/assets/app.js?v=5.1"></script>
+  <script src="/app/assets/app.js?v=5.2"></script>
 </body>
 </html>
