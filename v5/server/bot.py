@@ -249,7 +249,7 @@ async def run_bot(
     admin_id = int(os.getenv("ADMIN_TG_ID", "0") or 0)
     awaiting_ticket_users: set[int] = set()
     awaiting_promo_users: set[int] = set()
-    _sub_cache: dict[int, tuple[bool, float]] = {}
+    _sub_cache: dict[tuple[str, int], tuple[bool, float]] = {}
     _last_sub_err_alert: list[float] = [0.0]
     pending_sub_actions: dict[int, dict[str, Any]] = {}
 
@@ -468,8 +468,8 @@ async def run_bot(
         title = html.escape(str(ch.get("title") or "NO ITMO"))
         ch_url = str(ch.get("url") or "https://t.me/+Cl1HqDoYP38zMmUy")
         text = (
-            f"🔒 <b>Подпишитесь на канал {title}</b>\n\n"
-            "Чтобы пользоваться ботом, скачать <b>NO ITMO v5</b> и забрать бесплатный тест (12 решений), "
+            f"🔒 <b>Обязательная подписка на канал {title}</b>\n\n"
+            "Чтобы пользоваться <b>NO ITMO v5</b> (ботом, Mini App и приложением на ПК — включая уже зарегистрированные аккаунты), "
             "подпишитесь на наш Telegram-канал — там выходят обновления, новости и раздачи промокодов.\n\n"
             "После подписки нажмите <b>«✅ Проверить подписку»</b> ниже."
         )
@@ -490,9 +490,10 @@ async def run_bot(
         ch = resolve_required_channel(db)
         if not ch["active"]:
             return True, ch
+        cache_key = (str(ch["chat_id"]), int(uid))
         now = time.monotonic()
         if not force:
-            cached = _sub_cache.get(uid)
+            cached = _sub_cache.get(cache_key)
             if cached and cached[0] and now < cached[1]:
                 return True, ch
         raw_cid = ch["chat_id"]
@@ -502,7 +503,7 @@ async def run_bot(
         except Exception as exc:  # noqa: BLE001
             err_low = str(exc).lower()
             if any(k in err_low for k in ("user not found", "participant_id_invalid", "user_id_invalid")):
-                _sub_cache.pop(uid, None)
+                _sub_cache.pop(cache_key, None)
                 return False, ch
             log.warning("Ошибка проверки подписки для uid=%s в %s: %s", uid, raw_cid, exc)
             if any(
@@ -531,9 +532,9 @@ async def run_bot(
         is_mem = getattr(member, "is_member", None)
         subscribed = is_member_status_subscribed(status_val, is_mem)
         if subscribed:
-            _sub_cache[uid] = (True, now + 20.0)
+            _sub_cache[cache_key] = (True, now + 10.0)
         else:
-            _sub_cache.pop(uid, None)
+            _sub_cache.pop(cache_key, None)
         return subscribed, ch
 
     def _parse_ref_arg(arg: str) -> int:
@@ -852,6 +853,19 @@ async def run_bot(
                 r_text, r_kb = _referral_screen_content(uid)
                 await _edit_or_clean(cb, r_text, reply_markup=r_kb)
                 return
+            if pdata.startswith("auth_ok:"):
+                req_id = pdata.split(":", 1)[1]
+                ok_a, msg_a, data_a = db.approve_tg_auth_request(req_id, uid)
+                if ok_a:
+                    dev_name = html.escape(str((data_a or {}).get("request", {}).get("device_name") or "ПК")[:60])
+                    await _edit_or_clean(
+                        cb,
+                        f"✅ <b>{msg_a}</b>\n\n"
+                        f"💻 Устройство <b>{dev_name}</b> подключено к вашему аккаунту.\n"
+                        "Можно возвращаться в приложение <b>NO ITMO</b> — вход уже выполнен.",
+                        reply_markup=_menu_for(uid),
+                    )
+                    return
         await _edit_or_clean(cb, _welcome_html(), reply_markup=_menu_for(uid))
 
     @dp.message(Command("test_sub"))

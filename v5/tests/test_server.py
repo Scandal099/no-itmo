@@ -763,8 +763,8 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(resolve_required_channel(self.db)["active"])
         self.db.set_setting("req_channel_enabled", "1")
 
-        # 3. Проверка Mini App API (/v1/webapp/bootstrap и /v1/webapp/trial) через локальный мок Telegram Bot API
-        tg_state = {"mode": "left", "calls": 0}
+        # 3. Проверка Mini App API и десктопных эндпоинтов (включая уже зарегистрированных) через мок Telegram Bot API
+        tg_state = {"mode": "left", "calls": 0, "sent_messages": []}
 
         class MockTgHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -781,6 +781,17 @@ class ServerTests(unittest.TestCase):
                 else:
                     body = {"ok": False, "error_code": 400, "description": "Bad Request: member list is inaccessible"}
                 raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                tg_state["sent_messages"].append(payload)
+                raw = json.dumps({"ok": True, "result": {"message_id": 9001}}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -811,8 +822,10 @@ class ServerTests(unittest.TestCase):
                 r1 = client.get("/v1/webapp/bootstrap", headers=hdrs)
                 self.assertEqual(r1.status_code, 200)
                 self.assertTrue(r1.json()["sub_required"])
+                self.assertIsNone(r1.json()["license"])
                 self.assertEqual(r1.json()["sub_channel_url"], DEFAULT_REQUIRED_CHANNEL_URL)
                 self.assertEqual(client.post("/v1/webapp/trial", headers=hdrs).status_code, 403)
+                self.assertEqual(client.post("/v1/webapp/buy", headers=hdrs, json={"plan": "starter", "provider": "sbp"}).status_code, 403)
 
                 # Подписался -> ?check_sub=1 мгновенно снимает блок и /trial проходит (200)
                 tg_state["mode"] = "member"
@@ -821,6 +834,54 @@ class ServerTests(unittest.TestCase):
                 self.assertFalse(r2.json()["sub_required"])
                 r_tr = client.post("/v1/webapp/trial", headers=hdrs)
                 self.assertEqual(r_tr.status_code, 200)
+                lic_key = r_tr.json()["license"]["license_key"]
+                credits_before = int(r_tr.json()["license"]["credits_left"])
+                pc_hdrs = {"Authorization": f"Bearer {lic_key}", "X-Device-HWID": "hwid-sub-existing-1"}
+
+                # Пока подписан — десктопный /v1/me и /v1/auth/activate работают
+                self.assertEqual(client.get("/v1/me", headers=pc_hdrs).status_code, 200)
+                self.assertEqual(
+                    client.post("/v1/auth/activate", json={"license_key": lic_key, "hwid": "hwid-sub-existing-1"}).status_code,
+                    200,
+                )
+
+                # УЖЕ ЗАРЕГИСТРИРОВАННЫЙ пользователь отписался от ТГК -> блокируется везде (Mini App + ПК + логин), кредиты НЕ списываются
+                tg_state["mode"] = "left"
+                r_unsub_boot = client.get("/v1/webapp/bootstrap", headers=hdrs)
+                self.assertEqual(r_unsub_boot.status_code, 200)
+                self.assertTrue(r_unsub_boot.json()["sub_required"])
+                self.assertIsNone(r_unsub_boot.json()["license"])
+                self.assertEqual(client.post("/v1/webapp/reset_hwid", headers=hdrs).status_code, 403)
+                self.assertEqual(client.get("/v1/webapp/tickets", headers=hdrs).status_code, 403)
+
+                r_me_unsub = client.get("/v1/me", headers=pc_hdrs)
+                self.assertEqual(r_me_unsub.status_code, 403)
+                self.assertIn(DEFAULT_REQUIRED_CHANNEL_URL, r_me_unsub.json()["detail"])
+
+                r_act_unsub = client.post("/v1/auth/activate", json={"license_key": lic_key, "hwid": "hwid-sub-existing-1"})
+                self.assertEqual(r_act_unsub.status_code, 403)
+
+                r_tg_unsub = client.post("/v1/auth/tg/start", json={"username": "sub_tester", "hwid": "hwid-sub-existing-2"})
+                self.assertEqual(r_tg_unsub.status_code, 403)
+                self.assertIn(DEFAULT_REQUIRED_CHANNEL_URL, r_tg_unsub.json()["detail"])
+                self.assertTrue(any(m.get("chat_id") == 771122 for m in tg_state["sent_messages"]))
+
+                r_solve_unsub = client.post(
+                    "/v1/solve",
+                    headers=pc_hdrs,
+                    json={"image_b64": base64.b64encode(b"fake-screenshot-bytes-for-test").decode(), "mode": "fast"},
+                )
+                self.assertEqual(r_solve_unsub.status_code, 403)
+                self.assertIn(DEFAULT_REQUIRED_CHANNEL_URL, r_solve_unsub.json()["detail"])
+                # Кредиты не списались
+                self.assertEqual(int(self.db.get_license(lic_key)["credits_left"]), credits_before)
+
+                # Вернулся в канал -> доступ сразу восстановлен
+                tg_state["mode"] = "member"
+                self.assertEqual(client.get("/v1/me", headers=pc_hdrs).status_code, 200)
+                r_back_boot = client.get("/v1/webapp/bootstrap", headers=hdrs)
+                self.assertFalse(r_back_boot.json()["sub_required"])
+                self.assertEqual(r_back_boot.json()["license"]["license_key"], lic_key)
 
                 # Ошибка прав администратора (member list is inaccessible) -> мягкий fail-open (не ломает пользователей)
                 tg_state["mode"] = "no_admin"

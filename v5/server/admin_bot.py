@@ -429,7 +429,7 @@ async def run_admin_bot(
     def _channel_status_panel() -> tuple[str, InlineKeyboardMarkup]:
         ch = resolve_required_channel(db)
         if ch["active"]:
-            st_badge = "🟢 АКТИВНА (автопроверка работает)"
+            st_badge = "🟢 АКТИВНА (бот, Mini App и приложение на ПК — для новых и уже зарегистрированных)"
         elif ch["enabled"]:
             st_badge = "🟡 ВКЛЮЧЕНА, НО ID КАНАЛА ЕЩЁ НЕ ПРИВЯЗАН"
         else:

@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from .admin_bot import notify_admin_ticket
 from .db import (
     BYOK_PLAN_ENABLED,
+    DEFAULT_REQUIRED_CHANNEL_URL,
     PLANS,
     Database,
     apply_discount_to_plan,
@@ -223,6 +224,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await router_inst.start()
+        ch_boot = resolve_required_channel(db_inst)
+        log.info(
+            "Обязательная подписка на ТГК: active=%s enabled=%s chat_id=%s url=%s",
+            ch_boot["active"],
+            ch_boot["enabled"],
+            ch_boot["chat_id"] or "<НЕ ПРИВЯЗАН>",
+            ch_boot["url"],
+        )
         bot_task: asyncio.Task[None] | None = None
         admin_bot_task: asyncio.Task[None] | None = None
         if db is None and os.getenv("DISABLE_EMBEDDED_BOT", "").strip() != "1":
@@ -389,7 +398,15 @@ def create_app(
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         return verify_telegram_init_data(x_telegram_init_data or "", bot_token)
 
-    _webapp_sub_cache: dict[int, tuple[bool, float]] = {}
+    _webapp_sub_cache: dict[tuple[str, int], tuple[bool, float]] = {}
+
+    def _sub_required_detail(ch_cfg: dict[str, Any]) -> str:
+        url = str(ch_cfg.get("url") or DEFAULT_REQUIRED_CHANNEL_URL).strip()
+        title = str(ch_cfg.get("title") or "NO ITMO").strip()
+        return (
+            f"Для использования NO ITMO требуется подписка на Telegram-канал «{title}»: {url} — "
+            "подпишитесь и повторите действие."
+        )
 
     async def _check_webapp_subscription(uid: int, *, force: bool = False) -> tuple[bool, dict[str, Any]]:
         ch = resolve_required_channel(db_inst)
@@ -398,9 +415,10 @@ def create_app(
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         if not bot_token:
             return True, ch
+        cache_key = (str(ch["chat_id"]), int(uid))
         now = time.monotonic()
         if not force:
-            cached = _webapp_sub_cache.get(uid)
+            cached = _webapp_sub_cache.get(cache_key)
             if cached and cached[0] and now < cached[1]:
                 return True, ch
         tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
@@ -420,16 +438,68 @@ def create_app(
             r_obj = res.get("result") or {}
             subscribed = is_member_status_subscribed(str(r_obj.get("status") or ""), r_obj.get("is_member"))
             if subscribed:
-                _webapp_sub_cache[uid] = (True, now + 20.0)
+                _webapp_sub_cache[cache_key] = (True, now + 10.0)
             else:
-                _webapp_sub_cache.pop(uid, None)
+                _webapp_sub_cache.pop(cache_key, None)
             return subscribed, ch
         desc = str((res or {}).get("description") if isinstance(res, dict) else "").lower()
         if any(k in desc for k in ("user not found", "participant_id_invalid", "user_id_invalid")):
-            _webapp_sub_cache.pop(uid, None)
+            _webapp_sub_cache.pop(cache_key, None)
             return False, ch
         log.warning("Mini App getChatMember отказ (%s) — мягкий режим.", desc[:160])
         return True, ch
+
+    async def _require_channel_sub_for_uid(uid: int | None, *, force: bool = False) -> None:
+        if not uid or int(uid) <= 0:
+            return
+        is_sub, ch_cfg = await _check_webapp_subscription(int(uid), force=force)
+        if not is_sub:
+            raise HTTPException(status_code=403, detail=_sub_required_detail(ch_cfg))
+
+    async def _require_channel_sub_for_license(lic: dict[str, Any] | None, *, force: bool = False) -> None:
+        if not lic:
+            return
+        tg_uid = int(lic.get("tg_user_id") or 0)
+        if tg_uid > 0:
+            await _require_channel_sub_for_uid(tg_uid, force=force)
+
+    async def _send_tg_sub_prompt(uid: int, ch_cfg: dict[str, Any]) -> None:
+        bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        if not bot_token or uid <= 0:
+            return
+        tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+        title = html.escape(str(ch_cfg.get("title") or "NO ITMO"))
+        ch_url = str(ch_cfg.get("url") or DEFAULT_REQUIRED_CHANNEL_URL).strip()
+        tg_payload = {
+            "chat_id": int(uid),
+            "text": (
+                f"🔒 <b>Обязательная подписка на канал {title}</b>\n\n"
+                "Для входа и продолжения работы в <b>NO ITMO</b> (включая уже зарегистрированные аккаунты) "
+                "подпишитесь на наш Telegram-канал — затем нажмите <b>«✅ Проверить подписку»</b> или повторите вход в приложении."
+            ),
+            "parse_mode": "HTML",
+            "reply_markup": {
+                "inline_keyboard": [
+                    [{"text": "📢 Подписаться на канал", "url": ch_url}],
+                    [{"text": "✅ Проверить подписку", "callback_data": "check_sub"}],
+                ]
+            },
+        }
+        try:
+            await router_inst.start()
+            assert router_inst._session is not None
+            async with router_inst._session.post(
+                f"{tg_base}/bot{bot_token}/sendMessage",
+                json=tg_payload,
+                timeout=aiohttp.ClientTimeout(total=6),
+            ) as resp:
+                res = await resp.json(content_type=None)
+                if isinstance(res, dict) and res.get("ok"):
+                    mid = int(((res.get("result") or {}).get("message_id")) or 0)
+                    if mid > 0:
+                        db_inst.add_bot_message(uid, mid)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Не удалось отправить напоминание о подписке uid=%s: %s", uid, exc)
 
     async def _notify_referral_reward_http(completed: dict[str, Any] | None) -> None:
         if not completed:
@@ -489,8 +559,8 @@ def create_app(
         uname = str(tg_user.get("username") or "").strip()
         fname = str(tg_user.get("first_name") or "").strip()
         db_inst.upsert_tg_user(uid, uname, fname)
-        is_sub, ch_cfg = await _check_webapp_subscription(uid, force=bool(check_sub))
-        lic = db_inst.get_user_license(uid)
+        is_sub, ch_cfg = await _check_webapp_subscription(uid, force=True)
+        lic = db_inst.get_user_license(uid) if is_sub else None
         pctx = db_inst.get_user_pricing_context(uid)
         active_disc = pctx["discount"]
         bot_u = os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@")
@@ -530,9 +600,9 @@ def create_app(
                 "first_name": fname,
             },
             "has_used_trial": db_inst.has_used_trial(uid),
-            "license": _public_license(lic) if lic else None,
-            "devices": devices_list,
-            "pending_logins": db_inst.get_pending_tg_auth_requests(uid),
+            "license": _public_license(lic) if (is_sub and lic) else None,
+            "devices": devices_list if is_sub else [],
+            "pending_logins": db_inst.get_pending_tg_auth_requests(uid) if is_sub else [],
             "byok_hosts": {
                 "gemini": f"{pub_base}/byok/gemini",
                 "openrouter": f"{pub_base}/byok/openrouter/v1",
@@ -557,7 +627,7 @@ def create_app(
                 "download_mac_tg_file": bool(dl["mac_file_id"]),
             },
             "bot_username": os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@"),
-            "tickets": db_inst.list_user_tickets(uid),
+            "tickets": db_inst.list_user_tickets(uid) if is_sub else [],
             "legal": get_support_config(),
             "platega_enabled": gw_inst.platega.enabled,
             "crystalpay_enabled": False,
@@ -615,6 +685,7 @@ def create_app(
     @app.post("/v1/webapp/reset_hwid")
     async def webapp_reset_hwid(tg_user: dict[str, Any] = Depends(require_webapp_user)) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        await _require_channel_sub_for_uid(uid)
         lic = db_inst.get_user_license(uid)
         if not lic:
             raise HTTPException(status_code=404, detail="Активный ключ не найден.")
@@ -626,6 +697,7 @@ def create_app(
     @app.get("/v1/webapp/tickets")
     async def webapp_tickets(tg_user: dict[str, Any] = Depends(require_webapp_user)) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        await _require_channel_sub_for_uid(uid)
         return {"ok": True, "tickets": db_inst.list_user_tickets(uid)}
 
     _ticket_rate: dict[int, deque[float]] = {}
@@ -636,6 +708,7 @@ def create_app(
         tg_user: dict[str, Any] = Depends(require_webapp_user),
     ) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        await _require_channel_sub_for_uid(uid)
         now_m = time.monotonic()
         if len(_ticket_rate) > 5000:
             stale_u = [k for k, dq in _ticket_rate.items() if not dq or now_m - dq[-1] > 3600.0]
@@ -690,6 +763,7 @@ def create_app(
         tg_user: dict[str, Any] = Depends(require_webapp_user),
     ) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        await _require_channel_sub_for_uid(uid)
         if db_inst.is_user_banned(uid):
             raise HTTPException(status_code=403, detail="Аккаунт заблокирован. Обратитесь в поддержку.")
         code = req.plan
@@ -956,6 +1030,9 @@ def create_app(
 
     @app.post("/v1/auth/activate")
     async def activate(req: ActivateRequest) -> dict[str, Any]:
+        lic_pre = db_inst.get_license(req.license_key)
+        if lic_pre is not None:
+            await _require_channel_sub_for_license(lic_pre, force=True)
         ok, err, lic = db_inst.activate_device(req.license_key, req.hwid, req.device_name)
         if not ok or lic is None:
             raise HTTPException(status_code=403, detail=err)
@@ -981,7 +1058,12 @@ def create_app(
 
         user = db_inst.find_tg_user(raw_user)
         if user:
-            existing_lic = db_inst.get_user_license(int(user["tg_user_id"]))
+            uid_found = int(user["tg_user_id"])
+            is_sub, ch_cfg = await _check_webapp_subscription(uid_found, force=True)
+            if not is_sub:
+                await _send_tg_sub_prompt(uid_found, ch_cfg)
+                raise HTTPException(status_code=403, detail=_sub_required_detail(ch_cfg))
+            existing_lic = db_inst.get_user_license(uid_found)
             if existing_lic is not None:
                 if existing_lic.get("status") != "active":
                     raise HTTPException(
@@ -1112,7 +1194,7 @@ def create_app(
             "openai_host": f"{pub_base}/byok/openai/v1",
         }
 
-    def _require_byok_headers(
+    async def _require_byok_headers(
         x_license_key: str | None = Header(default=None, alias="X-License-Key"),
         x_device_hwid: str | None = Header(default=None, alias="X-Device-HWID"),
         authorization: str | None = Header(default=None),
@@ -1132,6 +1214,7 @@ def create_app(
         if not ok:
             code = 429 if "частые" in err.lower() else 403
             raise HTTPException(status_code=code, detail=err)
+        await _require_channel_sub_for_license(_lic)
         return lic_key, hwid
 
     _MAX_PROXY_REQ_BYTES = 25 * 1024 * 1024
@@ -1290,6 +1373,9 @@ def create_app(
     @app.get("/v1/me")
     async def me(auth: tuple[str, str] = Depends(require_auth)) -> dict[str, Any]:
         key, hwid = auth
+        lic_pre = db_inst.get_license(key)
+        if lic_pre is not None:
+            await _require_channel_sub_for_license(lic_pre, force=True)
         ok, err, lic = db_inst.activate_device(key, hwid)
         if not ok or lic is None:
             raise HTTPException(status_code=403, detail=err)
@@ -1301,6 +1387,9 @@ def create_app(
         eff_mode = "fast" if req.mode == "balanced" else req.mode
         if solve_sem.locked():
             raise HTTPException(status_code=503, detail="Сервер временно перегружен, повторите через 2 секунды.")
+        lic_pre = db_inst.get_license(key)
+        if lic_pre is not None:
+            await _require_channel_sub_for_license(lic_pre)
         ok, err, lic = db_inst.consume_credit(key, hwid, eff_mode)
         if not ok or lic is None:
             low_e = err.lower()
@@ -1539,7 +1628,13 @@ def create_app(
         stats = db_inst.stats_summary()
         credits = await router_inst.fetch_openrouter_credits()
         treasury_snap = await treasury_inst.get_status_snapshot()
-        return {"ok": True, "stats": stats, "openrouter_credits": credits, "treasury": treasury_snap}
+        return {
+            "ok": True,
+            "stats": stats,
+            "openrouter_credits": credits,
+            "treasury": treasury_snap,
+            "required_channel": resolve_required_channel(db_inst),
+        }
 
     @app.get("/v1/admin/treasury", dependencies=[Depends(require_admin)])
     async def admin_treasury() -> dict[str, Any]:
