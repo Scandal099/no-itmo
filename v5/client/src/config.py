@@ -131,7 +131,7 @@ DEFAULTS: dict[str, Any] = {
     "capture_scope": "active_window",  # "active_window" | "active_monitor" | "all_monitors"
     "image_max_side": 1920,
     "jpeg_quality": 90,
-    "anchors_enabled": True,
+    "anchors_enabled": False,
     "with_explanations": True,
     "auto_enabled": False,
     "auto_mode": "on_change",  # "on_change" (умный при смене задания) | "timer" (строго каждые N сек)
@@ -203,7 +203,12 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
 
     cfg["image_max_side"] = int(max(640, min(2560, int(cfg.get("image_max_side", 1920)))))
     cfg["jpeg_quality"] = int(max(50, min(95, int(cfg.get("jpeg_quality", 90)))))
-    cfg["anchors_enabled"] = bool(cfg.get("anchors_enabled", True))
+    cfg["anchors_enabled"] = bool(cfg.get("anchors_enabled", False))
+    # Однократная миграция для v5: плавающие ответы по умолчанию выключены,
+    # но пользователь может включить их в настройках (маркер сохраняет выбор).
+    if not cfg.get("_anchors_off_default_v5"):
+        cfg["anchors_enabled"] = False
+        cfg["_anchors_off_default_v5"] = True
     cfg["with_explanations"] = bool(cfg.get("with_explanations", True))
     cfg["auto_enabled"] = bool(cfg.get("auto_enabled", False))
     cfg["auto_mode"] = "timer" if str(cfg.get("auto_mode", "on_change")).strip().lower() == "timer" else "on_change"
@@ -377,4 +382,3 @@ def save_history(items: list[dict[str, str]], path: Path | None = None, *, limit
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, target)
     hide_file(target)
-

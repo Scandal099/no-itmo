@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import theme
 from .config import STEALTH_TITLE
 from .winapi import (
+    WS_EX_NOACTIVATE,
     apply_capture_stealth,
     logical_to_physical_rect,
     physical_to_logical_rect,
+    set_exstyle_flag,
     virtual_screen_bounds,
 )
 
@@ -25,9 +30,11 @@ class SnipOverlay(QtWidgets.QWidget):
             None,
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
-            | QtCore.Qt.WindowType.Tool,
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus,
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setWindowTitle(STEALTH_TITLE)
         self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
         self._origin: QtCore.QPoint | None = None
@@ -49,6 +56,10 @@ class SnipOverlay(QtWidgets.QWidget):
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
         apply_capture_stealth(self, self._exclude_from_capture)
+        if sys.platform == "win32":
+            hwnd = int(self.winId())
+            if hwnd:
+                set_exstyle_flag(hwnd, WS_EX_NOACTIVATE, True)
 
     def start(self) -> None:
         self._bounds = physical_to_logical_rect(virtual_screen_bounds())
@@ -58,7 +69,50 @@ class SnipOverlay(QtWidgets.QWidget):
         self.setGeometry(l, t, r - l, b - t)
         self.show()
         self.raise_()
-        self.activateWindow()
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform == "win32":
+            try:
+                if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                    msg = ctypes.wintypes.MSG.from_address(int(message))
+                    if msg.message in (0x0200, 0x0201, 0x0202, 0x0204, 0x0205):
+                        x = ctypes.c_short(msg.lParam & 0xFFFF).value
+                        y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                        pt = QtCore.QPoint(x, y)
+                        if msg.message == 0x0201:
+                            self._origin = pt
+                            self._current = pt
+                            self.update()
+                        elif msg.message == 0x0200:
+                            if self._origin is not None:
+                                self._current = pt
+                                self.update()
+                        elif msg.message == 0x0202:
+                            if self._origin is not None:
+                                rect = QtCore.QRect(self._origin, pt).normalized()
+                                self._origin = None
+                                self._current = None
+                                self.hide()
+                                if rect.width() >= 24 and rect.height() >= 24:
+                                    l, t, _r, _b = self._bounds
+                                    pl, ptp, pr, pb = logical_to_physical_rect(
+                                        (
+                                            l + rect.left(),
+                                            t + rect.top(),
+                                            l + rect.right(),
+                                            t + rect.bottom(),
+                                        )
+                                    )
+                                    self.region_selected.emit(pl, ptp, pr, pb)
+                                else:
+                                    self.cancelled.emit()
+                        elif msg.message == 0x0204:
+                            self.hide()
+                            self.cancelled.emit()
+                        return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         if event.key() == QtCore.Qt.Key.Key_Escape:

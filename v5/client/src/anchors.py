@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import re
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -1383,6 +1385,33 @@ class AnswerBadgeWidget(QtWidgets.QWidget):
         self.finish_entrance_animation()
         super().hideEvent(event)
 
+    def nativeEvent(self, eventType, message):
+        if sys.platform == "win32":
+            try:
+                if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                    msg = ctypes.wintypes.MSG.from_address(int(message))
+                    if msg.message in (0x0201, 0x0202, 0x0203, 0x0204, 0x0205):
+                        x = ctypes.c_short(msg.lParam & 0xFFFF).value
+                        y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                        pt = QtCore.QPoint(x, y)
+                        if msg.message in (0x0204, 0x0205):
+                            if msg.message == 0x0204:
+                                self.closed.emit()
+                            return True, 0
+                        br = self._close_btn.rect().translated(
+                            self._close_btn.mapTo(self, QtCore.QPoint(0, 0))
+                        )
+                        if br.contains(pt):
+                            if msg.message == 0x0201:
+                                self._close_btn.setDown(True)
+                            elif msg.message == 0x0202:
+                                self._close_btn.setDown(False)
+                                self._close_btn.click()
+                        return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
         self._dissolve.sync_geometry()
@@ -1618,6 +1647,33 @@ class TargetMarkerWidget(QtWidgets.QWidget):
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform == "win32":
+            try:
+                if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                    msg = ctypes.wintypes.MSG.from_address(int(message))
+                    if msg.message in (0x0201, 0x0202, 0x0203, 0x0204, 0x0205):
+                        x = ctypes.c_short(msg.lParam & 0xFFFF).value
+                        y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                        pt = QtCore.QPoint(x, y)
+                        if msg.message in (0x0204, 0x0205):
+                            if msg.message == 0x0204:
+                                self.closed.emit()
+                            return True, 0
+                        br = self._close_btn.rect().translated(
+                            self._close_btn.mapTo(self, QtCore.QPoint(0, 0))
+                        )
+                        if br.contains(pt):
+                            if msg.message == 0x0201:
+                                self._close_btn.setDown(True)
+                            elif msg.message == 0x0202:
+                                self._close_btn.setDown(False)
+                                self._close_btn.click()
+                        return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         p = QtGui.QPainter(self)

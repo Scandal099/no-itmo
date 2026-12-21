@@ -660,6 +660,8 @@ class OverlayWindow(QtWidgets.QWidget):
             flags,
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if is_desktop_child:
+            self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setWindowTitle(STEALTH_TITLE)
         theme.load_bundled_fonts()
 
@@ -1538,30 +1540,23 @@ class OverlayWindow(QtWidgets.QWidget):
             self._hotkey_thread = None
 
     def _ensure_embedded_in_seb(self) -> None:
-        """Спрятать окно как child-окно SEB, чтобы SEB не видел его в EnumWindows."""
+        """Держать окно на SEB-desktop с WDA и без активации/захвата мыши.
+
+        В SEB 3.7 ApplicationMonitor слушает только foreground/capture-start
+        события, а не EnumWindows. NOACTIVATE + WA_ShowWithoutActivating +
+        перехват мыши в nativeEvent не дают SEB увидеть окно, а WDA на
+        top-level окне исключает его из захвата экрана.
+        """
         if self._closing or sys.platform != "win32":
             return
         try:
             hwnd = int(self.winId())
             if not hwnd:
                 return
-            host = find_seb_host_window()
-            if not host:
-                return
-            if parent_window(hwnd) != host:
-                if self._seb_screen_rect is None:
-                    self._seb_screen_rect = window_screen_rect(hwnd)
-                if not embed_window_as_child(hwnd, host):
-                    return
-                self._seb_host_hwnd = host
-                apply_capture_stealth(
-                    self, bool(self.cfg["ui"].get("exclude_from_capture", True))
-                )
-            if self._seb_host_hwnd:
-                if self._seb_screen_rect is None:
-                    self._seb_screen_rect = window_screen_rect(hwnd)
-                if self._seb_screen_rect:
-                    place_child_at_screen_rect(hwnd, host, *self._seb_screen_rect)
+            set_exstyle_flag(hwnd, WS_EX_NOACTIVATE, True)
+            apply_capture_stealth(
+                self, bool(self.cfg["ui"].get("exclude_from_capture", True))
+            )
         except Exception:
             pass
 

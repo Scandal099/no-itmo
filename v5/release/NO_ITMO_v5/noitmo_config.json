@@ -19,7 +19,7 @@
   "capture_scope": "active_window",
   "image_max_side": 1920,
   "jpeg_quality": 90,
-  "anchors_enabled": true,
+  "anchors_enabled": false,
   "with_explanations": true,
   "auto_enabled": false,
   "auto_mode": "on_change",
