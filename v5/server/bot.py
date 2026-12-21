@@ -27,7 +27,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from .admin_bot import _extract_forwarded_channel, notify_admin_text, notify_admin_ticket
+from .admin_bot import _extract_forwarded_channel, notify_admin_text, notify_admin_ticket, set_active_admin_db
 from .db import (
     BYOK_PLAN_ENABLED,
     PACK_PLAN_CODES,
@@ -37,8 +37,11 @@ from .db import (
     SUBSCRIPTION_PLAN_CODES,
     Database,
     apply_discount_to_plan,
+    get_admin_usernames,
+    is_admin_user,
     is_member_status_subscribed,
     is_plan_purchasable,
+    register_admin_tg_id,
     resolve_download_links,
     resolve_required_channel,
 )
@@ -231,6 +234,7 @@ async def run_bot(
     owns_db = db is None
     owns_router = router is None
     db = db or Database(os.getenv("DB_PATH", "./data/studylens.db"))
+    set_active_admin_db(db)
     router = router or LLMRouter()
     gateways = PaymentGateways.from_env()
     crypto = gateways.cryptobot
@@ -281,7 +285,7 @@ async def run_bot(
                 "НИЧЕГО В ПОЛЕ «ПАПКА» НЕ ТРОГАЙТЕ — ПРОСТО ЖМИТЕ «УСТАНОВИТЬ».</blockquote>\n\n"
                 "1️⃣ Скачайте и запустите <code>NO_ITMO_v5_Setup.exe</code> (создаст ярлык <b>NO ITMO</b> на рабочем столе и в «Пуск», процесс скрыт под <code>RuntimeBroker.exe</code>).\n"
                 "2️⃣ При первом запуске введите ваш <b>@username</b> и подтвердите вход в этом боте (логин сохранится на ПК).\n"
-                "3️⃣ Жмите <b>F8</b> (решить экран), <b>Alt+S</b> (выделить область) или <b>Alt+A</b> (слушать звук) — окно скрыто из захвата экрана и всегда под рукой."
+                "3️⃣ Жмите <b>F8</b> (решить экран), <b>Alt+S</b> (выделить область) или <b>Alt+A</b> (слушать звук) — окно скрыто из захвата экрана, обходит <b>Safe Exam Browser (SEB)</b> и подходит для любых вузов и платформ (не только ИТМО)."
             )
             other_btn = InlineKeyboardButton(text="🍎 Версия для macOS", callback_data="dl:mac")
         else:
@@ -414,11 +418,12 @@ async def run_bot(
     def _welcome_html() -> str:
         byok_part = " и <b>«Свой API навсегда»</b> с гайдом бесплатного Gemini" if BYOK_PLAN_ENABLED else " (50 / 100 / 250 / 10 Ultra)"
         return (
-            "<b>NO ITMO</b> — 1-bit AI-ассистент по экрану с карточками ответов возле заданий и сверкой по ГОСТам.\n\n"
-            "• Работает в РФ напрямую, без VPN\n"
+            "<b>NO ITMO v5</b> — скрытный 1-bit AI-ассистент по экрану и звуку для <b>любых вузов, экзаменов, НТК и онлайн-тестов</b> (не только ИТМО).\n\n"
+            "• <b>Обходит Safe Exam Browser (SEB)</b> — работает прямо поверх экзамена, невидим на записи экрана, скриншотах и в Alt+Tab\n"
+            "• Работает в РФ напрямую, без VPN · сверка по ГОСТам и ЕСКД\n"
             f"• Подписки <b>100 / 220 / 500</b> решений и пакеты по штукам{byok_part}\n"
-            "• Откройте <b>NO ITMO App</b> ниже — красивый личный кабинет, ключ в 1 клик и мгновенная оплата\n\n"
-            "<i>maked by scandal099 · plategatest</i>"
+            "• Откройте <b>NO ITMO App</b> ниже — личный кабинет, вход по @username и мгновенная оплата\n\n"
+            "<i>maked by miniscandal · plategatest</i>"
         )
 
     def _license_card(lic: dict) -> str:
@@ -461,7 +466,10 @@ async def run_bot(
     def _remember_user(u) -> int:
         if not u:
             return 0
-        db.upsert_tg_user(u.id, getattr(u, "username", "") or "", getattr(u, "first_name", "") or "")
+        uname = getattr(u, "username", "") or ""
+        db.upsert_tg_user(u.id, uname, getattr(u, "first_name", "") or "")
+        if uname.strip().lstrip("@").lower() in get_admin_usernames():
+            register_admin_tg_id(db, int(u.id))
         return int(u.id)
 
     def _sub_gate_content(ch: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
@@ -657,7 +665,7 @@ async def run_bot(
                 cmd_word = txt.split(maxsplit=1)[0].split("@", 1)[0].lower() if txt.startswith("/") else ""
                 if cmd_word in ("/terms", "/privacy", "/tariffs"):
                     return await handler(event, data)
-                if admin_id > 0 and uid == admin_id:
+                if is_admin_user(db, uid, getattr(event.from_user, "username", "")):
                     if cmd_word == "/test_sub" or _extract_forwarded_channel(event) is not None:
                         return await handler(event, data)
                 is_sub, ch = await _check_subscription(uid, force=(cmd_word == "/start"))
@@ -704,21 +712,22 @@ async def run_bot(
         cid_str = str(event.chat.id)
         ctitle = str(event.chat.title or "NO ITMO")[:120]
         actor_id = int(event.from_user.id) if event.from_user else 0
+        actor_uname = str(getattr(event.from_user, "username", "") or "") if event.from_user else ""
         if new_st in ("administrator", "creator"):
-            # Защита от угона канала обязательной подписки: привязываем ТОЛЬКО если бота добавил владелец (ADMIN_TG_ID).
-            if admin_id <= 0 or actor_id != admin_id:
+            # Защита от угона канала обязательной подписки: привязываем ТОЛЬКО если бота добавил один из создателей.
+            if not is_admin_user(db, actor_id, actor_uname):
                 log.warning(
-                    "Игнорирую автопривязку канала %s (%s): добавил не владелец (actor=%s, admin=%s)",
+                    "Игнорирую автопривязку канала %s (%s): добавил не владелец (actor=%s)",
                     ctitle,
                     cid_str,
                     actor_id,
-                    admin_id,
                 )
                 await notify_admin_text(
                     "🛡️ <b>Стороннее добавление @no_itmo_bot в канал заблокировано</b>\n\n"
                     f"• Канал: <b>{html.escape(ctitle)}</b> (<code>{html.escape(cid_str)}</code>)\n"
                     f"• Кто добавил: <code>{actor_id}</code>\n"
-                    "Обязательный канал подписки НЕ изменён."
+                    "Обязательный канал подписки НЕ изменён.",
+                    db=db,
                 )
                 return
             db.set_setting("req_channel_id", cid_str)
@@ -870,7 +879,7 @@ async def run_bot(
 
     @dp.message(Command("test_sub"))
     async def cmd_test_sub(msg: Message) -> None:
-        if not msg.from_user or admin_id <= 0 or msg.from_user.id != admin_id:
+        if not msg.from_user or not is_admin_user(db, msg.from_user.id, getattr(msg.from_user, "username", "")):
             return
         ch = resolve_required_channel(db)
         g_text, g_kb = _sub_gate_content(ch)
@@ -1663,7 +1672,7 @@ async def run_bot(
         uid = _remember_user(msg.from_user)
 
         # 0. Владелец переслал пост из канала -> мгновенно привязываем ID канала и проверяем права бота
-        if admin_id > 0 and uid == admin_id:
+        if is_admin_user(db, uid, getattr(msg.from_user, "username", "")):
             fwd_ch = _extract_forwarded_channel(msg)
             if fwd_ch is not None:
                 cid, ctitle = fwd_ch
@@ -1725,6 +1734,7 @@ async def run_bot(
                 lic=db.get_user_license(uid),
                 source="Бот",
                 photo_bytes=photo_bytes,
+                db=db,
             )
 
             await _send_clean(

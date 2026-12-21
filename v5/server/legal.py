@@ -13,7 +13,7 @@ EFFECTIVE_DATE = "19.12.2026"
 
 def get_support_config() -> dict[str, str]:
     bot_user = os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@") or "no_itmo_bot"
-    sup_user = os.getenv("SUPPORT_TG_USERNAME", "scandal099").strip().lstrip("@") or "scandal099"
+    sup_user = os.getenv("SUPPORT_TG_USERNAME", "miniscandal").strip().lstrip("@") or "miniscandal"
     sup_email = os.getenv("SUPPORT_EMAIL", "").strip()
     pub_url = os.getenv("PUBLIC_API_URL", "https://no-itmo-scandal099.waw0.amvera.tech").strip().rstrip("/")
     return {
@@ -360,7 +360,7 @@ def _page_shell(title: str, active: str, body_html: str, cfg: dict[str, str]) ->
       </div>
     </main>
     <footer>
-      <span>NO ITMO · maked by scandal099 · plategatest</span>
+      <span>NO ITMO · maked by miniscandal · plategatest</span>
       <span><a href="/terms">Пользовательское соглашение</a> · <a href="/privacy">Политика конфиденциальности</a></span>
     </footer>
   </div>

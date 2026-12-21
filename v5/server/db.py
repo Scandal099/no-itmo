@@ -56,6 +56,89 @@ def resolve_download_links(db: "Database") -> dict[str, str]:
 
 
 DEFAULT_REQUIRED_CHANNEL_URL = "https://t.me/+Cl1HqDoYP38zMmUy"
+DEFAULT_ADMIN_USERNAMES: tuple[str, ...] = ("miniscandal",)
+
+
+def get_admin_usernames() -> set[str]:
+    """Telegram @username дополнительных создателей/админов (нижний регистр без @)."""
+    raw = os.getenv("ADMIN_TG_USERNAMES", "").strip()
+    out = {u.strip().lstrip("@").lower() for u in DEFAULT_ADMIN_USERNAMES if u.strip()}
+    if raw:
+        for part in raw.replace(";", ",").split(","):
+            u = part.strip().lstrip("@").lower()
+            if u:
+                out.add(u)
+    return out
+
+
+def register_admin_tg_id(db: "Database | None", uid: int) -> None:
+    """Сохранить числовой tg_user_id дополнительного создателя в SQLite settings."""
+    try:
+        n_uid = int(uid or 0)
+    except (TypeError, ValueError):
+        return
+    if db is None or n_uid <= 0:
+        return
+    try:
+        raw = db.get_setting("extra_admin_tg_ids") or "[]"
+        ids = json.loads(raw)
+        if not isinstance(ids, list):
+            ids = []
+    except Exception:
+        ids = []
+    norm = sorted({int(x) for x in ids if str(x).lstrip("-").isdigit() and int(x) > 0} | {n_uid})
+    db.set_setting("extra_admin_tg_ids", json.dumps(norm))
+
+
+def get_admin_tg_ids(db: "Database | None" = None) -> list[int]:
+    """Уникальный список числовых Telegram ID всех создателей/админов (ADMIN_TG_ID + ADMIN_TG_IDS + БД + @miniscandal)."""
+    found: list[int] = []
+    seen: set[int] = set()
+
+    def _add(val: Any) -> None:
+        try:
+            n = int(str(val or "").strip())
+        except ValueError:
+            return
+        if n > 0 and n not in seen:
+            seen.add(n)
+            found.append(n)
+
+    _add(os.getenv("ADMIN_TG_ID", "0"))
+    raw_extra = os.getenv("ADMIN_TG_IDS", "").strip()
+    if raw_extra:
+        for part in raw_extra.replace(";", ",").split(","):
+            _add(part)
+
+    if db is not None:
+        try:
+            raw_db = db.get_setting("extra_admin_tg_ids") or "[]"
+            parsed = json.loads(raw_db)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    _add(item)
+        except Exception:
+            pass
+        for uname in sorted(get_admin_usernames()):
+            u_row = db.find_tg_user(uname)
+            if u_row and u_row.get("tg_user_id"):
+                _add(u_row["tg_user_id"])
+    return found
+
+
+def is_admin_user(db: "Database | None", uid: int | None, username: str | None = None) -> bool:
+    """Проверить, является ли пользователь создателем/админом (по ID или @username; при совпадении по username сохраняет ID)."""
+    try:
+        n_uid = int(uid or 0)
+    except (TypeError, ValueError):
+        return False
+    if n_uid <= 0:
+        return False
+    uname = str(username or "").strip().lstrip("@").lower()
+    if uname and uname in get_admin_usernames():
+        register_admin_tg_id(db, n_uid)
+        return True
+    return n_uid in get_admin_tg_ids(db)
 
 
 def resolve_required_channel(db: "Database") -> dict[str, Any]:

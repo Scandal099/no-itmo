@@ -363,7 +363,7 @@
     const pendingPreview = params.get("pending") === "1";
     return {
       ok: true,
-      user: { id: 6590068857, username: "scandal099", first_name: "Scandal" },
+      user: { id: 6590068857, username: "miniscandal", first_name: "MiniScandal" },
       has_used_trial: !emptyPreview,
       api_url: "https://no-itmo-scandal099.waw0.amvera.tech",
       bot_username: "no_itmo_bot",
@@ -544,6 +544,13 @@
     if (tabBarEl) tabBarEl.hidden = false;
     document.getElementById("app-main").hidden = false;
     document.getElementById("live-chip").textContent = "ONLINE";
+
+    const supLinkEl = document.getElementById("support-direct-link");
+    if (supLinkEl && d.legal && d.legal.support_username) {
+      const su = String(d.legal.support_username).replace(/^@+/, "");
+      supLinkEl.href = d.legal.support_url || ("https://t.me/" + su);
+      supLinkEl.textContent = "@" + su.toUpperCase();
+    }
 
     const u = d.user || {};
     const handle = u.username ? "@" + u.username : "ID " + (u.id || "—");

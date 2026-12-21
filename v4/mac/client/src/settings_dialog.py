@@ -404,7 +404,7 @@ class SettingsDialog(QtWidgets.QDialog):
         p = theme.get_palette(self._theme_name)
         tag = "VOID // 1-BIT" if p.is_dark else "INVERT // 1-BIT"
         meta_full = f"v{APP_VERSION} · {tag}"
-        note_full = "maked by scandal099  ·  noitmo_config.json"
+        note_full = "maked by miniscandal  ·  noitmo_config.json"
         cur = [APP_BRAND, meta_full]
 
         def _set_b(txt: str) -> None:
@@ -541,7 +541,7 @@ class SettingsDialog(QtWidgets.QDialog):
         root.addWidget(self.error_lbl)
 
         footer = QtWidgets.QHBoxLayout()
-        self.note_lbl = QtWidgets.QLabel("maked by scandal099  ·  noitmo_config.json")
+        self.note_lbl = QtWidgets.QLabel("maked by miniscandal  ·  noitmo_config.json")
         self.note_lbl.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.note_lbl.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
         cancel_btn = QtWidgets.QPushButton("Отмена")

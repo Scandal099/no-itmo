@@ -353,7 +353,7 @@ class ClientCoreTests(unittest.TestCase):
         win.set_entrance_progress(0.32, tick=3)
         self._app.processEvents()
         self.assertNotEqual(win.brand_lbl.text(), "NO ITMO")
-        self.assertNotEqual(win.credit_lbl.text(), "maked by scandal099")
+        self.assertNotEqual(win.credit_lbl.text(), "maked by miniscandal")
         shot_32 = SHOTS_DIR / "anim_01_dark_materialize_32.png"
         pm32 = win.grab()
         pm32.save(str(shot_32))
@@ -378,7 +378,7 @@ class ClientCoreTests(unittest.TestCase):
         win.finish_entrance_animation()
         self._app.processEvents()
         self.assertEqual(win.brand_lbl.text(), "NO ITMO")
-        self.assertEqual(win.credit_lbl.text(), "maked by scandal099")
+        self.assertEqual(win.credit_lbl.text(), "maked by miniscandal")
         self.assertFalse(win._dissolve.isVisible())
 
         # Кадр 3: смена темы Чёрная -> Белая в случайном порядке пикселей (46%)

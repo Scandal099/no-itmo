@@ -23,7 +23,7 @@ from typing import Any
 
 import aiohttp
 
-from .db import PLANS, Database
+from .db import PLANS, Database, get_admin_tg_ids
 from .payments import PaymentGateways
 from .router import LLMRouter
 
@@ -408,7 +408,8 @@ class TreasuryEngine:
         or_bal: dict[str, float] | None,
     ) -> None:
         c = self._cfg()
-        if not c["admin_tg_id"] or not c["bot_token"]:
+        admin_ids = get_admin_tg_ids(self.db)
+        if not admin_ids or not c["bot_token"]:
             return
         plan = str(completed["plan"])
         plan_title = (PLANS.get(plan) or {}).get("title") or plan
@@ -425,23 +426,33 @@ class TreasuryEngine:
             warn = " ⚠️ МАЛО ТОКЕНОВ — ПОРА ПОПОЛНИТЬ!" if or_bal["remaining"] < c["low_balance_usd"] else ""
             lines.append(f"• OpenRouter остаток: <b>${or_bal['remaining']:.2f}</b>{warn}")
 
-        body: dict[str, Any] = {
-            "chat_id": c["admin_tg_id"],
-            "text": "\n".join(lines),
-            "parse_mode": "HTML",
-        }
-        if or_bal is not None and or_bal["remaining"] < c["low_balance_usd"]:
-            body["reply_markup"] = {
+        tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+        reply_markup = (
+            {
                 "inline_keyboard": [
                     [{"text": "💳 Пополнить OpenRouter (Base USDC / Карта)", "url": "https://openrouter.ai/settings/credits"}]
                 ]
             }
+            if (or_bal is not None and or_bal["remaining"] < c["low_balance_usd"])
+            else None
+        )
         try:
             async with aiohttp.ClientSession() as session:
-                await session.post(
-                    f"https://api.telegram.org/bot{c['bot_token']}/sendMessage",
-                    json=body,
-                    timeout=10,
-                )
+                for aid in admin_ids:
+                    body: dict[str, Any] = {
+                        "chat_id": aid,
+                        "text": "\n".join(lines),
+                        "parse_mode": "HTML",
+                    }
+                    if reply_markup is not None:
+                        body["reply_markup"] = reply_markup
+                    try:
+                        await session.post(
+                            f"{tg_base}/bot{c['bot_token']}/sendMessage",
+                            json=body,
+                            timeout=10,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("Не удалось отправить отчёт админу %s: %s", aid, exc)
         except Exception as exc:  # noqa: BLE001
             log.debug("Не удалось отправить отчёт админу: %s", exc)

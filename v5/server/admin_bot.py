@@ -22,7 +22,16 @@ from aiogram.types import (
     Message,
 )
 
-from .db import PLANS, Database, resolve_download_links, resolve_required_channel
+from .db import (
+    PLANS,
+    Database,
+    get_admin_tg_ids,
+    get_admin_usernames,
+    is_admin_user,
+    register_admin_tg_id,
+    resolve_download_links,
+    resolve_required_channel,
+)
 from .payments import PaymentGateways
 from .router import LLMRouter
 from .treasury import TreasuryEngine
@@ -36,6 +45,13 @@ except ImportError:
 
 log = logging.getLogger("v4.admin_bot")
 
+_ACTIVE_ADMIN_DB: Database | None = None
+
+
+def set_active_admin_db(db: Database | None) -> None:
+    global _ACTIVE_ADMIN_DB
+    _ACTIVE_ADMIN_DB = db
+
 
 def get_admin_bot_token() -> str:
     """Токен админ-бота для всех уведомлений владельцу (с fallback на основной бот, только если ADMIN_BOT_TOKEN не задан)."""
@@ -46,26 +62,39 @@ def _fmt_date(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
 
 
-async def notify_admin_text(text: str) -> bool:
-    """Отправить служебное HTML-уведомление владельцу в админ-бот."""
+async def notify_admin_text(text: str, *, db: Database | None = None) -> bool:
+    """Отправить служебное HTML-уведомление всем создателям в админ-бот."""
     token = get_admin_bot_token()
-    admin_tg = int(os.getenv("ADMIN_TG_ID", "0") or 0)
-    if not token or admin_tg <= 0 or not text:
+    admin_ids = get_admin_tg_ids(db or _ACTIVE_ADMIN_DB)
+    if not token or not admin_ids or not text:
         return False
-    body = {
-        "chat_id": admin_tg,
-        "parse_mode": "HTML",
-        "text": text[:4000],
-        "disable_web_page_preview": True,
-    }
+    tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+    any_ok = False
     try:
         async with aiohttp.ClientSession() as sess:
-            async with sess.post(f"https://api.telegram.org/bot{token}/sendMessage", json=body, timeout=12) as resp:
-                res = await resp.json(content_type=None)
-                return bool(isinstance(res, dict) and res.get("ok"))
+            for admin_tg in admin_ids:
+                body = {
+                    "chat_id": admin_tg,
+                    "parse_mode": "HTML",
+                    "text": text[:4000],
+                    "disable_web_page_preview": True,
+                }
+                try:
+                    async with sess.post(f"{tg_base}/bot{token}/sendMessage", json=body, timeout=12) as resp:
+                        res = await resp.json(content_type=None)
+                        if isinstance(res, dict) and res.get("ok"):
+                            any_ok = True
+                        else:
+                            log.warning(
+                                "Уведомление админу %s не доставлено: %s",
+                                admin_tg,
+                                (res or {}).get("description") if isinstance(res, dict) else resp.status,
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Не удалось отправить уведомление админу %s: %s", admin_tg, exc)
     except Exception as exc:  # noqa: BLE001
         log.warning("Не удалось отправить уведомление в админ-бот: %s", exc)
-        return False
+    return any_ok
 
 
 async def _probe_user_bot_channel_access(chat_id: str, probe_user_id: int) -> tuple[bool, str]:
@@ -111,13 +140,15 @@ async def notify_admin_ticket(
     source: str = "Бот",
     photo_bytes: bytes | None = None,
     photo_filename: str = "screenshot.jpg",
+    db: Database | None = None,
 ) -> bool:
-    """Отправить уведомление о новом тикете поддержки в админ-бот с кнопками ответа и закрытия."""
+    """Отправить уведомление о новом тикете поддержки всем создателям в админ-бот с кнопками ответа и закрытия."""
     token = get_admin_bot_token()
-    admin_tg = int(os.getenv("ADMIN_TG_ID", "0") or 0)
-    if not token or admin_tg <= 0:
+    admin_ids = get_admin_tg_ids(db or _ACTIVE_ADMIN_DB)
+    if not token or not admin_ids:
         return False
 
+    tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
     uid = int(ticket.get("tg_user_id") or 0)
     uname = str(ticket.get("username") or "").strip().lstrip("@")
     u_label = f"@{html.escape(uname)}" if uname else f"ID {uid}"
@@ -137,30 +168,52 @@ async def notify_admin_ticket(
             ]
         ]
     }
+    any_ok = False
     try:
         async with aiohttp.ClientSession() as sess:
-            if photo_bytes:
-                form = aiohttp.FormData()
-                form.add_field("chat_id", str(admin_tg))
-                form.add_field("caption", text[:1024])
-                form.add_field("parse_mode", "HTML")
-                form.add_field("reply_markup", json.dumps(reply_markup, ensure_ascii=False))
-                form.add_field("photo", photo_bytes, filename=photo_filename, content_type="image/jpeg")
-                async with sess.post(f"https://api.telegram.org/bot{token}/sendPhoto", data=form, timeout=15) as resp:
-                    res = await resp.json(content_type=None)
-                    return bool(isinstance(res, dict) and res.get("ok"))
-            body = {
-                "chat_id": admin_tg,
-                "parse_mode": "HTML",
-                "text": text,
-                "reply_markup": reply_markup,
-            }
-            async with sess.post(f"https://api.telegram.org/bot{token}/sendMessage", json=body, timeout=12) as resp:
-                res = await resp.json(content_type=None)
-                return bool(isinstance(res, dict) and res.get("ok"))
+            for admin_tg in admin_ids:
+                try:
+                    if photo_bytes:
+                        form = aiohttp.FormData()
+                        form.add_field("chat_id", str(admin_tg))
+                        form.add_field("caption", text[:1024])
+                        form.add_field("parse_mode", "HTML")
+                        form.add_field("reply_markup", json.dumps(reply_markup, ensure_ascii=False))
+                        form.add_field("photo", photo_bytes, filename=photo_filename, content_type="image/jpeg")
+                        async with sess.post(f"{tg_base}/bot{token}/sendPhoto", data=form, timeout=15) as resp:
+                            res = await resp.json(content_type=None)
+                            if isinstance(res, dict) and res.get("ok"):
+                                any_ok = True
+                            else:
+                                log.warning(
+                                    "Тикет #%s (фото) не доставлен админу %s: %s",
+                                    code,
+                                    admin_tg,
+                                    (res or {}).get("description") if isinstance(res, dict) else resp.status,
+                                )
+                    else:
+                        body = {
+                            "chat_id": admin_tg,
+                            "parse_mode": "HTML",
+                            "text": text,
+                            "reply_markup": reply_markup,
+                        }
+                        async with sess.post(f"{tg_base}/bot{token}/sendMessage", json=body, timeout=12) as resp:
+                            res = await resp.json(content_type=None)
+                            if isinstance(res, dict) and res.get("ok"):
+                                any_ok = True
+                            else:
+                                log.warning(
+                                    "Тикет #%s не доставлен админу %s: %s",
+                                    code,
+                                    admin_tg,
+                                    (res or {}).get("description") if isinstance(res, dict) else resp.status,
+                                )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Не удалось доставить тикет #%s админу %s: %s", code, admin_tg, exc)
     except Exception as exc:  # noqa: BLE001
         log.warning("Не удалось доставить тикет #%s в админ-бот: %s", code, exc)
-        return False
+    return any_ok
 
 
 async def deliver_ticket_reply_to_user(tg_user_id: int, ticket_code: str, reply_text: str) -> tuple[bool, str]:
@@ -257,18 +310,27 @@ async def run_admin_bot(
     owns_db = db is None
     owns_router = router is None
     db = db or Database(os.getenv("DB_PATH", "./data/studylens.db"))
+    set_active_admin_db(db)
     router = router or LLMRouter()
     gateways = PaymentGateways.from_env()
     treasury = TreasuryEngine(db, gateways, router)
-    admin_id = int(os.getenv("ADMIN_TG_ID", "0") or 0)
     low_balance_usd = float(os.getenv("OPENROUTER_LOW_BALANCE_USD", "5.0") or 5.0)
     admin_replying_ticket: dict[int, str] = {}
 
     bot = Bot(token=token)
     dp = Dispatcher()
 
-    def _is_owner(uid: int | None) -> bool:
-        return bool(uid and admin_id > 0 and int(uid) == admin_id)
+    def _is_owner(user_or_uid: Any) -> bool:
+        if user_or_uid is None:
+            return False
+        if isinstance(user_or_uid, int):
+            return is_admin_user(db, user_or_uid)
+        uid = int(getattr(user_or_uid, "id", 0) or 0)
+        uname = str(getattr(user_or_uid, "username", "") or "")
+        fname = str(getattr(user_or_uid, "first_name", "") or "")
+        if uid > 0 and uname:
+            db.upsert_tg_user(uid, uname, fname)
+        return is_admin_user(db, uid, uname)
 
     async def _stats_text() -> str:
         s = db.stats_summary()
@@ -334,24 +396,24 @@ async def run_admin_bot(
 
     @dp.message(Command("start", "menu", "help"))
     async def cmd_start(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             await msg.answer("⛔ Доступ только для владельца NO ITMO.")
             return
-        admin_replying_ticket.pop(admin_id, None)
+        admin_replying_ticket.pop(msg.from_user.id, None)
         await msg.answer(_admin_home_html(), parse_mode="HTML", reply_markup=_admin_menu_kb())
 
     @dp.callback_query(F.data == "adm:menu")
     async def cb_adm_menu(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
-        admin_replying_ticket.pop(admin_id, None)
+        admin_replying_ticket.pop(cb.from_user.id, None)
         await cb.message.answer(_admin_home_html(), parse_mode="HTML", reply_markup=_admin_menu_kb())
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:stats")
     async def cb_adm_stats(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         await cb.message.answer(await _stats_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
@@ -359,7 +421,7 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm:tickets")
     async def cb_adm_tickets(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         await _send_open_tickets(cb.from_user.id)
@@ -367,7 +429,7 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm:promos")
     async def cb_adm_promos(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         await cb.message.answer(_promos_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
@@ -375,7 +437,7 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm:treasury")
     async def cb_adm_treasury(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         snap = await treasury.get_status_snapshot()
@@ -390,7 +452,7 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm:keys_help")
     async def cb_adm_keys_help(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         plans_list = ", ".join(k for k in PLANS if k != "trial")
@@ -408,7 +470,7 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm:dl_help")
     async def cb_adm_dl_help(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         dl = resolve_download_links(db)
@@ -464,7 +526,7 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm:channel")
     async def cb_adm_channel(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         txt, kb = _channel_status_panel()
@@ -473,7 +535,7 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm:ch_toggle")
     async def cb_adm_ch_toggle(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         cur = resolve_required_channel(db)
@@ -484,14 +546,14 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm:ch_probe")
     async def cb_adm_ch_probe(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         ch = resolve_required_channel(db)
         if not ch["chat_id"]:
             await cb.answer("ID канала ещё не привязан. Добавьте @no_itmo_bot в админы канала или перешлите пост.", show_alert=True)
             return
-        ok, info = await _probe_user_bot_channel_access(ch["chat_id"], admin_id)
+        ok, info = await _probe_user_bot_channel_access(ch["chat_id"], cb.from_user.id)
         if ok:
             await cb.answer(f"✅ Бот видит канал! Ваш статус: {info}", show_alert=True)
         else:
@@ -499,14 +561,14 @@ async def run_admin_bot(
 
     @dp.message(Command("channel"))
     async def cmd_channel(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         txt, kb = _channel_status_panel()
         await msg.answer(txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
 
     @dp.message(Command("set_channel"))
     async def cmd_set_channel(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         args = (msg.text or "").split()[1:]
         if not args:
@@ -543,7 +605,7 @@ async def run_admin_bot(
             if len(args) >= 2 and (args[1].startswith("http") or args[1].startswith("t.me/")):
                 u2 = args[1].strip()
                 db.set_setting("req_channel_url", u2 if u2.startswith("http") else f"https://{u2}")
-            ok, info = await _probe_user_bot_channel_access(first, admin_id)
+            ok, info = await _probe_user_bot_channel_access(first, msg.from_user.id)
             probe_note = (
                 f"✅ <b>@no_itmo_bot видит участников канала!</b> (ваш статус: <code>{html.escape(info)}</code>)"
                 if ok
@@ -562,19 +624,19 @@ async def run_admin_bot(
 
     @dp.message(Command("stats"))
     async def cmd_stats(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         await msg.answer(await _stats_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
 
     @dp.message(Command("tickets"))
     async def cmd_tickets(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         await _send_open_tickets(msg.chat.id)
 
     @dp.message(Command("reply"))
     async def cmd_reply_ticket(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         parts = (msg.text or "").split(maxsplit=2)
         if len(parts) < 3:
@@ -593,7 +655,7 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data.startswith("adm_t_reply:"))
     async def cb_adm_t_reply(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         code = cb.data.split(":", 1)[1].strip()
@@ -601,7 +663,7 @@ async def run_admin_bot(
         if not t:
             await cb.answer("Тикет не найден.", show_alert=True)
             return
-        admin_replying_ticket[admin_id] = t["code"]
+        admin_replying_ticket[cb.from_user.id] = t["code"]
         await cb.message.answer(
             f"✍️ Напишите ответ на тикет <b>#{t['code']}</b> следующим сообщением:",
             parse_mode="HTML",
@@ -613,14 +675,14 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm_t_cancel")
     async def cb_adm_t_cancel(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             return
-        admin_replying_ticket.pop(admin_id, None)
+        admin_replying_ticket.pop(cb.from_user.id, None)
         await cb.answer("Отменено.")
 
     @dp.callback_query(F.data.startswith("adm_t_close:"))
     async def cb_adm_t_close(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         code = cb.data.split(":", 1)[1].strip()
@@ -634,7 +696,7 @@ async def run_admin_bot(
         except Exception:
             pass
 
-    async def _bridge_file_to_user_bot(doc_file_id: str, filename: str) -> tuple[str | None, str]:
+    async def _bridge_file_to_user_bot(doc_file_id: str, filename: str, actor_uid: int) -> tuple[str | None, str]:
         """Скачать файл из админ-бота и получить валидный file_id для пользовательского бота."""
         user_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         if not user_token:
@@ -650,14 +712,14 @@ async def run_admin_bot(
         user_bot = Bot(token=user_token)
         try:
             sent = await user_bot.send_document(
-                admin_id,
+                actor_uid,
                 document=BufferedInputFile(buf.getvalue(), filename=filename or "NO_ITMO_v5.zip"),
                 caption="⏳ Синхронизация сборки NO ITMO…",
                 disable_notification=True,
             )
             fid = sent.document.file_id if sent.document else None
             try:
-                await user_bot.delete_message(admin_id, sent.message_id)
+                await user_bot.delete_message(actor_uid, sent.message_id)
             except Exception:
                 pass
             return fid, ("OK" if fid else "Telegram не вернул file_id.")
@@ -667,7 +729,7 @@ async def run_admin_bot(
             await user_bot.session.close()
 
     async def _handle_set_download(msg: Message, os_key: str) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         label = "Windows" if os_key == "win" else "macOS"
         fid_key = f"dl_{os_key}_file_id"
@@ -684,7 +746,7 @@ async def run_admin_bot(
             return
         if doc is not None:
             status_msg = await msg.answer(f"⏳ Переношу <code>{html.escape(doc.file_name or 'archive')}</code> в основной бот…", parse_mode="HTML")
-            bridged_fid, err = await _bridge_file_to_user_bot(doc.file_id, doc.file_name or f"NO_ITMO_{os_key}.zip")
+            bridged_fid, err = await _bridge_file_to_user_bot(doc.file_id, doc.file_name or f"NO_ITMO_{os_key}.zip", msg.from_user.id)
             if not bridged_fid:
                 await status_msg.edit_text(f"❌ {html.escape(err)}", parse_mode="HTML")
                 return
@@ -727,7 +789,7 @@ async def run_admin_bot(
 
     @dp.message(Command("treasury"))
     async def cmd_treasury(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         snap = await treasury.get_status_snapshot()
         kb = InlineKeyboardMarkup(
@@ -740,7 +802,7 @@ async def run_admin_bot(
 
     @dp.message(Command("split_now"))
     async def cmd_split_now(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         actions = await treasury.run_pending_splits(force=True)
         txt = (
@@ -752,7 +814,7 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "admin_split_now")
     async def cb_admin_split_now(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user.id):
+        if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
         actions = await treasury.run_pending_splits(force=True)
@@ -767,7 +829,7 @@ async def run_admin_bot(
 
     @dp.message(Command("genkey"))
     async def cmd_genkey(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         args = (msg.text or "").split()[1:]
         plan = args[0] if args and args[0] in PLANS else "pro"
@@ -778,7 +840,7 @@ async def run_admin_bot(
 
     @dp.message(Command("ban"))
     async def cmd_ban(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         args = (msg.text or "").split()[1:]
         if not args:
@@ -789,7 +851,7 @@ async def run_admin_bot(
 
     @dp.message(Command("revoke_byok"))
     async def cmd_revoke_byok(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         args = (msg.text or "").split()[1:]
         if not args:
@@ -814,7 +876,7 @@ async def run_admin_bot(
 
     @dp.message(Command("promo_free"))
     async def cmd_promo_free(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         args = (msg.text or "").split()[1:]
         if len(args) < 2:
@@ -849,7 +911,7 @@ async def run_admin_bot(
 
     @dp.message(Command("promo_sale"))
     async def cmd_promo_sale(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         args = (msg.text or "").split()[1:]
         if len(args) < 2 or not args[1].isdigit():
@@ -884,13 +946,13 @@ async def run_admin_bot(
 
     @dp.message(Command("promos"))
     async def cmd_promos(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         await msg.answer(_promos_text(), parse_mode="HTML")
 
     @dp.message(Command("promo_del"))
     async def cmd_promo_del(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             return
         args = (msg.text or "").split()[1:]
         if not args:
@@ -904,16 +966,17 @@ async def run_admin_bot(
 
     @dp.message(F.chat.type == "private")
     async def on_admin_text(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user.id):
+        if not msg.from_user or not _is_owner(msg.from_user):
             await msg.answer("⛔ Доступ только для владельца NO ITMO.")
             return
+        actor_uid = msg.from_user.id
         fwd_ch = _extract_forwarded_channel(msg)
-        if fwd_ch is not None and admin_id not in admin_replying_ticket:
+        if fwd_ch is not None and actor_uid not in admin_replying_ticket:
             cid, ctitle = fwd_ch
             db.set_setting("req_channel_id", str(cid))
             db.set_setting("req_channel_title", ctitle[:120])
             db.set_setting("req_channel_enabled", "1")
-            ok, info = await _probe_user_bot_channel_access(str(cid), admin_id)
+            ok, info = await _probe_user_bot_channel_access(str(cid), actor_uid)
             probe_note = (
                 f"✅ <b>Канал привязан и проверен!</b> Автоподписка активна (ваш статус: <code>{html.escape(info)}</code>)."
                 if ok
@@ -922,11 +985,11 @@ async def run_admin_bot(
             txt, kb = _channel_status_panel()
             await msg.answer(probe_note + "\n\n" + txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
             return
-        if admin_id in admin_replying_ticket:
+        if actor_uid in admin_replying_ticket:
             if msg.text and msg.text.startswith("/"):
-                admin_replying_ticket.pop(admin_id, None)
+                admin_replying_ticket.pop(actor_uid, None)
                 return
-            t_code = admin_replying_ticket.pop(admin_id)
+            t_code = admin_replying_ticket.pop(actor_uid)
             reply_txt = (msg.text or msg.caption or "").strip()
             if reply_txt:
                 updated = db.reply_ticket(t_code, reply_txt)
@@ -945,35 +1008,37 @@ async def run_admin_bot(
             return
         await msg.answer(_admin_home_html(), parse_mode="HTML", reply_markup=_admin_menu_kb())
 
-    # Фоновый мониторинг баланса OpenRouter -> алерт владельцу в админ-бот (< $5 по умолчанию)
+    # Фоновый мониторинг баланса OpenRouter -> алерт владельцам в админ-бот (< $5 по умолчанию)
     async def balance_watchdog() -> None:
         alerted = False
         first_check = True
         while True:
             await asyncio.sleep(60 if first_check else 600)
             first_check = False
-            if not admin_id:
+            admin_ids = get_admin_tg_ids(db)
+            if not admin_ids:
                 continue
             bal = await router.fetch_openrouter_credits()
             if bal is None:
                 continue
             if bal["remaining"] < low_balance_usd and not alerted:
                 alerted = True
-                try:
-                    kb = InlineKeyboardMarkup(
-                        inline_keyboard=[
-                            [InlineKeyboardButton(text="💳 Пополнить OpenRouter", url="https://openrouter.ai/settings/credits")]
-                        ]
-                    )
-                    await bot.send_message(
-                        admin_id,
-                        f"⚠️ <b>На OpenRouter мало токенов: ${bal['remaining']:.2f}</b> (порог &lt; ${low_balance_usd:g})\n"
-                        "Пополните баланс OpenRouter, чтобы запросы не остановились.",
-                        parse_mode="HTML",
-                        reply_markup=kb,
-                    )
-                except Exception:
-                    pass
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="💳 Пополнить OpenRouter", url="https://openrouter.ai/settings/credits")]
+                    ]
+                )
+                for aid in admin_ids:
+                    try:
+                        await bot.send_message(
+                            aid,
+                            f"⚠️ <b>На OpenRouter мало токенов: ${bal['remaining']:.2f}</b> (порог &lt; ${low_balance_usd:g})\n"
+                            "Пополните баланс OpenRouter, чтобы запросы не остановились.",
+                            parse_mode="HTML",
+                            reply_markup=kb,
+                        )
+                    except Exception:
+                        pass
             elif bal["remaining"] >= low_balance_usd:
                 alerted = False
 

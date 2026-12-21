@@ -892,6 +892,36 @@ class ServerTests(unittest.TestCase):
             # Убеждаемся, что модули bot и admin_bot чисто импортируются и содержат нужные функции
             self.assertTrue(callable(user_bot.run_bot))
             self.assertTrue(callable(admin_bot.notify_admin_text))
+
+            # 4. Проверка второго создателя (@miniscandal) и рассылки тикетов обоим создателям + контактов поддержки
+            from server.db import get_admin_tg_ids, is_admin_user
+            from server.legal import get_support_config
+
+            sup_cfg = get_support_config()
+            self.assertEqual(sup_cfg["support_username"], "miniscandal")
+            self.assertEqual(sup_cfg["support_url"], "https://t.me/miniscandal")
+
+            prev_admin = os.environ.get("ADMIN_TG_ID")
+            os.environ["ADMIN_TG_ID"] = "111001"
+            try:
+                self.assertTrue(is_admin_user(self.db, 222002, "miniscandal"))
+                self.assertFalse(is_admin_user(self.db, 333003, "random_user"))
+                ids_now = get_admin_tg_ids(self.db)
+                self.assertIn(111001, ids_now)
+                self.assertIn(222002, ids_now)
+
+                tg_state["sent_messages"].clear()
+                t_row = self.db.create_ticket(771122, "sub_tester", "Нужна помощь с SEB")
+                ok_sent = asyncio.run(admin_bot.notify_admin_ticket(t_row, source="Test", db=self.db))
+                self.assertTrue(ok_sent)
+                delivered_chats = {m.get("chat_id") for m in tg_state["sent_messages"]}
+                self.assertIn(111001, delivered_chats)
+                self.assertIn(222002, delivered_chats)
+            finally:
+                if prev_admin is None:
+                    os.environ.pop("ADMIN_TG_ID", None)
+                else:
+                    os.environ["ADMIN_TG_ID"] = prev_admin
         finally:
             tg_srv.shutdown()
             tg_srv.server_close()

@@ -23,15 +23,17 @@ from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .admin_bot import notify_admin_ticket
+from .admin_bot import notify_admin_ticket, set_active_admin_db
 from .db import (
     BYOK_PLAN_ENABLED,
     DEFAULT_REQUIRED_CHANNEL_URL,
     PLANS,
     Database,
     apply_discount_to_plan,
+    get_admin_usernames,
     is_member_status_subscribed,
     is_plan_purchasable,
+    register_admin_tg_id,
     resolve_download_links,
     resolve_required_channel,
 )
@@ -212,6 +214,7 @@ def create_app(
     gateways: PaymentGateways | None = None,
 ) -> FastAPI:
     db_inst = db or Database(os.getenv("DB_PATH", "./data/studylens.db"))
+    set_active_admin_db(db_inst)
     _seed_bootstrap_keys(db_inst)
     router_inst = router or LLMRouter()
     gw_inst = gateways or PaymentGateways.from_env()
@@ -559,6 +562,8 @@ def create_app(
         uname = str(tg_user.get("username") or "").strip()
         fname = str(tg_user.get("first_name") or "").strip()
         db_inst.upsert_tg_user(uid, uname, fname)
+        if uname.lstrip("@").lower() in get_admin_usernames():
+            register_admin_tg_id(db_inst, uid)
         is_sub, ch_cfg = await _check_webapp_subscription(uid, force=True)
         lic = db_inst.get_user_license(uid) if is_sub else None
         pctx = db_inst.get_user_pricing_context(uid)
@@ -726,10 +731,12 @@ def create_app(
         uname = str(tg_user.get("username") or "").strip()
         fname = str(tg_user.get("first_name") or "").strip()
         db_inst.upsert_tg_user(uid, uname, fname)
+        if uname.lstrip("@").lower() in get_admin_usernames():
+            register_admin_tg_id(db_inst, uid)
         ticket = db_inst.create_ticket(uid, uname, req.message)
 
-        # Мгновенно отправляем тикет в отдельный админ-бот с кнопками ответа и закрытия
-        await notify_admin_ticket(ticket, lic=db_inst.get_user_license(uid), source="Mini App")
+        # Мгновенно отправляем тикет в отдельный админ-бот с кнопками ответа и закрытия (всем создателям)
+        await notify_admin_ticket(ticket, lic=db_inst.get_user_license(uid), source="Mini App", db=db_inst)
 
         return {"ok": True, "ticket": ticket, "tickets": db_inst.list_user_tickets(uid)}
 
@@ -745,6 +752,8 @@ def create_app(
         uname = str(tg_user.get("username") or "").strip()
         fname = str(tg_user.get("first_name") or "").strip()
         db_inst.upsert_tg_user(uid, uname, fname)
+        if uname.lstrip("@").lower() in get_admin_usernames():
+            register_admin_tg_id(db_inst, uid)
         ok, msg, res = db_inst.redeem_promo_code(uid, req.code)
         if not ok or not res:
             raise HTTPException(status_code=400, detail=msg)
