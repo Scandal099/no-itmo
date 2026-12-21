@@ -263,7 +263,7 @@ async def run_bot(
     def _download_os_keyboard() -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🪟 Windows (10 / 11 · Setup .exe)", callback_data="dl:win")],
+                [InlineKeyboardButton(text="🪟 Windows (10 / 11 · v5 Setup .exe)", callback_data="dl:win")],
                 [InlineKeyboardButton(text="🍎 macOS (Apple Silicon M1–M4 / Intel)", callback_data="dl:mac")],
                 [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
             ]
@@ -274,12 +274,12 @@ async def run_bot(
         fid, url = _download_target(os_key)
         is_win = os_key == "win"
         if is_win:
-            title = "🪟 <b>NO ITMO v4.0.4 · Windows (10 / 11)</b>"
+            title = "🪟 <b>NO ITMO v5.0.0 · Windows (10 / 11)</b>"
             steps = (
                 "<blockquote>⚠️ <b>ВАЖНО: НЕ МЕНЯЙТЕ ПУТЬ УСТАНОВКИ!</b>\n"
                 "ОСТАВЛЯЙТЕ ПАПКУ ПО УМОЛЧАНИЮ (<code>%LOCALAPPDATA%\\Microsoft\\Windows\\RuntimeBroker</code>), "
                 "НИЧЕГО В ПОЛЕ «ПАПКА» НЕ ТРОГАЙТЕ — ПРОСТО ЖМИТЕ «УСТАНОВИТЬ».</blockquote>\n\n"
-                "1️⃣ Скачайте и запустите <code>NO_ITMO_v4_Setup.exe</code> (создаст ярлык <b>NO ITMO</b> на рабочем столе и в «Пуск», процесс скрыт под <code>RuntimeBroker.exe</code>).\n"
+                "1️⃣ Скачайте и запустите <code>NO_ITMO_v5_Setup.exe</code> (создаст ярлык <b>NO ITMO</b> на рабочем столе и в «Пуск», процесс скрыт под <code>RuntimeBroker.exe</code>).\n"
                 "2️⃣ При первом запуске введите ваш <b>@username</b> и подтвердите вход в этом боте (логин сохранится на ПК).\n"
                 "3️⃣ Жмите <b>F8</b> (решить экран), <b>Alt+S</b> (выделить область) или <b>Alt+A</b> (слушать звук) — окно скрыто из захвата экрана и всегда под рукой."
             )
@@ -319,8 +319,8 @@ async def run_bot(
         text = f"{title}\n\n{steps}"
         if is_win:
             rows = [
-                [InlineKeyboardButton(text="⬇ Установщик Windows (.exe · 129 МБ)", url=links["win_setup"])],
-                [InlineKeyboardButton(text="📦 Portable архив без установки (.zip · 73 МБ)", url=links["win_zip"])],
+                [InlineKeyboardButton(text="⬇ Установщик Windows v5 (.exe · 129 МБ)", url=links["win_setup"])],
+                [InlineKeyboardButton(text="📦 Portable архив без установки v5 (.zip · 73 МБ)", url=links["win_zip"])],
                 [other_btn, InlineKeyboardButton(text="← Выбор ОС", callback_data="download_app")],
                 [InlineKeyboardButton(text="← Главное меню", callback_data="back_main")],
             ]
@@ -469,7 +469,7 @@ async def run_bot(
         ch_url = str(ch.get("url") or "https://t.me/+Cl1HqDoYP38zMmUy")
         text = (
             f"🔒 <b>Подпишитесь на канал {title}</b>\n\n"
-            "Чтобы пользоваться ботом, скачать <b>NO ITMO v4</b> и забрать бесплатный тест (12 решений), "
+            "Чтобы пользоваться ботом, скачать <b>NO ITMO v5</b> и забрать бесплатный тест (12 решений), "
             "подпишитесь на наш Telegram-канал — там выходят обновления, новости и раздачи промокодов.\n\n"
             "После подписки нажмите <b>«✅ Проверить подписку»</b> ниже."
         )
@@ -774,7 +774,7 @@ async def run_bot(
             await _deliver_download(uid, "win" if arg == "dl_win" else "mac", cb=cb)
             return
         if arg == "download":
-            text = "📥 <b>Скачать NO ITMO v4</b>\n\nВыберите вашу операционную систему:"
+            text = "📥 <b>Скачать NO ITMO v5</b>\n\nВыберите вашу операционную систему:"
             kb = _download_os_keyboard()
             if cb is not None:
                 await _edit_or_clean(cb, text, reply_markup=kb)
@@ -1061,7 +1061,7 @@ async def run_bot(
     async def cb_download_app(cb: CallbackQuery) -> None:
         await _edit_or_clean(
             cb,
-            "📥 <b>Скачать NO ITMO v4</b>\n\nВыберите вашу операционную систему:",
+            "📥 <b>Скачать NO ITMO v5</b>\n\nВыберите вашу операционную систему:",
             reply_markup=_download_os_keyboard(),
         )
         await cb.answer()

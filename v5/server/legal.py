@@ -343,7 +343,7 @@ def _page_shell(title: str, active: str, body_html: str, cfg: dict[str, str]) ->
 <body>
   <div class="wrap">
     <header class="topbar">
-      <a class="brand" href="/">NO ITMO<span>v4 // 1-BIT</span></a>
+      <a class="brand" href="/">NO ITMO<span>v5 // 1-BIT</span></a>
       <nav class="nav" aria-label="Навигация">
         <a class="{_nav_cls('tariffs')}" href="/tariffs">Тарифы</a>
         <a class="{_nav_cls('terms')}" href="/terms">Соглашение</a>

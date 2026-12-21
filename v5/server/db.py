@@ -12,28 +12,34 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Актуальные релизные установщики NO ITMO v4.0.4 (GitHub Releases — прямые HTTPS-ссылки, без лимита 50 МБ Telegram)
+# Актуальные релизные установщики NO ITMO v5.0.0 (Windows) / v4.0.4 (macOS) — GitHub Releases, прямые HTTPS-ссылки
 DEFAULT_DOWNLOADS: dict[str, str] = {
-    "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO_v4_Setup.exe",
-    "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO_v4_RuntimeBroker_by_Scandal099.zip",
+    "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v5.0.0/NO_ITMO_v5_Setup.exe",
+    "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v5.0.0/NO_ITMO_v5_RuntimeBroker_by_Scandal099.zip",
     "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.dmg",
     "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.pkg",
     "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.dmg",
     "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.pkg",
-    "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v4.0.4",
+    "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v5.0.0",
 }
 
 
 def resolve_download_links(db: "Database") -> dict[str, str]:
-    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v4.0.4)."""
+    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v5.0.0 / macOS v4.0.4)."""
 
-    def _clean(u: str) -> str:
+    def _clean(u: str, *, ignore_stale_win_v4: bool = False) -> str:
         s = str(u or "").strip()
         if s and ("t.me/no_itmo_bot" in s.lower() and "?start=" not in s.lower()):
             return ""
+        if ignore_stale_win_v4 and "github.com/scandal099/no-itmo/releases/download/v4." in s.lower():
+            return ""
         return s
 
-    win_custom = _clean(db.get_setting("dl_win_url")) or _clean(os.getenv("CLIENT_DOWNLOAD_URL_WIN", "")) or _clean(os.getenv("CLIENT_DOWNLOAD_URL", ""))
+    win_custom = (
+        _clean(db.get_setting("dl_win_url"), ignore_stale_win_v4=True)
+        or _clean(os.getenv("CLIENT_DOWNLOAD_URL_WIN", ""), ignore_stale_win_v4=True)
+        or _clean(os.getenv("CLIENT_DOWNLOAD_URL", ""), ignore_stale_win_v4=True)
+    )
     mac_custom = _clean(db.get_setting("dl_mac_url")) or _clean(os.getenv("CLIENT_DOWNLOAD_URL_MAC", ""))
     return {
         "win_setup": win_custom or DEFAULT_DOWNLOADS["win_setup"],

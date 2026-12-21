@@ -383,7 +383,7 @@ class TreasuryEngine:
         ]
         gw_str = ", ".join(active_gw) if active_gw else "только Telegram Stars"
         lines = [
-            "💰 <b>NO ITMO v4 · Казначейство и авто-сплит</b>\n",
+            "💰 <b>NO ITMO v5 · Казначейство и авто-сплит</b>\n",
             f"• Подключённые шлюзы: <b>{gw_str}</b>",
             f"• Всего продаж в реестре: <b>{s['entries_count']}</b> на <b>${s['total_gross_usd']:.2f}</b>",
             f"• Резерв API (OpenRouter): <b>${s['api_total_usd']:.2f}</b> "

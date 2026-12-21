@@ -280,7 +280,7 @@ async def run_admin_bot(
             bal_line = ""
         open_t = len(db.list_open_tickets(limit=50))
         return (
-            f"📊 <b>Статистика NO ITMO v4</b>\n"
+            f"📊 <b>Статистика NO ITMO v5</b>\n"
             f"• Ключей всего / активных: <b>{s['total_keys']} / {s['active_keys']}</b>\n"
             f"• Запросов за 24ч: <b>{s['requests_24h']}</b> (средн. {s['avg_ms_24h']} мс)\n"
             f"• Выручка: <b>{s.get('revenue_rub', 0):.0f} ₽</b> · <b>${s['revenue_usdt']:.2f} USDT</b> · <b>{s['revenue_stars']}⭐</b>\n"
@@ -651,7 +651,7 @@ async def run_admin_bot(
         try:
             sent = await user_bot.send_document(
                 admin_id,
-                document=BufferedInputFile(buf.getvalue(), filename=filename or "NO_ITMO_v4.zip"),
+                document=BufferedInputFile(buf.getvalue(), filename=filename or "NO_ITMO_v5.zip"),
                 caption="⏳ Синхронизация сборки NO ITMO…",
                 disable_notification=True,
             )

@@ -275,7 +275,7 @@ def create_app(
 
     app = FastAPI(
         title="NO ITMO API",
-        version="4.0.4",
+        version="5.0.0",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
@@ -357,7 +357,7 @@ def create_app(
         return {
             "ok": True,
             "service": "NO ITMO API",
-            "version": "4.0.4",
+            "version": "5.0.0",
             "webapp": "/app",
             "tariffs": "/tariffs",
             "terms": "/terms",
@@ -952,7 +952,7 @@ def create_app(
 
     @app.get("/v1/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "version": "4.0.4", "ts": int(time.time())}
+        return {"ok": True, "version": "5.0.0", "ts": int(time.time())}
 
     @app.post("/v1/auth/activate")
     async def activate(req: ActivateRequest) -> dict[str, Any]:
