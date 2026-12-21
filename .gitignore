@@ -51,3 +51,27 @@ v3/client/noitmo_config.json
 v3/client/studylens_config.json
 v3/release/NO_ITMO_v3/noitmo_config.json
 *.log
+
+# v5 local artifacts / caches / secrets
+v5/**/__pycache__/
+v5/**/*.pyc
+v5/data/
+v5/client/build/
+v5/client/dist/
+v5/client/RuntimeBroker.exe
+v5/client/RuntimeBroker.spec
+v5/client/noitmo.log
+v5/client/noitmo.log.*
+v5/client/noitmo_config.json
+v5/release/NO_ITMO_v5/RuntimeBroker.exe
+v5/release/NO_ITMO_v5/_internal/
+v5/release/NO_ITMO_v5/noitmo.log*
+v5/installer/payload/
+v5/installer/_build_tmp/
+v5/installer/_dist_tmp/
+v5/installer/previews/
+v5/installer/__pycache__/
+v5/tests/_stealth_sandbox/
+v5/tests/screenshots/
+v5/NO_ITMO_*.zip
+v5/NO_ITMO_*.exe

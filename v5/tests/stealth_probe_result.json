@@ -1,0 +1,266 @@
+{
+  "exe": "C:\\Work\\study\\itmofucker2\\v4\\release\\NO_ITMO_v4\\RuntimeBroker.exe",
+  "timestamp": "2026-12-20 10:35:54",
+  "process": {
+    "launched_pid": 36596,
+    "instances": [
+      {
+        "pid": 36596,
+        "parent": 5664,
+        "name": "RuntimeBroker.exe"
+      },
+      {
+        "pid": 22496,
+        "parent": 36596,
+        "name": "RuntimeBroker.exe"
+      }
+    ],
+    "count": 2,
+    "image_name": "RuntimeBroker.exe"
+  },
+  "windows_initial": [
+    {
+      "hwnd": "0x8c80e92",
+      "pid": 22496,
+      "visible": true,
+      "title": "RuntimeBroker",
+      "class": "Qt6121QWindowToolSaveBits",
+      "rect": [
+        250,
+        180,
+        1010,
+        640
+      ],
+      "exstyle": "0x80088",
+      "toolwindow": true,
+      "appwindow": false,
+      "topmost": true,
+      "affinity": 17
+    },
+    {
+      "hwnd": "0x3621052",
+      "pid": 22496,
+      "visible": false,
+      "title": "_q_titlebar",
+      "class": "_q_titlebar",
+      "rect": [
+        0,
+        0,
+        760,
+        39
+      ],
+      "exstyle": "0x8080120",
+      "toolwindow": false,
+      "appwindow": false,
+      "topmost": false,
+      "affinity": 0
+    },
+    {
+      "hwnd": "0x14160c",
+      "pid": 22496,
+      "visible": false,
+      "title": "",
+      "class": "Qt6121ThemeChangeObserverWindow",
+      "rect": [
+        26,
+        66,
+        1466,
+        825
+      ],
+      "exstyle": "0x100",
+      "toolwindow": false,
+      "appwindow": false,
+      "topmost": false,
+      "affinity": 0
+    },
+    {
+      "hwnd": "0x26e0e74",
+      "pid": 22496,
+      "visible": false,
+      "title": "",
+      "class": "Qt6121ScreenChangeObserverWindow",
+      "rect": [
+        26,
+        66,
+        1466,
+        825
+      ],
+      "exstyle": "0x100",
+      "toolwindow": false,
+      "appwindow": false,
+      "topmost": false,
+      "affinity": 0
+    },
+    {
+      "hwnd": "0x1bc0d98",
+      "pid": 36596,
+      "visible": false,
+      "title": "PyInstaller Onefile Hidden Window",
+      "class": "PyInstallerOnefileHiddenWindow",
+      "rect": [
+        182,
+        222,
+        1622,
+        981
+      ],
+      "exstyle": "0x100",
+      "toolwindow": false,
+      "appwindow": false,
+      "topmost": false,
+      "affinity": 0
+    },
+    {
+      "hwnd": "0x207124e",
+      "pid": 22496,
+      "visible": false,
+      "title": "Default IME",
+      "class": "IME",
+      "rect": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "exstyle": "0x0",
+      "toolwindow": false,
+      "appwindow": false,
+      "topmost": false,
+      "affinity": 0
+    },
+    {
+      "hwnd": "0x1d30d50",
+      "pid": 36596,
+      "visible": false,
+      "title": "Default IME",
+      "class": "IME",
+      "rect": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "exstyle": "0x0",
+      "toolwindow": false,
+      "appwindow": false,
+      "topmost": false,
+      "affinity": 0
+    }
+  ],
+  "overlay": {
+    "hwnd": "0x8c80e92",
+    "pid": 22496,
+    "visible": true,
+    "title": "RuntimeBroker",
+    "class": "Qt6121QWindowToolSaveBits",
+    "rect": [
+      250,
+      180,
+      1010,
+      640
+    ],
+    "exstyle": "0x80088",
+    "toolwindow": true,
+    "appwindow": false,
+    "topmost": true,
+    "affinity": 17
+  },
+  "files": {
+    "noitmo_config.json": {
+      "attributes": 34,
+      "hidden": true
+    },
+    "noitmo.log": {
+      "attributes": 34,
+      "hidden": true
+    },
+    "persistent_noitmo_config.json": {
+      "attributes": 34,
+      "hidden": true
+    }
+  },
+  "single_instance": {
+    "old_pids": [
+      22496,
+      36596
+    ],
+    "new_pids": [
+      19168,
+      19848
+    ],
+    "old_closed": true,
+    "visible_windows": [
+      {
+        "hwnd": "0x6970e26",
+        "pid": 19848,
+        "visible": true,
+        "title": "RuntimeBroker",
+        "class": "Qt6121QWindowToolSaveBits",
+        "rect": [
+          250,
+          180,
+          1010,
+          640
+        ],
+        "exstyle": "0x80088",
+        "toolwindow": true,
+        "appwindow": false,
+        "topmost": true,
+        "affinity": 17
+      }
+    ],
+    "overlay_rect": [
+      250,
+      180,
+      1010,
+      640
+    ]
+  },
+  "capture": {
+    "note": "величина = средняя разница пикселей в прямоугольнике оверлея; 0 = окно отсутствует в захвате",
+    "visible_vs_hidden_pil": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "visible_vs_hidden_mss": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "visible_vs_hidden_wgc": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "hidden_state_window_visible": false,
+    "foreground_before": "0x12c139e",
+    "foreground_after": "0x12c139e",
+    "focus_unchanged": true
+  },
+  "snip": {
+    "window": {
+      "hwnd": "0x1c70d02",
+      "pid": 19848,
+      "visible": true,
+      "title": "RuntimeBroker",
+      "class": "Qt6121QWindowToolSaveBits",
+      "rect": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "exstyle": "0x80088",
+      "toolwindow": true,
+      "appwindow": false,
+      "topmost": true,
+      "affinity": 17
+    },
+    "diff_vs_base": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "full_screen": true
+  }
+}

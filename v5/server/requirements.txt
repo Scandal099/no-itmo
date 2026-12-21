@@ -1,0 +1,7 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+aiohttp>=3.10.0
+aiogram>=3.13.0
+pydantic>=2.9.0
+python-dotenv>=1.0.1
+# eth-account>=0.13.0  # опционально: для on-chain вызова NoItmoSplitter.distribute() на Base
