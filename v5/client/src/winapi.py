@@ -718,6 +718,20 @@ def attach_to_active_input_desktop() -> bool:
         return False
 
 
+def ensure_thread_on_active_desktop() -> bool:
+    """Привязать текущий поток к активному input desktop, если он на другом."""
+    if not IS_WINDOWS or _user32 is None:
+        return False
+    try:
+        active = active_input_desktop_name()
+        current = current_desktop_name()
+        if not active or not current or active == current:
+            return False
+        return attach_to_active_input_desktop()
+    except Exception:
+        return False
+
+
 def foreign_input_desktop_active() -> tuple[bool, str]:
     """(активен ли чужой desktop, его имя). Winlogon/secure desktop игнорируем."""
     if not IS_WINDOWS or _user32 is None:

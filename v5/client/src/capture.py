@@ -16,7 +16,12 @@ from typing import Any
 import mss
 from PIL import Image, ImageChops, ImageStat
 
-from .winapi import IS_WINDOWS, get_active_window_rect, virtual_screen_bounds
+from .winapi import (
+    IS_WINDOWS,
+    ensure_thread_on_active_desktop,
+    get_active_window_rect,
+    virtual_screen_bounds,
+)
 
 
 class ScreenCapturePermissionError(RuntimeError):
@@ -80,6 +85,15 @@ def _get_mss() -> mss.MSS:
     return sct
 
 
+def _ensure_capture_desktop() -> None:
+    """Потоки захвата наследуют Default-desktop — перепривязываем к SEB-desktop."""
+    try:
+        if ensure_thread_on_active_desktop():
+            close_thread_mss()
+    except Exception:
+        pass
+
+
 def close_thread_mss() -> None:
     sct = getattr(_TLS, "sct", None)
     if sct is not None:
@@ -98,6 +112,7 @@ def _mon_rect(mon: dict[str, Any]) -> tuple[int, int, int, int]:
 
 def get_monitors(force: bool = False) -> list[tuple[int, int, int, int]]:
     global _MONITORS_CACHE
+    _ensure_capture_desktop()
     now = time.monotonic()
     with _MONITORS_LOCK:
         cached_at, cached = _MONITORS_CACHE
@@ -154,6 +169,7 @@ def _clamp_to_virtual(rect: tuple[int, int, int, int]) -> tuple[int, int, int, i
 
 
 def _grab_rect(rect: tuple[int, int, int, int]) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    _ensure_capture_desktop()
     l, t, r, b = _clamp_to_virtual(rect)
     region = {"left": l, "top": t, "width": r - l, "height": b - t}
     for attempt in range(2):
@@ -174,6 +190,7 @@ def grab_screen_scoped(
     bounds: tuple[int, int, int, int] | None = None,
 ) -> tuple[Image.Image, tuple[int, int, int, int]]:
     """Захватить выбранную область: явный rect, активное окно, активный монитор или все мониторы."""
+    _ensure_capture_desktop()
     if bounds is not None:
         return _grab_rect(bounds)
     if scope == "active_window":
