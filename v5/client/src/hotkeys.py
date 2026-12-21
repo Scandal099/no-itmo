@@ -7,7 +7,7 @@ import threading
 from ctypes import wintypes
 from dataclasses import dataclass
 
-from .winapi import IS_WINDOWS
+from .winapi import IS_WINDOWS, ensure_thread_on_active_desktop
 
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
@@ -327,6 +327,10 @@ class HotkeyThread(threading.Thread):
         if not IS_WINDOWS or self._user32 is None:
             self.ready.set()
             return
+        # Поток создаётся уже после переключения главного потока на активный
+        # desktop, поэтому наследует Default. Регистрируем горячие клавиши
+        # именно на активном desktop.
+        ensure_thread_on_active_desktop()
         user32 = self._user32
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._thread_id = int(kernel32.GetCurrentThreadId())

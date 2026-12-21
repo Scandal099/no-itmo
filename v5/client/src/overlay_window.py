@@ -663,6 +663,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self.cfg = normalize_config(cfg if cfg is not None else load_config())
         self._theme_name = self.cfg["ui"].get("theme", "dark")
         self._closing = False
+        self._allow_close = False
         self._applying_collapse = False
         self._collapsed = bool(self.cfg["ui"].get("collapsed", True))
         self._click_through = bool(self.cfg["ui"].get("click_through", False))
@@ -787,6 +788,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._desktop_child_proc: subprocess.Popen | None = None
         self._desktop_child_target = ""
         self._desktop_last_spawn = 0.0
+        self._desktop_missing_since = 0.0
         self._native_pressed_btn = None
         self._desktop_timer = QtCore.QTimer(self)
         self._desktop_timer.setInterval(300)
@@ -1486,8 +1488,13 @@ class OverlayWindow(QtWidgets.QWidget):
         proc = self._desktop_child_proc
         if not foreign:
             if proc is not None:
-                self._stop_desktop_child()
+                now = time.monotonic()
+                if self._desktop_missing_since <= 0.0:
+                    self._desktop_missing_since = now
+                if now - self._desktop_missing_since >= 1.5:
+                    self._stop_desktop_child()
             return
+        self._desktop_missing_since = 0.0
         if proc is not None and proc.poll() is None and self._desktop_child_target == active:
             return
         if proc is not None:
@@ -1521,6 +1528,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._desktop_child_proc = proc
         self._desktop_child_target = active_desktop
         self._desktop_last_spawn = time.monotonic()
+        self._desktop_missing_since = 0.0
         log.info("Активный desktop обнаружен (%s): запущен оверлей pid=%s", active_desktop, proc.pid)
         # Родительские хоткеи временно освобождаем — их регистрирует оверлей.
         if self._hotkey_thread is not None:
@@ -1554,6 +1562,7 @@ class OverlayWindow(QtWidgets.QWidget):
         proc = self._desktop_child_proc
         self._desktop_child_proc = None
         self._desktop_child_target = ""
+        self._desktop_missing_since = 0.0
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -1709,7 +1718,7 @@ class OverlayWindow(QtWidgets.QWidget):
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         # Внешний монитор может прислать WM_CLOSE чужому окну, если не смог его
         # скрыть. Не завершаем приложение из-за этого, пока окно должно быть видимо.
-        if not self._closing and self._expect_visible:
+        if not self._closing and not self._allow_close:
             event.ignore()
             return
         if not self._closing:
@@ -3430,6 +3439,7 @@ class OverlayWindow(QtWidgets.QWidget):
         if self._tray is not None:
             self._tray.hide()
         self._expect_visible = False
+        self._allow_close = True
         self.hide()
         self.close()
         self.logged_out.emit()
