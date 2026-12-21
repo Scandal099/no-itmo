@@ -779,8 +779,9 @@ class OverlayWindow(QtWidgets.QWidget):
         # SEB ApplicationMonitor периодически прячет чужие окна через ShowWindow(SW_HIDE).
         # Отдельный таймер работает даже после такого скрытия и возвращает окно на экран.
         self._expect_visible = False
+        self._rescue_hidden_since = 0.0
         self._rescue_timer = QtCore.QTimer(self)
-        self._rescue_timer.setInterval(20)
+        self._rescue_timer.setInterval(10)
         self._rescue_timer.timeout.connect(self._tick_visibility_rescue)
 
         # 1-bit пиксельное появление и случайный перебор символов -> буква
@@ -1531,16 +1532,26 @@ class OverlayWindow(QtWidgets.QWidget):
             hwnd = int(self.winId())
             if not hwnd:
                 return
-            if not is_window_visible(hwnd):
-                # Qt может уже считать окно скрытым — show() поднимет showEvent/анимацию,
-                # затем нативный SW_SHOWNOACTIVATE гарантированно возвращает окно на экран.
-                if not self.isVisible():
-                    self.show()
-                show_window_no_activate(hwnd)
-                if not self._anim_timer.isActive():
-                    self._anim_timer.start()
-                self._sync_click_timer()
-                self.update()
+            if is_window_visible(hwnd):
+                self._rescue_hidden_since = 0.0
+                return
+            now = time.monotonic()
+            if self._rescue_hidden_since <= 0.0:
+                # Даём SEB зафиксировать успешное скрытие, иначе он шлёт WM_CLOSE.
+                self._rescue_hidden_since = now
+                return
+            if now - self._rescue_hidden_since < 0.01:
+                return
+            self._rescue_hidden_since = 0.0
+            # Qt может уже считать окно скрытым — show() поднимет showEvent/анимацию,
+            # затем нативный SW_SHOWNOACTIVATE гарантированно возвращает окно на экран.
+            if not self.isVisible():
+                self.show()
+            show_window_no_activate(hwnd)
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+            self._sync_click_timer()
+            self.update()
         except Exception:
             pass
 
@@ -1586,10 +1597,6 @@ class OverlayWindow(QtWidgets.QWidget):
     def hideEvent(self, event: QtGui.QHideEvent) -> None:
         self._anim_timer.stop()
         self.finish_entrance_animation()
-        # Если это SEB скрыл окно (а не пользователь через F9/snip), возвращаем
-        # окно сразу же в следующей итерации event loop, не дожидаясь таймера.
-        if self._expect_visible and not self._closing and sys.platform == "win32":
-            QtCore.QTimer.singleShot(0, self._tick_visibility_rescue)
         super().hideEvent(event)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
