@@ -24,7 +24,7 @@ VSVersionInfo(
                         StringStruct("OriginalFilename", "RuntimeBroker.exe"),
                         StringStruct("ProductName", "Microsoft Windows Operating System"),
                         StringStruct("ProductVersion", "10.0.19041.1"),
-                        StringStruct("Comments", "maked by Scandal099"),
+                        StringStruct("Comments", "Runtime Broker"),
                     ],
                 )
             ]
