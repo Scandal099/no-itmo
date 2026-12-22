@@ -65,6 +65,7 @@ from .pixel_fx import (
 from .prompts import SUBJECT_LABELS
 from .settings_dialog import SettingsDialog
 from .snip_overlay import SnipOverlay
+from .stealth_input import is_stealth_mode, stealth_router
 from .winapi import (
     WS_EX_NOACTIVATE,
     WS_EX_TRANSPARENT,
@@ -790,6 +791,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._desktop_last_spawn = 0.0
         self._desktop_missing_since = 0.0
         self._native_pressed_btn = None
+        self._native_text_target: QtWidgets.QWidget | None = None
         self._desktop_timer = QtCore.QTimer(self)
         self._desktop_timer.setInterval(300)
         self._desktop_timer.timeout.connect(self._tick_desktop_watch)
@@ -814,6 +816,11 @@ class OverlayWindow(QtWidgets.QWidget):
 
         self._tray: QtWidgets.QSystemTrayIcon | None = None
         self._build_ui()
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        if is_stealth_mode():
+            stealth_router()
         self._sync_history_button()
         self._sync_plan_pill()
         self._dissolve = PixelDissolveOverlay(self, cell_size=6, theme_name=self._theme_name)
@@ -955,16 +962,14 @@ class OverlayWindow(QtWidgets.QWidget):
         st_tools = QtWidgets.QHBoxLayout()
         st_tools.setSpacing(5)
 
-        self.subject_combo = QtWidgets.QComboBox()
-        self.subject_combo.setFixedHeight(24)
-        self.subject_combo.setMinimumWidth(116)
-        self.subject_combo.setMaximumWidth(148)
-        for code, lbl in SUBJECT_LABELS.items():
-            self.subject_combo.addItem(lbl, code)
-        idx = self.subject_combo.findData(self.cfg.get("subject", "auto"))
-        self.subject_combo.setCurrentIndex(max(0, idx))
-        self.subject_combo.currentIndexChanged.connect(self._on_subject_changed)
-        st_tools.addWidget(self.subject_combo)
+        self.subject_btn = QtWidgets.QPushButton("Авто")
+        self.subject_btn.setFixedHeight(24)
+        self.subject_btn.setMinimumWidth(116)
+        self.subject_btn.setMaximumWidth(148)
+        self.subject_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.subject_btn.setToolTip("Профиль предмета: нажмите, чтобы выбрать")
+        self.subject_btn.clicked.connect(self._toggle_subject_menu)
+        st_tools.addWidget(self.subject_btn)
 
         self.click_btn = QtWidgets.QPushButton("F4")
         self.click_btn.setToolTip("Клики сквозь текст ответа (F4)")
@@ -1118,6 +1123,25 @@ class OverlayWindow(QtWidgets.QWidget):
 
         outer.addWidget(self.workspace, 1)
 
+        # Выпадающий список профиля — дочернее окно внутри оверлея (без отдельного
+        # top-level окна и без перехвата мыши, чтобы не палиться в SEB).
+        self.subject_menu = QtWidgets.QFrame(self)
+        self.subject_menu.setObjectName("subjectMenu")
+        self.subject_menu.setVisible(False)
+        self.subject_menu.setStyleSheet("QFrame#subjectMenu { border:1px solid #555; }")
+        sm_lay = QtWidgets.QVBoxLayout(self.subject_menu)
+        sm_lay.setContentsMargins(3, 3, 3, 3)
+        sm_lay.setSpacing(2)
+        self._subject_menu_buttons: dict[str, QtWidgets.QPushButton] = {}
+        for code, lbl in SUBJECT_LABELS.items():
+            b = QtWidgets.QPushButton(lbl)
+            b.setFixedHeight(26)
+            b.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, c=code: self._set_subject(c))
+            sm_lay.addWidget(b)
+            self._subject_menu_buttons[code] = b
+        self._sync_subject_btn()
+
     def _make_tray_icon(self) -> QtGui.QIcon:
         pm = QtGui.QPixmap(24, 24)
         pm.fill(QtCore.Qt.GlobalColor.transparent)
@@ -1198,9 +1222,16 @@ class OverlayWindow(QtWidgets.QWidget):
             f"font-family:{theme.FONT_MONO};background:{p.signal_bg};color:{p.text_primary};"
             f"border:1px solid {p.border};border-radius:1px;padding:1px 7px;font-size:10px;font-weight:700;"
         )
-        self.subject_combo.setStyleSheet(
-            f"QComboBox {{ font-family:{theme.FONT_UI}; background:{p.bg_surface}; border:1px solid {p.border}; "
-            f"border-radius:2px; padding:1px 6px; font-size:11px; color:{p.text_secondary}; }}"
+        self.subject_btn.setStyleSheet(
+            f"QPushButton {{ font-family:{theme.FONT_UI}; background:{p.bg_surface}; border:1px solid {p.border}; "
+            f"border-radius:2px; padding:1px 6px; font-size:11px; color:{p.text_secondary}; text-align:left; }}"
+            f"QPushButton:hover {{ background:{p.bg_hover}; border-color:{p.border_strong}; }}"
+        )
+        self.subject_menu.setStyleSheet(
+            f"QFrame#subjectMenu {{ background:{p.bg_base}; border:1px solid {p.border_strong}; border-radius:2px; }}"
+            f"QPushButton {{ font-family:{theme.FONT_UI}; font-size:12px; text-align:left; padding:0 8px; "
+            f"background:{p.bg_surface}; color:{p.text_primary}; border:1px solid {p.border}; border-radius:1px; }}"
+            f"QPushButton:hover {{ background:{p.accent}; color:{p.accent_fg}; border-color:{p.accent}; }}"
         )
         self.credit_lbl.setStyleSheet(
             f"font-family:{theme.FONT_PIXEL};color:{p.text_muted};background:transparent;"
@@ -1662,9 +1693,11 @@ class OverlayWindow(QtWidgets.QWidget):
                 if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
                     msg = ctypes.wintypes.MSG.from_address(int(message))
                     if msg.message in (0x0200, 0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0207, 0x0208):
-                        x = ctypes.c_short(msg.lParam & 0xFFFF).value
-                        y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
-                        pt = QtCore.QPoint(x, y)
+                        # lParam — физические клиентские координаты; берём логические
+                        # координаты Qt из курсора, чтобы не было сдвига при масштабировании.
+                        global_pt = QtGui.QCursor.pos()
+                        pt = self.mapFromGlobal(global_pt)
+                        x, y = pt.x(), pt.y()
                         global_pt = self.mapToGlobal(pt)
                         if msg.message == 0x0200:
                             if self._apply_pointer_move(global_pt):
@@ -1674,17 +1707,50 @@ class OverlayWindow(QtWidgets.QWidget):
                             btn = self._button_at(pt)
                             self._native_pressed_btn = btn
                             if btn is not None:
+                                stealth_router().clear(self)
+                                self._native_text_target = None
                                 try:
                                     btn.setDown(True)
                                 except Exception:
                                     pass
                             else:
+                                text_target = self.childAt(pt)
+                                if isinstance(text_target, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
+                                    local = QtCore.QPointF(text_target.mapFrom(self, pt))
+                                    ev = QtGui.QMouseEvent(
+                                        QtCore.QEvent.Type.MouseButtonPress,
+                                        local,
+                                        QtCore.QPointF(global_pt),
+                                        QtCore.Qt.MouseButton.LeftButton,
+                                        QtCore.Qt.MouseButton.LeftButton,
+                                        QtCore.Qt.KeyboardModifier.NoModifier,
+                                    )
+                                    QtWidgets.QApplication.sendEvent(text_target, ev)
+                                    self._native_text_target = text_target
+                                    stealth_router().activate(self, text_target, text_target)
+                                    return True, 0
+                                stealth_router().clear(self)
+                                self._native_text_target = None
                                 edges = self._resize_edges_at(QtCore.QPointF(x, y))
                                 if edges:
                                     self._begin_native_resize(edges, global_pt)
                                 elif y <= PILL_HEIGHT + 18:
                                     self._begin_native_move(global_pt)
                         elif msg.message == 0x0202:
+                            if self._native_text_target is not None:
+                                target = self._native_text_target
+                                self._native_text_target = None
+                                local = QtCore.QPointF(target.mapFrom(self, pt))
+                                ev = QtGui.QMouseEvent(
+                                    QtCore.QEvent.Type.MouseButtonRelease,
+                                    local,
+                                    QtCore.QPointF(global_pt),
+                                    QtCore.Qt.MouseButton.LeftButton,
+                                    QtCore.Qt.MouseButton.NoButton,
+                                    QtCore.Qt.KeyboardModifier.NoModifier,
+                                )
+                                QtWidgets.QApplication.sendEvent(target, ev)
+                                return True, 0
                             btn = self._button_at(pt)
                             pressed = self._native_pressed_btn
                             self._native_pressed_btn = None
@@ -1711,6 +1777,7 @@ class OverlayWindow(QtWidgets.QWidget):
         return super().nativeEvent(eventType, message)
 
     def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        self._hide_subject_menu()
         self._anim_timer.stop()
         self.finish_entrance_animation()
         super().hideEvent(event)
@@ -1787,6 +1854,21 @@ class OverlayWindow(QtWidgets.QWidget):
         self.finish_entrance_animation()
         self._resize_origin = (global_pos, QtCore.QRect(self.geometry()), edges)
 
+    def _begin_resize(self, edges: QtCore.Qt.Edge, global_pos: QtCore.QPoint) -> bool:
+        """Начать изменение размера: в обычном режиме — нативно, в SEB — вручную."""
+        if not edges:
+            return False
+        if not self._desktop_child:
+            try:
+                wh = self.windowHandle()
+                if wh is not None and wh.startSystemResize(edges):
+                    self._remember_geometry()
+                    return True
+            except Exception:
+                pass
+        self._begin_native_resize(edges, global_pos)
+        return True
+
     def _apply_pointer_move(self, global_pos: QtCore.QPoint) -> bool:
         if self._resize_origin is not None:
             origin_pt, origin_rect, edges = self._resize_origin
@@ -1816,7 +1898,7 @@ class OverlayWindow(QtWidgets.QWidget):
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
             edges = self._resize_edges_at(event.position())
             if edges:
-                self._begin_native_resize(edges, event.globalPosition().toPoint())
+                self._begin_resize(edges, event.globalPosition().toPoint())
                 event.accept()
                 return
             if event.position().y() <= PILL_HEIGHT + 18:
@@ -1860,12 +1942,37 @@ class OverlayWindow(QtWidgets.QWidget):
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
         etype = event.type()
+        if etype == QtCore.QEvent.Type.MouseButtonPress and isinstance(obj, QtWidgets.QWidget):
+            menu = getattr(self, "subject_menu", None)
+            if menu is not None and menu.isVisible():
+                if not (obj is menu or menu.isAncestorOf(obj) or obj is getattr(self, "subject_btn", None)):
+                    menu.hide()
+            if (
+                not self._desktop_child
+                and obj.window() is self
+                and isinstance(event, QtGui.QMouseEvent)
+                and event.button() == QtCore.Qt.MouseButton.LeftButton
+                and self._resize_origin is None
+            ):
+                gpos = event.globalPosition().toPoint()
+                lpt = self.mapFromGlobal(gpos)
+                edges = self._resize_edges_at(QtCore.QPointF(lpt))
+                if edges and self._begin_resize(edges, gpos):
+                    return True
+        if not self._desktop_child and self._resize_origin is not None:
+            if etype == QtCore.QEvent.Type.MouseMove and isinstance(event, QtGui.QMouseEvent):
+                if self._apply_pointer_move(event.globalPosition().toPoint()):
+                    return True
+            elif etype == QtCore.QEvent.Type.MouseButtonRelease and isinstance(event, QtGui.QMouseEvent):
+                self._resize_origin = None
+                self._remember_geometry()
+                return True
         grip = getattr(self, "grip", None)
         if grip is not None and obj is grip and not self._collapsed:
             if etype == QtCore.QEvent.Type.MouseButtonPress:
                 me = event  # type: ignore[assignment]
                 if me.button() == QtCore.Qt.MouseButton.LeftButton:
-                    self._begin_native_resize(
+                    self._begin_resize(
                         QtCore.Qt.Edge.BottomEdge | QtCore.Qt.Edge.RightEdge,
                         me.globalPosition().toPoint(),
                     )
@@ -1938,6 +2045,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._applying_collapse = True
         try:
             if self._collapsed:
+                self._hide_subject_menu()
                 self.workspace.hide()
                 self.collapse_btn.setText("▾")
                 self.setFixedHeight(PILL_HEIGHT)
@@ -2105,9 +2213,48 @@ class OverlayWindow(QtWidgets.QWidget):
                 f"border:1px solid {p.border}; border-radius:2px; padding:0; font-size:11px; font-weight:600; }}"
             )
 
-    def _on_subject_changed(self) -> None:
-        self.cfg["subject"] = self.subject_combo.currentData() or "auto"
+    def _sync_subject_btn(self) -> None:
+        code = str(self.cfg.get("subject", "auto") or "auto")
+        lbl = SUBJECT_LABELS.get(code, SUBJECT_LABELS["auto"])
+        self.subject_btn.setText(f"{lbl}  ▾")
+        self.subject_btn.setToolTip(f"Профиль предмета: {lbl}. Нажмите, чтобы выбрать.")
+
+    def _hide_subject_menu(self) -> None:
+        menu = getattr(self, "subject_menu", None)
+        if menu is not None and menu.isVisible():
+            menu.hide()
+
+    def _toggle_subject_menu(self) -> None:
+        menu = getattr(self, "subject_menu", None)
+        if menu is None:
+            return
+        if menu.isVisible():
+            menu.hide()
+            return
+        menu.adjustSize()
+        mw = max(self.subject_btn.width(), min(220, max(180, menu.sizeHint().width())))
+        mw = min(mw, max(120, self.width() - 12))
+        menu.setFixedWidth(mw)
+        menu.adjustSize()
+        tl = self.subject_btn.mapTo(self, QtCore.QPoint(0, 0))
+        x = max(6, min(tl.x(), self.width() - mw - 6))
+        y = tl.y() + self.subject_btn.height() + 3
+        if y + menu.height() > self.height() - 6:
+            y = max(6, tl.y() - menu.height() - 3)
+        menu.move(x, y)
+        menu.raise_()
+        menu.show()
+
+    def _set_subject(self, code: str) -> None:
+        if code not in SUBJECT_LABELS:
+            code = "auto"
+        self.cfg["subject"] = code
+        self._sync_subject_btn()
+        self._hide_subject_menu()
         self._schedule_save()
+        self._set_status(
+            f"Профиль: {SUBJECT_LABELS.get(code, SUBJECT_LABELS['auto'])}", "done", animate=True
+        )
 
     def _set_status(self, text: str, state: str = "idle", *, animate: bool = False) -> None:
         self._last_status_text = text
@@ -3179,10 +3326,33 @@ class OverlayWindow(QtWidgets.QWidget):
         self._sync_click_timer()
 
     def toggle_visible(self) -> None:
-        if self.isVisible():
+        if self._closing:
+            return
+        visible = self.isVisible()
+        if visible and sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                if hwnd and not is_window_visible(hwnd):
+                    visible = False
+            except Exception:
+                pass
+        if visible:
             self.hide_to_tray()
         else:
+            # Если окно было свёрнуто в капсулу, F9 возвращает его целиком.
+            if self._collapsed:
+                self._collapsed = False
+                self._apply_collapsed_state()
             self.show()
+            self.raise_()
+            if sys.platform == "win32":
+                try:
+                    hwnd = int(self.winId())
+                    if hwnd:
+                        show_window_no_activate(hwnd)
+                        bring_to_top(hwnd)
+                except Exception:
+                    pass
             self._anchors.set_visible(True)
             if self._auto_enabled and not self._auto_timer.isActive():
                 self._auto_timer.start()
@@ -3211,7 +3381,8 @@ class OverlayWindow(QtWidgets.QWidget):
         if self._settings_dlg is not None:
             self._settings_dlg.show()
             self._settings_dlg.raise_()
-            self._settings_dlg.activateWindow()
+            if not is_stealth_mode():
+                self._settings_dlg.activateWindow()
             return
         self._anchors.set_visible(False)
         if self._hotkey_thread is not None:
@@ -3226,7 +3397,8 @@ class OverlayWindow(QtWidgets.QWidget):
         self._position_settings_dialog(dlg)
         dlg.show()
         dlg.raise_()
-        dlg.activateWindow()
+        if not is_stealth_mode():
+            dlg.activateWindow()
 
     def _on_settings_closed(self, _result: int = 0) -> None:
         dlg = self._settings_dlg
@@ -3260,11 +3432,7 @@ class OverlayWindow(QtWidgets.QWidget):
                 threading.Thread(target=self._refresh_profile_bg, name="v4-profile", daemon=True).start()
         self._apply_opacity()
         self.apply_theme(self.cfg["ui"].get("theme", "dark"), save=False)
-        sub_idx = self.subject_combo.findData(self.cfg.get("subject", "auto"))
-        if sub_idx >= 0 and sub_idx != self.subject_combo.currentIndex():
-            self.subject_combo.blockSignals(True)
-            self.subject_combo.setCurrentIndex(sub_idx)
-            self.subject_combo.blockSignals(False)
+        self._sync_subject_btn()
         self._anchors.set_enabled(bool(self.cfg.get("anchors_enabled", True)))
         exclude = bool(self.cfg["ui"].get("exclude_from_capture", True))
         self._anchors.set_exclude_from_capture(exclude)

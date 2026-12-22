@@ -140,6 +140,13 @@ class LLMRouter:
         }
         self.models["balanced"] = self.models["fast"]
         self.models["pro_argon"] = self.models["ultra"]
+        self.max_tokens_by_mode: dict[str, int] = {
+            "fast": max(1024, int(os.getenv("MODEL_MAX_TOKENS_FAST", "6144") or 6144)),
+            "balanced": max(1024, int(os.getenv("MODEL_MAX_TOKENS_FAST", "6144") or 6144)),
+            "pro": max(1024, int(os.getenv("MODEL_MAX_TOKENS_PRO", "10240") or 10240)),
+            "ultra": max(1024, int(os.getenv("MODEL_MAX_TOKENS_ULTRA", "12288") or 12288)),
+            "pro_argon": max(1024, int(os.getenv("MODEL_MAX_TOKENS_ULTRA", "12288") or 12288)),
+        }
         self.prefer_gemini_direct = os.getenv("PREFER_GEMINI_DIRECT", "0").strip() == "1"
         self.free_vision_fallback = os.getenv("OPENROUTER_FREE_VISION_FALLBACK", "google/gemma-4-31b-it:free").strip()
         self.gemini_direct_fallbacks = [
@@ -175,7 +182,7 @@ class LLMRouter:
     async def start(self) -> None:
         if self._session is None or self._session.closed:
             connector = aiohttp.TCPConnector(limit=200, limit_per_host=150, keepalive_timeout=60, ttl_dns_cache=300)
-            timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_connect=10, sock_read=35)
+            timeout = aiohttp.ClientTimeout(total=None, connect=12, sock_connect=12, sock_read=95)
             self._session = aiohttp.ClientSession(connector=connector, timeout=timeout)
 
     async def close(self) -> None:
@@ -248,7 +255,7 @@ class LLMRouter:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
         use_key = (api_key_override or "").strip() or (self.gemini_api_keys[0] if self.gemini_api_keys else self.gemini_api_key)
         params = {"alt": "sse", "key": use_key}
-        gen_cfg: dict[str, Any] = {"temperature": 0.1}
+        gen_cfg: dict[str, Any] = {"temperature": 0.1, "maxOutputTokens": 8192}
         ml = model.lower()
         if any(g in ml for g in ("gemini-3", "gemini-4", "gemini-helium", "gemini-hydrogen", "helium", "argon", "carbon", "neon")):
             # Высокое разрешение vision критично для мелких индексов, формул, чертежей и кода.
@@ -281,12 +288,12 @@ class LLMRouter:
         }
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Accept-Encoding": "identity"}
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        base_read = 50 if reasoning_effort in ("medium", "high") else 32
+        base_read = 110 if reasoning_effort in ("medium", "high") else 60
         req_timeout = aiohttp.ClientTimeout(
             total=None,
-            connect=10,
-            sock_connect=10,
-            sock_read=max(base_read, 58) if audio_b64 else base_read,
+            connect=12,
+            sock_connect=12,
+            sock_read=max(base_read, 120) if audio_b64 else base_read,
         )
         try:
             async with self._session.post(url, params=params, headers=headers, data=body, timeout=req_timeout) as resp:
@@ -496,33 +503,37 @@ class LLMRouter:
                     },
                 }
             )
-        payload: dict[str, Any] = {
-            "model": route.model,
-            "stream": True,
-            "temperature": 0.1,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-        }
-        if route.reasoning_effort:
-            # OpenRouter унифицированный формат + совместимость со стандартным reasoning_effort.
-            if "openrouter.ai" in self.base_url:
-                payload["reasoning"] = {"effort": route.reasoning_effort, "exclude": True}
-            else:
-                payload["reasoning_effort"] = route.reasoning_effort
+        cur_max_tokens = max(1024, int(self.max_tokens_by_mode.get(mode, 6144)))
+        cur_effort = route.reasoning_effort
+        shrunk_tokens = False
+        lowered_reasoning = False
 
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        req_timeout = (
-            aiohttp.ClientTimeout(total=None, connect=10, sock_connect=10, sock_read=55)
-            if audio_b64
-            else None
-        )
         # Для Helium/primary на OpenRouter делаем до 3 попыток с коротким backoff при 429/500/502/503/504,
-        # и только затем (если настроен GEMINI_API_KEY) переключаемся на прямой Google AI Studio (тоже Helium!).
+        # плюс умное авто-восстановление при 402 (max_tokens) и пустом ответе после долгого reasoning на чертежах.
         or_retry_delays = (0.6, 1.4)
-        or_max_attempts = 3 if "helium" in route.model.lower() else 2
+        or_max_attempts = 4 if "helium" in route.model.lower() else 3
         for or_att in range(or_max_attempts):
+            payload: dict[str, Any] = {
+                "model": route.model,
+                "stream": True,
+                "temperature": 0.1,
+                "max_tokens": cur_max_tokens,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+            }
+            if cur_effort:
+                # OpenRouter унифицированный формат + совместимость со стандартным reasoning_effort.
+                if "openrouter.ai" in self.base_url:
+                    payload["reasoning"] = {"effort": cur_effort, "exclude": True}
+                else:
+                    payload["reasoning_effort"] = cur_effort
+
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            read_sec = 120 if (audio_b64 or cur_effort == "high" or mode in ("pro", "ultra", "pro_argon")) else 95
+            req_timeout = aiohttp.ClientTimeout(total=None, connect=12, sock_connect=12, sock_read=read_sec)
+
             got_any = False
             try:
                 async with self._session.post(
@@ -530,7 +541,29 @@ class LLMRouter:
                 ) as resp:
                     if resp.status >= 400:
                         raw_err = (await resp.text())[:500]
+                        low_err = raw_err.lower()
                         if resp.status == 402 and not is_free_route:
+                            m_aff = re.search(r"can only afford\s+(\d+)", raw_err, re.IGNORECASE)
+                            if not shrunk_tokens and (or_att + 1) < or_max_attempts:
+                                aff = int(m_aff.group(1)) if m_aff else 0
+                                if aff >= 1024:
+                                    new_tok = max(1024, min(aff - 128, cur_max_tokens - 512))
+                                elif not m_aff and ("max_tokens" in low_err or "more credits" in low_err):
+                                    new_tok = max(1536, cur_max_tokens // 2)
+                                else:
+                                    new_tok = 0
+                                if 1024 <= new_tok < cur_max_tokens:
+                                    log.warning(
+                                        "OpenRouter %s HTTP 402 (max_tokens=%d -> %d) — повторяю с уменьшенным лимитом токенов.",
+                                        route.model,
+                                        cur_max_tokens,
+                                        new_tok,
+                                    )
+                                    cur_max_tokens = new_tok
+                                    if cur_max_tokens <= 2560 and cur_effort == "high":
+                                        cur_effort = "low"
+                                    shrunk_tokens = True
+                                    continue
                             self._openrouter_no_credits_until = time.monotonic() + 1800
                             self._emit_error(
                                 "OpenRouter",
@@ -552,6 +585,17 @@ class LLMRouter:
                                 ):
                                     yield chunk
                                 return
+                        if (
+                            resp.status == 400
+                            and not shrunk_tokens
+                            and (or_att + 1) < or_max_attempts
+                            and cur_max_tokens > 2048
+                            and any(k in low_err for k in ("max_tokens", "context length", "token limit", "maximum context"))
+                        ):
+                            cur_max_tokens = max(2048, cur_max_tokens // 2)
+                            shrunk_tokens = True
+                            log.warning("OpenRouter %s HTTP 400 по токенам — повторяю с max_tokens=%d.", route.model, cur_max_tokens)
+                            continue
                         is_transient = resp.status in (429, 500, 502, 503, 504)
                         if is_transient and (or_att + 1) < or_max_attempts:
                             log.warning(
@@ -607,12 +651,17 @@ class LLMRouter:
                             if isinstance(msg, str) and msg:
                                 text += msg
                         if not text:
+                            if cur_effort and not lowered_reasoning and (or_att + 1) < or_max_attempts:
+                                cur_effort = "low" if cur_effort in ("high", "medium") else ""
+                                lowered_reasoning = True
+                                continue
                             raise UpstreamError("Пустой ответ от модели.", status_code=502, retryable=True)
                         yield text
                         return
 
                     buf = bytearray()
                     data_lines: list[str] = []
+                    stream_finished_empty = False
 
                     def _extract_or_texts(raw_lines: list[str]) -> tuple[bool, list[str]]:
                         joined = "\n".join(raw_lines).strip()
@@ -651,7 +700,8 @@ class LLMRouter:
                                     data_lines.clear()
                                     if is_done:
                                         if not got_any:
-                                            raise UpstreamError("Модель завершила поток без текста.", 502, retryable=True)
+                                            stream_finished_empty = True
+                                            break
                                         return
                                     for content in texts:
                                         got_any = True
@@ -661,18 +711,34 @@ class LLMRouter:
                                 continue
                             if line.startswith("data:"):
                                 data_lines.append(line[5:].lstrip(" "))
+                        if stream_finished_empty:
+                            break
                     # Дочитываем хвост SSE, если поток закрылся без пустой строки
-                    if buf:
+                    if not stream_finished_empty and buf:
                         tail_line = bytes(buf).decode("utf-8", errors="replace").rstrip("\r")
                         if tail_line.startswith("data:"):
                             data_lines.append(tail_line[5:].lstrip(" "))
-                    if data_lines:
+                    if not stream_finished_empty and data_lines:
                         _is_done, texts = _extract_or_texts(data_lines)
                         data_lines.clear()
                         for content in texts:
                             got_any = True
                             yield content
                     if not got_any:
+                        # Если reasoning потратил весь бюджет токенов и не выдал видимый ответ —
+                        # повторяем сразу с облегчённым reasoning, чтобы не ронять чертёж/сложную задачу.
+                        if cur_effort and not lowered_reasoning and (or_att + 1) < or_max_attempts:
+                            log.warning(
+                                "OpenRouter %s вернул пустой ответ (effort=%s, max_tokens=%d) — повторяю с облегчённым reasoning.",
+                                route.model,
+                                cur_effort,
+                                cur_max_tokens,
+                            )
+                            cur_effort = "low" if cur_effort in ("high", "medium") else ""
+                            if not shrunk_tokens:
+                                cur_max_tokens = min(16384, cur_max_tokens + 2048)
+                            lowered_reasoning = True
+                            continue
                         raise UpstreamError("Пустой поток от модели.", status_code=502, retryable=True)
                     return
             except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError) as exc:

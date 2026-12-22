@@ -1482,74 +1482,108 @@ def create_app(
             model_used = "unknown"
             got_delta = False
             refunded = False
+            producer_task: asyncio.Task[None] | None = None
             try:
                 yield ": connected\n\n"
                 async with solve_sem:
-                    try:
-                        async for ev_type, payload in router_inst.stream_solve(
-                            image_b64=req.image_b64,
-                            audio_b64=(req.audio_b64 or "").strip() or None,
-                            audio_mime=req.audio_mime,
-                            mode=eff_mode,
-                            subject=req.subject,
-                            anchors_enabled=req.anchors_enabled,
-                            with_explanations=req.with_explanations,
-                            followup_question=req.followup_question,
-                            previous_answer=req.previous_answer,
-                            pro_tier=str(lic.get("pro_tier") or "hydrogen"),
-                        ):
-                            if ev_type == "meta":
-                                model_used = str(payload.get("model", "unknown"))
-                                meta_out = {
-                                    "type": "meta",
-                                    "model": model_used,
-                                    "mode": eff_mode,
-                                    "pro_tier": str(lic.get("pro_tier") or "hydrogen"),
-                                    "credits_left": int(lic["credits_left"]),
-                                    "pro_credits_left": int(lic["pro_credits_left"]),
-                                    "ultra_credits_left": int(lic.get("ultra_credits_left", 0)),
-                                }
-                                yield f"data: {json.dumps(meta_out, ensure_ascii=False)}\n\n"
-                            elif ev_type == "delta":
-                                got_delta = True
-                                yield f"data: {json.dumps({'type': 'delta', 'text': payload}, ensure_ascii=False)}\n\n"
+                    ev_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=64)
 
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        db_inst.log_usage(key, hwid, eff_mode, model_used, elapsed_ms, ok=True)
-                        yield f"data: {json.dumps({'type': 'done', 'elapsed_ms': elapsed_ms}, ensure_ascii=False)}\n\n"
-                        yield "data: [DONE]\n\n"
-                    except UpstreamError as exc:
-                        if not got_delta and not refunded:
-                            refunded = True
-                            db_inst.refund_credit(key, eff_mode)
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        db_inst.log_usage(key, hwid, eff_mode, model_used, elapsed_ms, ok=False)
-                        fire_admin_error(
-                            "ИИ / OpenRouter",
-                            f"Сбой /v1/solve (mode={eff_mode}, HTTP {exc.status_code})",
-                            str(exc),
-                            dedupe_key=f"solve_upstream:{eff_mode}:{exc.status_code}",
-                            cooldown_sec=180.0,
-                            db=db_inst,
-                        )
-                        err_payload = {"type": "error", "message": str(exc)}
-                        yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
-                    except Exception as exc:  # noqa: BLE001
-                        log.exception("Непредвиденная ошибка стриминга")
-                        if not got_delta and not refunded:
-                            refunded = True
-                            db_inst.refund_credit(key, eff_mode)
-                        fire_admin_error(
-                            "ИИ / Сервер",
-                            f"Непредвиденная ошибка /v1/solve ({eff_mode})",
-                            f"{type(exc).__name__}: {exc}",
-                            dedupe_key=f"solve_exc:{type(exc).__name__}",
-                            cooldown_sec=180.0,
-                            db=db_inst,
-                        )
-                        err_payload = {"type": "error", "message": f"Ошибка сервера: {exc}"}
-                        yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                    async def _produce() -> None:
+                        try:
+                            async for ev_type, payload in router_inst.stream_solve(
+                                image_b64=req.image_b64,
+                                audio_b64=(req.audio_b64 or "").strip() or None,
+                                audio_mime=req.audio_mime,
+                                mode=eff_mode,
+                                subject=req.subject,
+                                anchors_enabled=req.anchors_enabled,
+                                with_explanations=req.with_explanations,
+                                followup_question=req.followup_question,
+                                previous_answer=req.previous_answer,
+                                pro_tier=str(lic.get("pro_tier") or "hydrogen"),
+                            ):
+                                await ev_q.put((ev_type, payload))
+                            await ev_q.put(("__done__", None))
+                        except UpstreamError as exc:
+                            await ev_q.put(("__upstream_err__", exc))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            log.exception("Непредвиденная ошибка стриминга")
+                            await ev_q.put(("__exc__", exc))
+
+                    producer_task = asyncio.create_task(_produce())
+                    while True:
+                        try:
+                            ev_type, payload = await asyncio.wait_for(ev_q.get(), timeout=8.0)
+                        except asyncio.TimeoutError:
+                            # SSE keepalive каждые 8с — прокси Amvera и клиент не рвут соединение,
+                            # пока модель глубоко анализирует сложный чертёж или ГОСТ-задачу.
+                            yield ": keepalive\n\n"
+                            continue
+
+                        if ev_type == "meta":
+                            model_used = str(payload.get("model", "unknown"))
+                            meta_out = {
+                                "type": "meta",
+                                "model": model_used,
+                                "mode": eff_mode,
+                                "pro_tier": str(lic.get("pro_tier") or "hydrogen"),
+                                "credits_left": int(lic["credits_left"]),
+                                "pro_credits_left": int(lic["pro_credits_left"]),
+                                "ultra_credits_left": int(lic.get("ultra_credits_left", 0)),
+                            }
+                            yield f"data: {json.dumps(meta_out, ensure_ascii=False)}\n\n"
+                        elif ev_type == "delta":
+                            got_delta = True
+                            yield f"data: {json.dumps({'type': 'delta', 'text': payload}, ensure_ascii=False)}\n\n"
+                        elif ev_type == "__done__":
+                            elapsed_ms = int((time.monotonic() - started) * 1000)
+                            db_inst.log_usage(key, hwid, eff_mode, model_used, elapsed_ms, ok=True)
+                            yield f"data: {json.dumps({'type': 'done', 'elapsed_ms': elapsed_ms}, ensure_ascii=False)}\n\n"
+                            yield "data: [DONE]\n\n"
+                            break
+                        elif ev_type == "__upstream_err__":
+                            exc = payload
+                            if not got_delta and not refunded:
+                                refunded = True
+                                db_inst.refund_credit(key, eff_mode)
+                            elapsed_ms = int((time.monotonic() - started) * 1000)
+                            db_inst.log_usage(key, hwid, eff_mode, model_used, elapsed_ms, ok=False)
+                            fire_admin_error(
+                                "ИИ / OpenRouter",
+                                f"Сбой /v1/solve (mode={eff_mode}, HTTP {exc.status_code})",
+                                str(exc),
+                                dedupe_key=f"solve_upstream:{eff_mode}:{exc.status_code}",
+                                cooldown_sec=180.0,
+                                db=db_inst,
+                            )
+                            err_payload = {"type": "error", "message": str(exc)}
+                            yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                            break
+                        elif ev_type == "__exc__":
+                            exc = payload
+                            if not got_delta and not refunded:
+                                refunded = True
+                                db_inst.refund_credit(key, eff_mode)
+                            fire_admin_error(
+                                "ИИ / Сервер",
+                                f"Непредвиденная ошибка /v1/solve ({eff_mode})",
+                                f"{type(exc).__name__}: {exc}",
+                                dedupe_key=f"solve_exc:{type(exc).__name__}",
+                                cooldown_sec=180.0,
+                                db=db_inst,
+                            )
+                            err_payload = {"type": "error", "message": f"Ошибка сервера: {exc}"}
+                            yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                            break
             finally:
+                if producer_task is not None and not producer_task.done():
+                    producer_task.cancel()
+                    try:
+                        await producer_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
                 # Гарантированный возврат кредита при обрыве клиента (CancelledError / GeneratorExit) до первого delta
                 if not got_delta and not refunded:
                     refunded = True

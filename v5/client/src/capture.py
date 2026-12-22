@@ -227,18 +227,38 @@ def prepare_capture(
     *,
     max_side: int = 1920,
     quality: int = 90,
+    max_bytes: int = 1_600_000,
 ) -> PreparedCapture:
-    """Подготовить чёткий JPEG (4:4:4) для vision-модели: формулы, индексы и код без мыла."""
+    """Подготовить чёткий JPEG (4:4:4) для vision-модели: формулы, индексы, чертежи без мыла и без переполнения лимитов."""
     img = image if image.mode == "RGB" else image.convert("RGB")
-    resized = img
-    if max(img.size) > max_side:
-        resized = img.copy()
-        resized.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    # subsampling=0 (4:4:4) критически важен для мелких цветных формул, индексов и подсветки кода.
-    resized.save(buf, format="JPEG", quality=int(quality), subsampling=0, optimize=False)
+
+    def _encode(src: Image.Image, side: int, q: int, sub: int = 0) -> tuple[Image.Image, bytes]:
+        cur = src
+        if max(src.size) > side:
+            cur = src.copy()
+            cur.thumbnail((side, side), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        cur.save(buf, format="JPEG", quality=int(q), subsampling=sub, optimize=False)
+        return cur, buf.getvalue()
+
+    resized, jpeg_bytes = _encode(img, int(max_side), int(quality), sub=0)
+    # Если плотный HD-чертёж (2400px 4:4:4) получился тяжелее 1.6 МБ, плавно ужимаем без потери читаемости размеров,
+    # чтобы запрос не обрывался по лимиту тела прокси/токенов.
+    if max_bytes > 0 and len(jpeg_bytes) > max_bytes:
+        attempts = [
+            (int(max_side), min(int(quality), 86), 0),
+            (min(int(max_side), 2048), min(int(quality), 86), 0),
+            (min(int(max_side), 1920), min(int(quality), 84), 0),
+            (min(int(max_side), 1920), 80, 2),
+            (min(int(max_side), 1600), 78, 2),
+        ]
+        for s_try, q_try, sub_try in attempts:
+            resized, jpeg_bytes = _encode(img, s_try, q_try, sub=sub_try)
+            if len(jpeg_bytes) <= max_bytes:
+                break
+
     return PreparedCapture(
-        jpeg=buf.getvalue(),
+        jpeg=jpeg_bytes,
         width=resized.width,
         height=resized.height,
         raw_width=image.width,

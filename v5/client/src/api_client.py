@@ -23,7 +23,7 @@ from .prompts import (
     build_user_prompt,
 )
 
-REQUEST_TIMEOUT = (12, 90)
+REQUEST_TIMEOUT = (12, 135)
 
 _SESSION = requests.Session()
 _ADAPTER = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=16)
@@ -114,6 +114,10 @@ def _localize_upstream_error(err_txt: str, status_code: int = 0) -> str:
             "Исчерпан бесплатный дневной лимит (RPD) этого ключа Google AI Studio. "
             "Добавьте 2-й бесплатный ключ через запятую в Настройках или переключитесь на Сервер NO ITMO."
         )
+    if "more credits" in low or "fewer max_tokens" in low or "can only afford" in low:
+        return "Временное ограничение лимита токенов на сервере. Повторите запрос или выделите область чертежа через Alt+S."
+    if "context length" in low or "request entity too large" in low or status_code == 413:
+        return "Изображение получилось слишком тяжёлым. Выделите нужную часть чертежа через Alt+S и повторите."
     if "high demand" in low or "overloaded" in low or status_code == 503:
         return (
             "Сервер Google Gemini временно перегружен (high demand). "
@@ -402,7 +406,7 @@ def _stream_server(
         payload["audio_b64"] = base64.b64encode(audio_wav).decode("ascii")
         payload["audio_mime"] = audio_mime or "audio/wav"
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    timeout = (12, 125) if audio_wav else REQUEST_TIMEOUT
+    timeout = (12, 150) if (audio_wav or subject == "drawing" or mode in ("pro", "ultra")) else REQUEST_TIMEOUT
     try:
         resp = _SESSION.post(url, headers=headers, data=body, stream=True, timeout=timeout)
     except requests.Timeout as exc:

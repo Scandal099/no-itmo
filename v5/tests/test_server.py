@@ -1207,6 +1207,87 @@ class ServerTests(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_openrouter_max_tokens_402_and_empty_reasoning_recovery(self) -> None:
+        """Авто-восстановление OpenRouter на чертежах: явный max_tokens, откат при 402 'can only afford' и повтор при пустом reasoning-стриме."""
+        seen_payloads: list[dict] = []
+        state = {"step": 0}
+
+        class MockOpenRouterHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_payloads.append(body)
+                state["step"] += 1
+                if state["step"] == 1:
+                    # 1-й вызов: имитируем 402 OpenRouter "can only afford 2400"
+                    err = json.dumps(
+                        {
+                            "error": {
+                                "message": "This request requires more credits, or fewer max_tokens. You requested up to 6144 tokens, but can only afford 2400.",
+                                "code": 402,
+                            }
+                        }
+                    ).encode("utf-8")
+                    self.send_response(402)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if state["step"] == 2:
+                    # 2-й вызов: имитируем пустой reasoning-поток (модель потратила бюджет на thinking)
+                    sse = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+                # 3-й вызов: успешный ответ по чертежу после снижения reasoning_effort
+                sse = (
+                    'data: {"choices":[{"delta":{"content":"**Ответы:**\\n1. Диаметр 24 мм (ГОСТ 2.307)"}}]}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockOpenRouterHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            router = LLMRouter(api_key="sk-or-test", base_url=f"http://127.0.0.1:{port}/api/v1", gemini_api_key="")
+            lic = self.db.create_license("pro", credits=10)
+            app = create_app(db=self.db, router=router)
+            with TestClient(app) as client:
+                r = client.post(
+                    "/v1/solve",
+                    headers={"Authorization": f"Bearer {lic['license_key']}", "X-Device-HWID": "hwid-draw-1"},
+                    json={
+                        "image_b64": base64.b64encode(b"fake-drawing-blueprint-bytes-123456").decode(),
+                        "mode": "fast",
+                        "subject": "drawing",
+                        "anchors_enabled": False,
+                    },
+                )
+                self.assertEqual(r.status_code, 200)
+                self.assertIn("Диаметр 24 мм", r.text)
+                self.assertEqual(len(seen_payloads), 3)
+                # 1-й запрос имеет явный max_tokens (не 65536)
+                self.assertEqual(seen_payloads[0].get("max_tokens"), 6144)
+                # 2-й запрос автоматически ужал max_tokens ниже 2400 (2400 - 128 = 2272)
+                self.assertEqual(seen_payloads[1].get("max_tokens"), 2272)
+                # 3-й запрос после пустого reasoning-стрима снизил reasoning_effort до "low"
+                self.assertEqual(seen_payloads[2].get("reasoning_effort"), "low")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

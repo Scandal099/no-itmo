@@ -45,6 +45,8 @@ from .hotkeys import (
 )
 from .pixel_fx import PIXEL_GLYPHS, UI_GLYPHS, PixelDissolveOverlay, TextScrambleGroup
 from .prompts import SUBJECT_LABELS
+from .stealth_combo import StealthComboBox
+from .stealth_input import StealthInputMixin, is_stealth_mode
 from .winapi import apply_capture_stealth
 
 # Временно скрываем вкладку/переключатель «Свой API» в клиенте (синхронно с BYOK_PLAN_ENABLED на сервере).
@@ -195,7 +197,7 @@ class _DialogMark(QtWidgets.QWidget):
         draw_brand_mark(p, QtCore.QRectF(1, 1, 16, 16), theme.get_palette(self._theme))
 
 
-class _FramelessGuideDialog(QtWidgets.QDialog):
+class _FramelessGuideDialog(StealthInputMixin, QtWidgets.QDialog):
     """Безрамочный 1-bit диалог гайда РФ-хоста и бесплатного Gemini (без системной полоски Windows сверху)."""
 
     def __init__(self, *, server_url: str, theme_name: str, exclude_from_capture: bool, parent=None):
@@ -211,6 +213,7 @@ class _FramelessGuideDialog(QtWidgets.QDialog):
             | QtCore.Qt.WindowType.Dialog
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
         )
+        self._init_stealth_input()
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setModal(False)
         self.setWindowModality(QtCore.Qt.WindowModality.NonModal)
@@ -307,7 +310,12 @@ class _FramelessGuideDialog(QtWidgets.QDialog):
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
+        self._stealth_apply_win32()
         apply_capture_stealth(self, self._exclude)
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        self._stealth_shutdown()
+        super().hideEvent(event)
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         p = QtGui.QPainter(self)
@@ -342,7 +350,7 @@ class _FramelessGuideDialog(QtWidgets.QDialog):
         super().mouseReleaseEvent(event)
 
 
-class SettingsDialog(QtWidgets.QDialog):
+class SettingsDialog(StealthInputMixin, QtWidgets.QDialog):
     """Скруглённый диалог настроек с вкладками, проверкой ключа и живым превью тем Void / Белая инверсия."""
 
     settings_saved = QtCore.Signal(dict, object)
@@ -350,13 +358,14 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def __init__(self, cfg: dict[str, Any], license_info: dict[str, Any] | None = None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"Настройки — {STEALTH_TITLE}")
+        self.setWindowTitle(STEALTH_TITLE)
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.Dialog
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
             | QtCore.Qt.WindowType.Tool
         )
+        self._init_stealth_input()
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setModal(False)
         self.setWindowModality(QtCore.Qt.WindowModality.NonModal)
@@ -438,12 +447,15 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
+        self._stealth_apply_win32()
         apply_capture_stealth(self, bool(self._cfg.get("ui", {}).get("exclude_from_capture", True)))
         if not self._anim_timer.isActive():
             self._anim_timer.start()
         self.play_entrance_animation(mode="materialize")
 
     def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        self._stealth_shutdown()
+        self._hide_combo_popups()
         self._stop_hotkey_record()
         if self._guide_dlg is not None:
             self._guide_dlg.close()
@@ -453,6 +465,8 @@ class SettingsDialog(QtWidgets.QDialog):
         super().hideEvent(event)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._stealth_shutdown()
+        self._hide_combo_popups()
         self._stop_hotkey_record()
         if self._guide_dlg is not None:
             self._guide_dlg.close()
@@ -463,7 +477,22 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
+        self._hide_combo_popups()
         self._dissolve.sync_geometry()
+
+    def _hide_combo_popups(self) -> None:
+        for combo in (
+            getattr(self, "prov_combo", None),
+            getattr(self, "scope_combo", None),
+            getattr(self, "subject_combo", None),
+            getattr(self, "audio_source_combo", None),
+            getattr(self, "auto_mode_combo", None),
+        ):
+            if combo is not None:
+                try:
+                    combo.hidePopup()
+                except Exception:
+                    pass
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         p = QtGui.QPainter(self)
@@ -679,7 +708,7 @@ class SettingsDialog(QtWidgets.QDialog):
         dl.setVerticalSpacing(7)
 
         dl.addWidget(self._muted("Провайдер"), 0, 0)
-        self.prov_combo = QtWidgets.QComboBox()
+        self.prov_combo = StealthComboBox()
         for pk in _PROVIDER_KEYS:
             self.prov_combo.addItem(DIRECT_PROVIDERS[pk]["label"], pk)
         self.prov_combo.currentIndexChanged.connect(self._on_provider_changed)
@@ -737,13 +766,13 @@ class SettingsDialog(QtWidgets.QDialog):
         grid.setColumnStretch(1, 1)
 
         grid.addWidget(self._muted("Область захвата по F8"), 0, 0)
-        self.scope_combo = QtWidgets.QComboBox()
+        self.scope_combo = StealthComboBox()
         for val, lbl in _SCOPE_ITEMS:
             self.scope_combo.addItem(lbl, val)
         grid.addWidget(self.scope_combo, 0, 1)
 
         grid.addWidget(self._muted("Профиль предмета"), 1, 0)
-        self.subject_combo = QtWidgets.QComboBox()
+        self.subject_combo = StealthComboBox()
         for val, lbl in SUBJECT_LABELS.items():
             self.subject_combo.addItem(lbl, val)
         grid.addWidget(self.subject_combo, 1, 1)
@@ -760,7 +789,7 @@ class SettingsDialog(QtWidgets.QDialog):
         grid.addWidget(self.quality_spin, 3, 1)
 
         grid.addWidget(self._muted("Источник звука («Слушать»)"), 4, 0)
-        self.audio_source_combo = QtWidgets.QComboBox()
+        self.audio_source_combo = StealthComboBox()
         for val, lbl in AUDIO_SOURCE_LABELS.items():
             self.audio_source_combo.addItem(lbl, val)
         grid.addWidget(self.audio_source_combo, 4, 1)
@@ -783,7 +812,7 @@ class SettingsDialog(QtWidgets.QDialog):
         ag.setColumnStretch(1, 1)
 
         ag.addWidget(self._muted("Режим авто-скринов"), 0, 0)
-        self.auto_mode_combo = QtWidgets.QComboBox()
+        self.auto_mode_combo = StealthComboBox()
         self.auto_mode_combo.addItem("Умный (при смене задания на экране)", "on_change")
         self.auto_mode_combo.addItem("По таймеру (каждые N сек после ответа)", "timer")
         ag.addWidget(self.auto_mode_combo, 0, 1)
@@ -961,6 +990,14 @@ class SettingsDialog(QtWidgets.QDialog):
         self.byok_lock_lbl.setStyleSheet(f"color:{p.ans_card_text}; background:transparent; border:none; font-size:12px;")
         self._render_license_card(self._lic)
         self._sync_byok_ui()
+        for combo in (
+            self.prov_combo,
+            self.scope_combo,
+            self.subject_combo,
+            self.audio_source_combo,
+            self.auto_mode_combo,
+        ):
+            combo.set_menu_theme(self._theme_name)
         if self.isVisible() and saved_size.width() >= 600 and self.size() != saved_size:
             self.resize(saved_size)
         if changed and self.isVisible():
@@ -1299,14 +1336,16 @@ class SettingsDialog(QtWidgets.QDialog):
             return
         if self._guide_dlg is not None and self._guide_dlg.isVisible():
             self._guide_dlg.raise_()
-            self._guide_dlg.activateWindow()
+            if not is_stealth_mode():
+                self._guide_dlg.activateWindow()
             return
         dlg = self._build_gemini_guide_dialog()
         dlg.finished.connect(lambda _r=0: setattr(self, "_guide_dlg", None))
         self._guide_dlg = dlg
         dlg.show()
         dlg.raise_()
-        dlg.activateWindow()
+        if not is_stealth_mode():
+            dlg.activateWindow()
 
     def _copy_license_key(self) -> None:
         key = str((self._lic or {}).get("license_key") or self._cfg.get("license_key") or "").strip()

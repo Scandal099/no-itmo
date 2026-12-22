@@ -21,6 +21,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from . import theme
 from .art_backdrop import draw_hud_reticle
 from .capture import get_monitors
+from .config import STEALTH_TITLE
 from .markdown_render import split_option_and_text, strip_service_blocks
 from .pixel_fx import MONO_GLYPHS, UI_GLYPHS, PixelDissolveOverlay, TextScrambleGroup
 from .winapi import (
@@ -1234,6 +1235,7 @@ class AnswerBadgeWidget(QtWidgets.QWidget):
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setWindowTitle(STEALTH_TITLE)
         self._exclude = exclude_from_capture
         self._theme_name = theme_name
 
@@ -1391,9 +1393,7 @@ class AnswerBadgeWidget(QtWidgets.QWidget):
                 if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
                     msg = ctypes.wintypes.MSG.from_address(int(message))
                     if msg.message in (0x0201, 0x0202, 0x0203, 0x0204, 0x0205):
-                        x = ctypes.c_short(msg.lParam & 0xFFFF).value
-                        y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
-                        pt = QtCore.QPoint(x, y)
+                        pt = self.mapFromGlobal(QtGui.QCursor.pos())
                         if msg.message in (0x0204, 0x0205):
                             if msg.message == 0x0204:
                                 self.closed.emit()
@@ -1455,6 +1455,7 @@ class TargetMarkerWidget(QtWidgets.QWidget):
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setWindowTitle(STEALTH_TITLE)
         self._exclude = exclude_from_capture
         self._theme_name = "light" if str(theme_name).lower() == "light" else "dark"
 
@@ -1654,9 +1655,7 @@ class TargetMarkerWidget(QtWidgets.QWidget):
                 if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
                     msg = ctypes.wintypes.MSG.from_address(int(message))
                     if msg.message in (0x0201, 0x0202, 0x0203, 0x0204, 0x0205):
-                        x = ctypes.c_short(msg.lParam & 0xFFFF).value
-                        y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
-                        pt = QtCore.QPoint(x, y)
+                        pt = self.mapFromGlobal(QtGui.QCursor.pos())
                         if msg.message in (0x0204, 0x0205):
                             if msg.message == 0x0204:
                                 self.closed.emit()

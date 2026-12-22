@@ -76,9 +76,9 @@ class SnipOverlay(QtWidgets.QWidget):
                 if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
                     msg = ctypes.wintypes.MSG.from_address(int(message))
                     if msg.message in (0x0200, 0x0201, 0x0202, 0x0204, 0x0205):
-                        x = ctypes.c_short(msg.lParam & 0xFFFF).value
-                        y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
-                        pt = QtCore.QPoint(x, y)
+                        # lParam — физические клиентские координаты. Берём курсор в
+                        # логических координатах Qt, чтобы выделение не съезжало при DPI.
+                        pt = self.mapFromGlobal(QtGui.QCursor.pos())
                         if msg.message == 0x0201:
                             self._origin = pt
                             self._current = pt
@@ -94,16 +94,7 @@ class SnipOverlay(QtWidgets.QWidget):
                                 self._current = None
                                 self.hide()
                                 if rect.width() >= 24 and rect.height() >= 24:
-                                    l, t, _r, _b = self._bounds
-                                    pl, ptp, pr, pb = logical_to_physical_rect(
-                                        (
-                                            l + rect.left(),
-                                            t + rect.top(),
-                                            l + rect.right(),
-                                            t + rect.bottom(),
-                                        )
-                                    )
-                                    self.region_selected.emit(pl, ptp, pr, pb)
+                                    self._emit_region(rect)
                                 else:
                                     self.cancelled.emit()
                         elif msg.message == 0x0204:
@@ -113,6 +104,13 @@ class SnipOverlay(QtWidgets.QWidget):
             except Exception:
                 pass
         return super().nativeEvent(eventType, message)
+
+    def _emit_region(self, rect: QtCore.QRect) -> None:
+        """Преобразовать логический локальный прямоугольник в физический экранный."""
+        tl = self.mapToGlobal(rect.topLeft())
+        br = self.mapToGlobal(rect.bottomRight())
+        pl, ptp, pr, pb = logical_to_physical_rect((tl.x(), tl.y(), br.x(), br.y()))
+        self.region_selected.emit(pl, ptp, pr, pb)
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         if event.key() == QtCore.Qt.Key.Key_Escape:
@@ -140,11 +138,7 @@ class SnipOverlay(QtWidgets.QWidget):
         rect = QtCore.QRect(self._origin, end).normalized()
         self.hide()
         if rect.width() >= 24 and rect.height() >= 24:
-            l, t, _r, _b = self._bounds
-            pl, pt, pr, pb = logical_to_physical_rect(
-                (l + rect.left(), t + rect.top(), l + rect.right(), t + rect.bottom())
-            )
-            self.region_selected.emit(pl, pt, pr, pb)
+            self._emit_region(rect)
         else:
             self.cancelled.emit()
 
