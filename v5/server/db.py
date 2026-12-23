@@ -123,6 +123,31 @@ def register_mod_tg_id(db: "Database | None", uid: int) -> None:
     db.set_setting("extra_mod_tg_ids", json.dumps(norm))
 
 
+def revoke_staff_tg_id(db: "Database | None", uid: int) -> bool:
+    """Удалить числовой tg_user_id из кэшированных extra_admin_tg_ids / extra_mod_tg_ids в БД."""
+    try:
+        n_uid = int(uid or 0)
+    except (TypeError, ValueError):
+        return False
+    if db is None or n_uid <= 0:
+        return False
+    removed = False
+    for key in ("extra_admin_tg_ids", "extra_mod_tg_ids"):
+        try:
+            raw = db.get_setting(key) or "[]"
+            ids = json.loads(raw)
+            if not isinstance(ids, list):
+                continue
+        except Exception:
+            continue
+        cur = [int(x) for x in ids if str(x).lstrip("-").isdigit() and int(x) > 0]
+        if n_uid in cur:
+            nxt = sorted({x for x in cur if x != n_uid})
+            db.set_setting(key, json.dumps(nxt))
+            removed = True
+    return removed
+
+
 def get_admin_tg_ids(db: "Database | None" = None) -> list[int]:
     """Уникальный список числовых Telegram ID всех создателей/админов (ADMIN_TG_ID + ADMIN_TG_IDS + БД + @miniscandal)."""
     found: list[int] = []
@@ -755,6 +780,11 @@ class Database:
                     created_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_ref_rewards_referrer ON referral_rewards(referrer_tg_id);
+
+                CREATE TABLE IF NOT EXISTS trial_claims (
+                    tg_user_id INTEGER PRIMARY KEY,
+                    claimed_at REAL NOT NULL
+                );
                 """
             )
             # Безопасная миграция уже существующей БД (добавляем новые колонки, если их ещё нет).
@@ -1085,8 +1115,12 @@ class Database:
             lic = self.get_user_license(uid)
             auto_trial = False
             if lic is None:
-                if not self.has_used_trial(uid):
-                    lic = self.create_license("trial", tg_user_id=uid)
+                if not self._has_used_trial_unlocked(uid):
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO trial_claims (tg_user_id, claimed_at) VALUES (?, ?)",
+                        (uid, now),
+                    )
+                    lic = self._create_license_unlocked("trial", tg_user_id=uid)
                     auto_trial = True
                 else:
                     msg = "У вас нет активного тарифа. Оформите подписку или пакет в NO ITMO App."
@@ -1159,13 +1193,43 @@ class Database:
             self._byok_buckets[key] = hits
             return True, "OK", lic
 
+    def _has_used_trial_unlocked(self, tg_user_id: int) -> bool:
+        uid = int(tg_user_id)
+        row = self._conn.execute(
+            "SELECT 1 FROM trial_claims WHERE tg_user_id = ? LIMIT 1",
+            (uid,),
+        ).fetchone()
+        if row is not None:
+            return True
+        row2 = self._conn.execute(
+            "SELECT 1 FROM licenses WHERE tg_user_id = ? LIMIT 1",
+            (uid,),
+        ).fetchone()
+        return row2 is not None
+
     def has_used_trial(self, tg_user_id: int) -> bool:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT 1 FROM licenses WHERE tg_user_id = ? LIMIT 1",
-                (int(tg_user_id),),
-            ).fetchone()
-            return row is not None
+            return self._has_used_trial_unlocked(tg_user_id)
+
+    def claim_trial(self, tg_user_id: int) -> tuple[bool, str, dict[str, Any] | None]:
+        """Атомарно выдать одноразовый бесплатный триал (защита от гонки параллельных запросов)."""
+        uid = int(tg_user_id or 0)
+        if uid <= 0:
+            return False, "Некорректный пользователь Telegram.", None
+        now = time.time()
+        with self._lock, self._conn:
+            if self._is_user_banned_unlocked(uid):
+                return False, "Аккаунт заблокирован. Обратитесь в поддержку.", None
+            if self._has_used_trial_unlocked(uid):
+                return False, "Бесплатный тест уже был активирован.", None
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO trial_claims (tg_user_id, claimed_at) VALUES (?, ?)",
+                (uid, now),
+            )
+            if cur.rowcount != 1:
+                return False, "Бесплатный тест уже был активирован.", None
+            lic = self._create_license_unlocked("trial", tg_user_id=uid)
+            return True, "Тестовый доступ активирован!", lic
 
     def _is_user_banned_unlocked(self, tg_user_id: int) -> bool:
         uid = int(tg_user_id or 0)
@@ -1661,7 +1725,9 @@ class Database:
         row = self._conn.execute("SELECT * FROM licenses WHERE license_key = ?", (key,)).fetchone()
         return self._row_to_license(row)
 
-    def _complete_payment_unlocked(self, invoice_id: str) -> dict[str, Any] | None:
+    def _complete_payment_unlocked(
+        self, invoice_id: str, *, expected_provider: str | None = None
+    ) -> dict[str, Any] | None:
         inv = str(invoice_id)
         now = time.time()
         row = self._conn.execute(
@@ -1669,9 +1735,11 @@ class Database:
         ).fetchone()
         if row is None or row["status"] == "paid":
             return None
+        prov_str = str(row["provider"])
+        if expected_provider and prov_str.strip().lower() != expected_provider.strip().lower():
+            return None
         uid_int = int(row["tg_user_id"])
         plan_str = str(row["plan"])
-        prov_str = str(row["provider"])
         amt_val = float(row["amount"])
         cur_str = str(row["currency"])
         ref_bonus_used = max(0, int(row["ref_bonus_used"] or 0))
@@ -1825,10 +1893,12 @@ class Database:
             "referral_reward": referral_reward,
         }
 
-    def complete_payment(self, invoice_id: str) -> dict[str, Any] | None:
+    def complete_payment(
+        self, invoice_id: str, *, expected_provider: str | None = None
+    ) -> dict[str, Any] | None:
         """Идемпотентно подтвердить оплату, выдать ключ, списать скидки и начислить реф. 10% пригласившему."""
         with self._lock, self._conn:
-            return self._complete_payment_unlocked(invoice_id)
+            return self._complete_payment_unlocked(invoice_id, expected_provider=expected_provider)
 
     # ------------------------------------------------------------------ key-value app settings
 

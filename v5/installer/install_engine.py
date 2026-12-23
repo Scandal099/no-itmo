@@ -348,18 +348,26 @@ def locate_payload_source() -> tuple[str, Path]:
 def _write_uninstall_helper(install_dir: Path, desktop_lnk: Path, start_menu_dir: Path) -> Path:
     """Создать лёгкий скрипт удаления внутри папки установки для штатного удаления из Windows."""
     uninst = install_dir / "uninstall.cmd"
-    ps_exe = str(install_dir / EXE_NAME).replace("'", "''")
+    # Передаём путь через env-переменную и одинарные кавычки/безопасное экранирование, без подстановки $() в PowerShell.
+    exe_str = str(install_dir / EXE_NAME).replace("%", "%%")
+    desk_str = str(desktop_lnk).replace("%", "%%")
+    start_str = str(start_menu_dir).replace("%", "%%")
+    int_str = str(install_dir / "_internal").replace("%", "%%")
+    ico_str = str(install_dir / "noitmo_icon.ico").replace("%", "%%")
+    rdm_str = str(install_dir / "README.txt").replace("%", "%%")
     lines = [
         "@echo off",
+        "setlocal",
         "chcp 65001 >nul",
-        f'powershell -NoProfile -Command "Get-Process RuntimeBroker -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq \'{ps_exe}\' }} | Stop-Process -Force"',
-        f'del /f /q "{desktop_lnk}" 2>nul',
-        f'rmdir /s /q "{start_menu_dir}" 2>nul',
+        f'set "NOITMO_EXE={exe_str}"',
+        'powershell -NoProfile -Command "Get-Process RuntimeBroker -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:NOITMO_EXE } | Stop-Process -Force"',
+        f'del /f /q "{desk_str}" 2>nul',
+        f'rmdir /s /q "{start_str}" 2>nul',
         f'reg delete "HKCU\\{UNINSTALL_REG_PATH}" /f >nul 2>nul',
-        f'del /f /q "{install_dir / EXE_NAME}" 2>nul',
-        f'rmdir /s /q "{install_dir / "_internal"}" 2>nul',
-        f'del /f /q "{install_dir / "noitmo_icon.ico"}" 2>nul',
-        f'del /f /q "{install_dir / "README.txt"}" 2>nul',
+        f'del /f /q "{exe_str}" 2>nul',
+        f'rmdir /s /q "{int_str}" 2>nul',
+        f'del /f /q "{ico_str}" 2>nul',
+        f'del /f /q "{rdm_str}" 2>nul',
         'echo NO ITMO v5 удалён. Личный конфиг сохранён (можно удалить папку вручную).',
         'start "" /b cmd /c "timeout /t 1 /nobreak >nul & del /f /q ""%~f0"""',
     ]
@@ -467,11 +475,19 @@ def run_installation(
     stage_dir.mkdir(parents=True, exist_ok=True)
 
     def _safe_rel(name: str) -> Path | None:
-        path = Path(str(name).replace("\\", "/"))
-        parts = [part for part in path.parts if part not in ("", ".", "..")]
+        raw = str(name).replace("\\", "/")
+        if ":" in raw:
+            return None
+        path = Path(raw)
+        if path.is_absolute():
+            return None
+        parts = [part for part in path.parts if part not in ("", ".", "..", "/")]
         if not parts:
             return None
         return Path(*parts)
+
+    _MAX_UNPACK_BYTES = 512 * 1024 * 1024  # защита от zip-бомбы (512 МБ)
+    stage_root_resolved = stage_dir.resolve()
 
     def _progress_extract(label: str, done: int, total: int) -> None:
         frac = min(1.0, done / max(1, total))
@@ -495,7 +511,9 @@ def run_installation(
                     # На случай zip с обёрткой NO_ITMO_v5/ сверху — снимаем её.
                     if len(rel.parts) > 1 and rel.parts[0].lower() in ("no_itmo_v5", "no_itmo_v4", "runtimebroker"):
                         rel = Path(*rel.parts[1:])
-                    dst = stage_dir / rel
+                    dst = (stage_dir / rel).resolve()
+                    if not dst.is_relative_to(stage_root_resolved):
+                        raise ValueError(f"Небезопасный путь в архиве: {info.filename}")
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     is_exe = rel.as_posix().lower() == EXE_NAME.lower()
                     with zf.open(info, "r") as fin, open(dst, "wb") as fout:
@@ -503,8 +521,10 @@ def run_installation(
                             chunk = fin.read(512 * 1024)
                             if not chunk:
                                 break
-                            fout.write(chunk)
                             extracted_bytes += len(chunk)
+                            if extracted_bytes > _MAX_UNPACK_BYTES:
+                                raise ValueError("Архив превышает допустимый размер распаковки (512 МБ).")
+                            fout.write(chunk)
                             if is_exe:
                                 hasher.update(chunk)
                                 bytes_written += len(chunk)

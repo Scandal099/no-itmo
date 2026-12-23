@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import datetime as dt
 import html
 import io
+import json
 import logging
 import os
 import time
@@ -30,14 +32,18 @@ from aiogram.types import (
 
 from .admin_bot import (
     _extract_forwarded_channel,
+    mask_secrets,
     notify_admin_error,
     notify_admin_promo_redemption,
     notify_admin_text,
     notify_admin_ticket,
+    probe_user_bot_is_channel_admin,
     set_active_admin_db,
+    sync_required_channel_binding,
 )
 from .db import (
     BYOK_PLAN_ENABLED,
+    DEFAULT_REQUIRED_CHANNEL_URL,
     MACOS_DOWNLOAD_ENABLED,
     PACK_PLAN_CODES,
     PLANS,
@@ -46,6 +52,7 @@ from .db import (
     SUBSCRIPTION_PLAN_CODES,
     Database,
     apply_discount_to_plan,
+    get_admin_tg_ids,
     get_admin_usernames,
     is_admin_user,
     is_member_status_subscribed,
@@ -262,6 +269,7 @@ async def run_bot(
     admin_id = int(os.getenv("ADMIN_TG_ID", "0") or 0)
     awaiting_ticket_users: set[int] = set()
     awaiting_promo_users: set[int] = set()
+    _bot_ticket_rate: dict[int, deque[float]] = {}
     _sub_cache: dict[tuple[str, int], tuple[bool, float]] = {}
     _last_sub_err_alert: list[float] = [0.0]
     pending_sub_actions: dict[int, dict[str, Any]] = {}
@@ -575,6 +583,9 @@ async def run_bot(
         is_mem = getattr(member, "is_member", None)
         subscribed = is_member_status_subscribed(status_val, is_mem)
         if subscribed:
+            if len(_sub_cache) > 5000:
+                for k_old in [k for k, v in _sub_cache.items() if now >= v[1]]:
+                    _sub_cache.pop(k_old, None)
             _sub_cache[cache_key] = (True, now + 10.0)
         else:
             _sub_cache.pop(cache_key, None)
@@ -760,6 +771,7 @@ async def run_bot(
         new_st = str(getattr(event.new_chat_member.status, "value", event.new_chat_member.status)).lower()
         cid_str = str(event.chat.id)
         ctitle = str(event.chat.title or "NO ITMO")[:120]
+        c_username = str(getattr(event.chat, "username", "") or "").strip().lstrip("@")
         actor_id = int(event.from_user.id) if event.from_user else 0
         actor_uname = str(getattr(event.from_user, "username", "") or "") if event.from_user else ""
         if new_st in ("administrator", "creator"):
@@ -779,30 +791,130 @@ async def run_bot(
                     db=db,
                 )
                 return
-            db.set_setting("req_channel_id", cid_str)
-            db.set_setting("req_channel_title", ctitle)
-            db.set_setting("req_channel_enabled", "1")
+
+            cur = resolve_required_channel(db)
+            if cur["chat_id"] and cur["chat_id"] != cid_str:
+                old_alive, _old_st = await probe_user_bot_is_channel_admin(cur["chat_id"])
+                if old_alive:
+                    # Не затираем действующий канал случайно (например, при добавлении в «Отзывы») — предлагаем переключить в 1 клик.
+                    cand_url = f"https://t.me/{c_username}" if c_username else ""
+                    db.set_setting(
+                        "pending_req_channel",
+                        json.dumps({"chat_id": cid_str, "title": ctitle, "url": cand_url}, ensure_ascii=False),
+                    )
+                    log.info(
+                        "Добавление @no_itmo_bot во второй канал %s (%s) — текущий %s (%s) активен, ждём подтверждения.",
+                        ctitle,
+                        cid_str,
+                        cur["title"],
+                        cur["chat_id"],
+                    )
+                    await notify_admin_text(
+                        "📢 <b>@no_itmo_bot добавлен админом в новый канал</b>\n\n"
+                        f"• Новый канал: <b>{html.escape(ctitle)}</b> (<code>{html.escape(cid_str)}</code>)\n"
+                        f"• Текущий обязательный: <b>{html.escape(cur['title'])}</b> (<code>{html.escape(cur['chat_id'])}</code>)\n\n"
+                        "Чтобы не сломать подписку текущим пользователям, канал не перезаписан автоматически. Переключить обязательную подписку на новый канал?",
+                        db=db,
+                        reply_markup={
+                            "inline_keyboard": [
+                                [{"text": f"✅ Переключить на «{ctitle[:28]}»", "callback_data": "adm:ch_switch_apply"}],
+                                [{"text": "🛡 Оставить текущий канал", "callback_data": "adm:ch_switch_keep"}],
+                            ]
+                        },
+                    )
+                    return
+
+            explicit_u = f"https://t.me/{c_username}" if c_username else ""
+            bound = await sync_required_channel_binding(db, cid_str, title=ctitle, explicit_url=explicit_u)
             _sub_cache.clear()
-            ch_now = resolve_required_channel(db)
-            log.info("Канал обязательной подписки автоматически привязан: %s (%s)", ctitle, cid_str)
+            ch_now = bound["channel"]
+            log.info("Канал обязательной подписки автоматически привязан: %s (%s) url=%s", ch_now["title"], cid_str, ch_now["url"])
+            url_warn = (
+                "\n\n⚠️ <b>Внимание:</b> приватная ссылка нового канала не подтянулась автоматически. "
+                "Отправьте в админ-бот <code>/set_channel https://t.me/+...</code> (или дайте @no_itmo_bot право «Приглашать по ссылке»)."
+                if bound["needs_manual_url"]
+                else ""
+            )
             await notify_admin_text(
                 "✅ <b>Канал для обязательной подписки автоматически подключён!</b>\n\n"
-                f"• Канал: <b>{html.escape(ctitle)}</b>\n"
-                f"• ID: <code>{html.escape(cid_str)}</code>\n"
-                f"• Ссылка: <code>{html.escape(ch_now['url'])}</code>\n\n"
-                "Автопроверка подписки в <b>@no_itmo_bot</b> и <b>Mini App</b> теперь активна. "
-                "Управление: <code>/channel</code>."
+                f"• Канал: <b>{html.escape(ch_now['title'])}</b>\n"
+                f"• ID: <code>{html.escape(ch_now['chat_id'])}</code>\n"
+                f"• Ссылка: <code>{html.escape(ch_now['url'])}</code>{url_warn}\n\n"
+                "Автопроверка подписки в <b>@no_itmo_bot</b>, <b>Mini App</b> и приложении на ПК активна. "
+                "Управление: <code>/channel</code>.",
+                db=db,
             )
         elif new_st in ("left", "kicked", "member"):
             cur = resolve_required_channel(db)
             if cur["chat_id"] == cid_str:
                 _sub_cache.clear()
-                log.warning("@no_itmo_bot потерял права администратора в канале %s (%s)", ctitle, cid_str)
-                await notify_admin_text(
-                    "⚠️ <b>@no_itmo_bot потерял права администратора в канале</b>\n\n"
-                    f"• Канал: <b>{html.escape(ctitle)}</b> (<code>{html.escape(cid_str)}</code>)\n"
-                    "Верните боту права администратора, чтобы автопроверка подписки снова заработала."
-                )
+                if new_st in ("left", "kicked"):
+                    db.set_setting("req_channel_id", "")
+                    db.set_setting("req_channel_title", "")
+                    log.warning("@no_itmo_bot удалён из канала %s (%s) — привязка очищена.", ctitle, cid_str)
+                    await notify_admin_text(
+                        "⚠️ <b>@no_itmo_bot удалён из канала обязательной подписки</b>\n\n"
+                        f"• Канал: <b>{html.escape(ctitle)}</b> (<code>{html.escape(cid_str)}</code>)\n\n"
+                        "Старый ID канала очищен, чтобы не мешать переключению. "
+                        "Добавьте <b>@no_itmo_bot</b> в админы нового канала, перешлите любой пост оттуда в @no_itmo_admin_bot или опубликуйте пост в новом канале.",
+                        db=db,
+                    )
+                else:
+                    log.warning("@no_itmo_bot потерял права администратора в канале %s (%s)", ctitle, cid_str)
+                    await notify_admin_text(
+                        "⚠️ <b>@no_itmo_bot потерял права администратора в канале</b>\n\n"
+                        f"• Канал: <b>{html.escape(ctitle)}</b> (<code>{html.escape(cid_str)}</code>)\n"
+                        "Верните боту права администратора, чтобы автопроверка подписки снова заработала.",
+                        db=db,
+                    )
+
+    @dp.channel_post()
+    async def on_channel_post_autobind(msg: Message) -> None:
+        """Если ID канала сброшен (бот был удалён из старого), безопасно привязать новый канал по первому посту (только если владелец там админ)."""
+        cur = resolve_required_channel(db)
+        if not cur["enabled"] or cur["chat_id"]:
+            return
+        if not msg.chat or not getattr(msg.chat, "id", None):
+            return
+        cid_str = str(msg.chat.id)
+        ctitle = str(getattr(msg.chat, "title", "") or "NO ITMO")[:120]
+        owner_ids = get_admin_tg_ids(db)
+        if not owner_ids:
+            return
+        owner_is_admin = False
+        for oid in owner_ids:
+            try:
+                m = await bot.get_chat_member(chat_id=msg.chat.id, user_id=oid)
+                st = str(getattr(m.status, "value", m.status)).lower()
+                if st in ("creator", "administrator"):
+                    owner_is_admin = True
+                    break
+            except Exception:
+                continue
+        if not owner_is_admin:
+            return
+        c_username = str(getattr(msg.chat, "username", "") or "").strip().lstrip("@")
+        bound = await sync_required_channel_binding(
+            db,
+            cid_str,
+            title=ctitle,
+            explicit_url=(f"https://t.me/{c_username}" if c_username else ""),
+        )
+        _sub_cache.clear()
+        ch_now = bound["channel"]
+        log.info("Канал обязательной подписки автоматически привязан по посту: %s (%s) url=%s", ch_now["title"], cid_str, ch_now["url"])
+        url_warn = (
+            "\n⚠️ Задайте ссылку командой <code>/set_channel https://t.me/+...</code>."
+            if bound["needs_manual_url"]
+            else ""
+        )
+        await notify_admin_text(
+            "✅ <b>Новый канал обязательной подписки подключён автоматически!</b>\n\n"
+            f"• Канал: <b>{html.escape(ch_now['title'])}</b>\n"
+            f"• ID: <code>{html.escape(ch_now['chat_id'])}</code>\n"
+            f"• Ссылка: <code>{html.escape(ch_now['url'])}</code>{url_warn}",
+            db=db,
+        )
 
     async def _deliver_start_arg(
         uid: int,
@@ -1153,10 +1265,10 @@ async def run_bot(
     @dp.callback_query(F.data == "trial")
     async def cb_trial(cb: CallbackQuery) -> None:
         uid = cb.from_user.id
-        if db.has_used_trial(uid):
-            await cb.answer("Триал уже использован.", show_alert=True)
+        ok_t, msg_t, lic = db.claim_trial(uid)
+        if not ok_t or not lic:
+            await cb.answer(msg_t, show_alert=True)
             return
-        lic = db.create_license("trial", tg_user_id=uid)
         await _edit_or_clean(
             cb,
             "🎉 <b>Тестовый доступ активирован!</b>\n\n" + _license_card(lic),
@@ -1623,7 +1735,7 @@ async def run_bot(
         if status != "paid":
             await cb.answer("Оплата ещё не поступила. Подождите 5–10 секунд и нажмите снова.", show_alert=True)
             return
-        completed = db.complete_payment(inv_id)
+        completed = db.complete_payment(inv_id, expected_provider=prov)
         if completed is not None:
             await treasury.on_payment_completed(completed, provider=prov)
             await _notify_referral_reward(completed)
@@ -1678,7 +1790,8 @@ async def run_bot(
         parts = (query.invoice_payload or "").split(":")
         uid = query.from_user.id if query.from_user else 0
         valid_payload = (
-            len(parts) >= 3
+            str(query.currency or "").upper() == "XTR"
+            and len(parts) >= 3
             and parts[0] == "stars"
             and parts[1].isdigit()
             and int(parts[1]) == uid
@@ -1688,8 +1801,20 @@ async def run_bot(
         if not valid_payload:
             await query.answer(ok=False, error_message="Некорректный счёт. Создайте новый платёж в Шопе.")
             return
+        code = parts[2]
+        if not is_plan_purchasable(code):
+            await query.answer(ok=False, error_message="Этот тариф временно недоступен для покупки.")
+            return
         if db.is_user_banned(uid):
             await query.answer(ok=False, error_message="Аккаунт заблокирован. Обратитесь в поддержку.")
+            return
+        eff = db.price_plan_for_user(uid, code)
+        expected_stars = int(eff.get("price_stars") or 0)
+        if expected_stars > 0 and int(query.total_amount or 0) < expected_stars:
+            await query.answer(
+                ok=False,
+                error_message="Цена или скидка по этому счёту изменилась. Создайте новый счёт в Шопе.",
+            )
             return
         await query.answer(ok=True)
 
@@ -1700,7 +1825,26 @@ async def run_bot(
             return
         uid = _remember_user(msg.from_user)
         parts = (sp.invoice_payload or "").split(":")
-        code = parts[2] if len(parts) >= 3 and parts[2] in PLANS else "starter"
+        if (
+            str(sp.currency or "").upper() != "XTR"
+            or len(parts) < 3
+            or parts[0] != "stars"
+            or not parts[1].isdigit()
+            or int(parts[1]) != uid
+            or parts[2] not in PLANS
+            or parts[2] == "trial"
+        ):
+            log.error("Отклонён некорректный successful_payment Stars: uid=%s payload=%r cur=%r", uid, sp.invoice_payload, sp.currency)
+            await notify_admin_error(
+                "Оплата Stars",
+                "Некорректный payload при оплате Stars",
+                f"uid={uid} cur={sp.currency} amt={sp.total_amount} payload={sp.invoice_payload}",
+                dedupe_key=f"stars_bad_payload:{uid}",
+                cooldown_sec=60.0,
+                db=db,
+            )
+            return
+        code = parts[2]
         ref_used = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
         paid_rub_eq = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 0
         inv_id = sp.telegram_payment_charge_id or f"stars-{uid}-{msg.message_id}"
@@ -1714,7 +1858,7 @@ async def run_bot(
             ref_bonus_used=ref_used,
             paid_rub_equiv=paid_rub_eq,
         )
-        completed = db.complete_payment(inv_id)
+        completed = db.complete_payment(inv_id, expected_provider="stars")
         if completed is not None:
             await treasury.on_payment_completed(completed, provider="stars")
             await _notify_referral_reward(completed)
@@ -1732,27 +1876,31 @@ async def run_bot(
             return
         uid = _remember_user(msg.from_user)
 
-        # 0. Владелец переслал пост из канала -> мгновенно привязываем ID канала и проверяем права бота
+        # 0. Владелец переслал пост из канала -> мгновенно привязываем ID, название и ссылку канала
         if is_admin_user(db, uid, getattr(msg.from_user, "username", "")):
             fwd_ch = _extract_forwarded_channel(msg)
             if fwd_ch is not None:
                 cid, ctitle = fwd_ch
-                db.set_setting("req_channel_id", str(cid))
-                db.set_setting("req_channel_title", ctitle[:120])
-                db.set_setting("req_channel_enabled", "1")
+                bound = await sync_required_channel_binding(db, str(cid), title=ctitle)
                 _sub_cache.clear()
+                ch_now = bound["channel"]
+                url_warn = (
+                    "\n⚠️ <b>Ссылка на канал не определилась автоматически</b> — отправьте в админ-бот <code>/set_channel https://t.me/+...</code>."
+                    if bound["needs_manual_url"]
+                    else f"\n• Ссылка: <code>{html.escape(ch_now['url'])}</code>"
+                )
                 try:
-                    m = await bot.get_chat_member(chat_id=cid, user_id=uid)
+                    m = await bot.get_chat_member(chat_id=int(ch_now["chat_id"]) if ch_now["chat_id"].lstrip("-").isdigit() else ch_now["chat_id"], user_id=uid)
                     st = getattr(m.status, "value", str(m.status))
                     note = (
-                        f"✅ <b>Канал «{html.escape(ctitle)}» (<code>{cid}</code>) подключён и проверен!</b>\n\n"
+                        f"✅ <b>Канал «{html.escape(ch_now['title'])}» (<code>{html.escape(ch_now['chat_id'])}</code>) подключён и проверен!</b>{url_warn}\n\n"
                         f"Ваш статус в канале: <code>{html.escape(str(st))}</code>.\n"
-                        "Обязательная подписка в боте и Mini App теперь <b>АКТИВНА</b>."
+                        "Обязательная подписка в боте, Mini App и приложении на ПК теперь <b>АКТИВНА</b>."
                     )
                 except Exception as exc:  # noqa: BLE001
                     note = (
-                        f"⚠️ <b>ID канала «{html.escape(ctitle)}» (<code>{cid}</code>) сохранён</b>, "
-                        f"но бот пока не видит участников (<code>{html.escape(str(exc)[:180])}</code>).\n\n"
+                        f"⚠️ <b>ID канала «{html.escape(ch_now['title'])}» (<code>{html.escape(ch_now['chat_id'])}</code>) сохранён</b>, "
+                        f"но бот пока не видит участников (<code>{html.escape(mask_secrets(str(exc))[:180])}</code>).{url_warn}\n\n"
                         "Добавьте <b>@no_itmo_bot</b> в администраторы канала, и проверка заработает автоматически."
                     )
                 await _send_clean(uid, note, reply_markup=_menu_for(uid), delete_user_msg=msg)
@@ -1771,12 +1919,36 @@ async def run_bot(
         # 2. Пользователь отправляет текст/скриншот нового тикета -> уведомление летит в отдельный админ-бот
         if uid in awaiting_ticket_users:
             awaiting_ticket_users.discard(uid)
+            now_m = time.monotonic()
+            if len(_bot_ticket_rate) > 5000:
+                for k_old in [k for k, dq in _bot_ticket_rate.items() if not dq or now_m - dq[-1] > 3600.0]:
+                    _bot_ticket_rate.pop(k_old, None)
+            dq_t = _bot_ticket_rate.setdefault(uid, deque())
+            while dq_t and now_m - dq_t[0] > 3600.0:
+                dq_t.popleft()
+            if dq_t and now_m - dq_t[-1] < 20.0:
+                await _send_clean(
+                    uid,
+                    "⏳ Подождите 20 секунд перед отправкой следующего обращения.",
+                    reply_markup=_menu_for(uid),
+                    delete_user_msg=msg,
+                )
+                return
+            if len(dq_t) >= 5:
+                await _send_clean(
+                    uid,
+                    "⏳ Достигнут лимит обращений (5 в час). Дождитесь ответа по открытым тикетам.",
+                    reply_markup=_menu_for(uid),
+                    delete_user_msg=msg,
+                )
+                return
             ticket_text = (msg.text or msg.caption or "").strip()
             if not ticket_text and msg.photo:
                 ticket_text = "[Приложен скриншот без текста]"
             if not ticket_text:
                 await _show_support_hub(uid, delete_user_msg=msg)
                 return
+            dq_t.append(now_m)
             uname = getattr(msg.from_user, "username", "") or ""
             ticket = db.create_ticket(uid, uname, ticket_text)
             photo_bytes: bytes | None = None
@@ -1824,6 +1996,35 @@ async def run_bot(
                 log.info("Установлена кнопка Mini App: %s", webapp_url)
             except Exception as exc:
                 log.warning("Не удалось установить MenuButtonWebApp: %s", exc)
+        # Автопроверка при старте: если бот был удалён из привязанного канала (например, старого),
+        # очищаем зависший req_channel_id и уведомляем владельца; если канал живой — подтягиваем актуальную ссылку.
+        try:
+            ch_boot = resolve_required_channel(db)
+            if ch_boot["enabled"] and ch_boot["chat_id"]:
+                ok_adm, st_adm = await probe_user_bot_is_channel_admin(ch_boot["chat_id"])
+                low_adm = str(st_adm or "").lower()
+                if not ok_adm and any(
+                    k in low_adm for k in ("kicked", "left", "chat not found", "forbidden", "bot is not a member")
+                ):
+                    old_title = ch_boot["title"]
+                    old_cid = ch_boot["chat_id"]
+                    db.set_setting("req_channel_id", "")
+                    db.set_setting("req_channel_title", "")
+                    _sub_cache.clear()
+                    log.warning("Старт бота: старый канал %s (%s) недоступен (%s) — привязка очищена.", old_title, old_cid, st_adm)
+                    await notify_admin_text(
+                        "⚠️ <b>Очищена битая привязка канала обязательной подписки</b>\n\n"
+                        f"• Старый канал: <b>{html.escape(old_title)}</b> (<code>{html.escape(old_cid)}</code>)\n"
+                        f"• Причина: <code>{html.escape(str(st_adm)[:160])}</code>\n\n"
+                        "Чтобы сразу привязать новый канал (ID + ссылка подтянутся сами):\n"
+                        "1️⃣ Перешлите любой пост из нового канала сюда или в @no_itmo_bot,\n"
+                        "2️⃣ Либо опубликуйте любой пост в новом канале (если @no_itmo_bot уже там админ).",
+                        db=db,
+                    )
+                elif ok_adm and (not db.get_setting("req_channel_url") or ch_boot["url"] == DEFAULT_REQUIRED_CHANNEL_URL):
+                    await sync_required_channel_binding(db, ch_boot["chat_id"], title=ch_boot["title"])
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Ошибка стартовой самопроверки канала: %s", mask_secrets(str(exc)))
         log.info("Пользовательский Telegram-бот запущен.")
         await dp.start_polling(bot, handle_signals=handle_signals)
     finally:

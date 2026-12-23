@@ -532,8 +532,15 @@
     if (d.sub_required && !PREVIEW_MODE) {
       if (subGateEl) {
         subGateEl.hidden = false;
+        const gateTitle = document.getElementById("sub-gate-title");
+        if (gateTitle) {
+          const chTitle = String(d.sub_channel_title || "").trim();
+          gateTitle.textContent = chTitle ? ("ПОДПИШИТЕСЬ НА «" + chTitle.toUpperCase() + "»") : "ПОДПИШИТЕСЬ НА КАНАЛ";
+        }
         const joinBtn = document.getElementById("sub-gate-join-btn");
-        if (joinBtn && d.sub_channel_url) joinBtn.href = d.sub_channel_url;
+        if (joinBtn && d.sub_channel_url && /^https:\/\/t\.me\//i.test(String(d.sub_channel_url))) {
+          joinBtn.href = d.sub_channel_url;
+        }
       }
       if (tabBarEl) tabBarEl.hidden = true;
       document.getElementById("app-main").hidden = true;
@@ -924,7 +931,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   // ---------------- Navigation
@@ -1201,13 +1209,13 @@
   }
 
   function openPayLink(url) {
-    if (!url) return;
-    if (tg && typeof tg.openTelegramLink === "function" && url.startsWith("https://t.me/")) {
+    if (!url || !/^https:\/\//i.test(String(url))) return;
+    if (tg && typeof tg.openTelegramLink === "function" && /^https:\/\/t\.me\//i.test(url)) {
       tg.openTelegramLink(url);
     } else if (tg && typeof tg.openLink === "function") {
       tg.openLink(url);
     } else {
-      window.open(url, "_blank");
+      window.open(url, "_blank", "noopener,noreferrer");
     }
   }
 

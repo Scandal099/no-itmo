@@ -18,6 +18,12 @@ from .pixel_fx import PIXEL_GLYPHS, UI_GLYPHS, PixelDissolveOverlay, TextScrambl
 from .winapi import apply_capture_stealth
 
 
+def _open_safe_https_url(url: str) -> None:
+    s = str(url or "").strip()
+    if s.startswith("https://"):
+        webbrowser.open(s)
+
+
 class _LoginWorker(QtCore.QObject):
     finished = QtCore.Signal(bool, str, object)
 
@@ -188,7 +194,7 @@ class LoginDialog(QtWidgets.QDialog):
         self.tg_open_bot_btn.setVisible(False)
         self.tg_open_bot_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.tg_open_bot_btn.clicked.connect(
-            lambda: webbrowser.open(self._tg_deep_link or self._cfg.get("telegram_bot_url", "https://t.me/no_itmo_bot"))
+            lambda: _open_safe_https_url(self._tg_deep_link or self._cfg.get("telegram_bot_url", "https://t.me/no_itmo_bot"))
         )
         l_tg.addWidget(self.tg_open_bot_btn)
         l_tg.addStretch()
@@ -231,7 +237,7 @@ class LoginDialog(QtWidgets.QDialog):
         self.bot_btn.setProperty("variant", "ghost")
         self.bot_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.bot_btn.clicked.connect(
-            lambda: webbrowser.open(self._cfg.get("telegram_bot_url", "https://t.me/no_itmo_bot"))
+            lambda: _open_safe_https_url(self._cfg.get("telegram_bot_url", "https://t.me/no_itmo_bot"))
         )
         foot.addWidget(self.credit_lbl)
         foot.addStretch()
@@ -342,8 +348,8 @@ class LoginDialog(QtWidgets.QDialog):
                 f"Код проверки: <b>{html.escape(code)}</b>.<br>"
                 f"Нажмите <b>«Открыть @{html.escape(bot_u)}»</b> ниже → Старт → «Подтвердить вход»."
             )
-            if self._tg_deep_link:
-                webbrowser.open(self._tg_deep_link)
+            if self._tg_deep_link and self._tg_deep_link.startswith("https://t.me/"):
+                _open_safe_https_url(self._tg_deep_link)
         self.tg_status_lbl.setVisible(True)
         self.tg_open_bot_btn.setVisible(True)
         self.tg_cancel_btn.setVisible(True)

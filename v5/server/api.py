@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from .admin_bot import (
     fire_admin_error,
+    mask_secrets,
     notify_admin_error,
     notify_admin_promo_redemption,
     notify_admin_ticket,
@@ -315,6 +316,56 @@ def create_app(
     app.state.gateways = gw_inst
     app.state.treasury = treasury_inst
 
+    def _extract_client_ip(request: Request) -> str:
+        """Безопасно извлечь IP клиента (X-Real-IP или правый hop X-Forwarded-For от доверенного прокси)."""
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip[:64]
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1][:64]
+        return (request.client.host if request.client else "unknown")[:64]
+
+    async def _read_body_limited(request: Request, max_bytes: int) -> bytes:
+        """Прочитать тело запроса с жёстким лимитом ДО буферизации в RAM (защита от OOM DoS)."""
+        cl_raw = (request.headers.get("content-length") or "").strip()
+        if cl_raw.isdigit() and int(cl_raw) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Размер запроса превышает допустимый лимит ({max(1, max_bytes // (1024 * 1024))} МБ).",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Размер запроса превышает допустимый лимит ({max(1, max_bytes // (1024 * 1024))} МБ).",
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    @app.middleware("http")
+    async def _security_headers_middleware(request: Request, call_next):
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        path = request.url.path
+        if path == "/app" or path.startswith("/app/"):
+            resp.headers.setdefault(
+                "Content-Security-Policy",
+                "frame-ancestors https://web.telegram.org https://*.telegram.org https://telegram.org https://t.me;",
+            )
+        elif path in ("/", "/tariffs", "/terms", "/privacy"):
+            resp.headers.setdefault("X-Frame-Options", "DENY")
+        return resp
+
     @app.exception_handler(Exception)
     async def _unhandled_exception_handler(request: Request, exc: Exception):
         log.exception("Необработанная ошибка API %s %s", request.method, request.url.path)
@@ -471,6 +522,9 @@ def create_app(
             r_obj = res.get("result") or {}
             subscribed = is_member_status_subscribed(str(r_obj.get("status") or ""), r_obj.get("is_member"))
             if subscribed:
+                if len(_webapp_sub_cache) > 5000:
+                    for k_old in [k for k, v in _webapp_sub_cache.items() if now >= v[1]]:
+                        _webapp_sub_cache.pop(k_old, None)
                 _webapp_sub_cache[cache_key] = (True, now + 10.0)
             else:
                 _webapp_sub_cache.pop(cache_key, None)
@@ -713,9 +767,10 @@ def create_app(
         is_sub, _ch = await _check_webapp_subscription(uid)
         if not is_sub:
             raise HTTPException(status_code=403, detail="Сначала подпишитесь на Telegram-канал NO ITMO.")
-        if db_inst.has_used_trial(uid):
-            raise HTTPException(status_code=400, detail="Бесплатный тест уже был активирован.")
-        lic = db_inst.create_license("trial", tg_user_id=uid)
+        ok_t, msg_t, lic = db_inst.claim_trial(uid)
+        if not ok_t or not lic:
+            code_t = 403 if "заблокирован" in msg_t.lower() else 400
+            raise HTTPException(status_code=code_t, detail=msg_t)
         return {"ok": True, "license": _public_license(lic)}
 
     @app.post("/v1/webapp/reset_hwid")
@@ -873,12 +928,12 @@ def create_app(
                     fire_admin_error(
                         "Оплата",
                         f"Ошибка создания счёта Platega ({code})",
-                        str(exc),
+                        mask_secrets(str(exc)),
                         dedupe_key="pay_create:platega",
                         cooldown_sec=180.0,
                         db=db_inst,
                     )
-                    raise HTTPException(status_code=502, detail=f"Ошибка СБП (Platega): {exc}") from exc
+                    raise HTTPException(status_code=502, detail="Не удалось создать счёт СБП. Попробуйте позже.") from exc
                 inv_id = str(inv["invoice_id"])
                 pay_url = str(inv["pay_url"])
                 db_inst.create_payment(
@@ -927,12 +982,12 @@ def create_app(
                 fire_admin_error(
                     "Оплата",
                     f"Ошибка создания счёта CryptoBot ({code})",
-                    str(exc),
+                    mask_secrets(str(exc)),
                     dedupe_key="pay_create:cryptobot",
                     cooldown_sec=180.0,
                     db=db_inst,
                 )
-                raise HTTPException(status_code=502, detail=f"Ошибка @CryptoBot: {exc}") from exc
+                raise HTTPException(status_code=502, detail="Не удалось создать счёт @CryptoBot. Попробуйте позже.") from exc
             inv_id = str(inv["invoice_id"])
             pay_url = inv.get("bot_invoice_url") or inv.get("pay_url") or ""
             db_inst.create_payment(
@@ -993,12 +1048,12 @@ def create_app(
             fire_admin_error(
                 "Оплата",
                 f"Ошибка Telegram Stars createInvoiceLink ({code})",
-                str(exc),
+                mask_secrets(str(exc)),
                 dedupe_key="pay_create:stars",
                 cooldown_sec=180.0,
                 db=db_inst,
             )
-            raise HTTPException(status_code=502, detail=f"Ошибка Telegram API: {exc}") from exc
+            raise HTTPException(status_code=502, detail="Не удалось создать счёт Telegram Stars. Попробуйте позже.") from exc
         if not res.get("ok") or not res.get("result"):
             desc_s = str(res.get("description") or "Не удалось создать счёт Stars.")
             fire_admin_error(
@@ -1045,16 +1100,16 @@ def create_app(
             fire_admin_error(
                 "Оплата",
                 f"Ошибка проверки счёта ({prov})",
-                str(exc),
+                mask_secrets(str(exc)),
                 dedupe_key=f"pay_check:{prov}",
                 cooldown_sec=180.0,
                 db=db_inst,
             )
-            raise HTTPException(status_code=502, detail=f"Не удалось проверить оплату: {exc}") from exc
+            raise HTTPException(status_code=502, detail="Не удалось проверить статус оплаты. Попробуйте позже.") from exc
 
         if status != "paid":
             return {"ok": True, "paid": False, "status": status}
-        completed = db_inst.complete_payment(req.invoice_id)
+        completed = db_inst.complete_payment(req.invoice_id, expected_provider=prov)
         if completed is not None:
             await treasury_inst.on_payment_completed(completed, provider=prov)
             await _notify_referral_reward_http(completed)
@@ -1066,10 +1121,7 @@ def create_app(
     @app.post("/v1/checkout/sbp")
     async def public_checkout_sbp(req: PublicSbpCheckoutRequest, request: Request) -> dict[str, Any]:
         """Публичный шаг оплаты СБП на витрине сайта (/ и /tariffs): реальная Platega или заглушка до подключения."""
-        client_ip = (
-            (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-            or (request.client.host if request.client else "unknown")
-        )
+        client_ip = _extract_client_ip(request)
         now_m = time.monotonic()
         if len(_sbp_checkout_rate) > 5000:
             cutoff = now_m - 60.0
@@ -1109,7 +1161,8 @@ def create_app(
                     payment_method=2,
                 )
             except Exception as exc:
-                raise HTTPException(status_code=502, detail=f"Ошибка СБП (Platega): {exc}") from exc
+                log.warning("Ошибка Platega checkout/sbp: %s", mask_secrets(str(exc)))
+                raise HTTPException(status_code=502, detail="Не удалось создать счёт СБП. Попробуйте позже.") from exc
             inv_id = str(inv["invoice_id"])
             pay_url = str(inv["pay_url"])
             db_inst.create_payment(inv_id, "platega", tg_uid, code, float(p["price_rub"]), "RUB", paid_rub_equiv=int(p["price_rub"]))
@@ -1151,15 +1204,28 @@ def create_app(
         return {"ok": True, "license": _public_license(lic)}
 
     _tg_auth_rate: dict[str, float] = {}
+    _tg_auth_ip_rate: dict[str, deque[float]] = {}
+    _tg_auth_push_window: dict[str, deque[float]] = {}
 
     @app.post("/v1/auth/tg/start")
-    async def tg_auth_start(req: TgAuthStartRequest) -> dict[str, Any]:
+    async def tg_auth_start(req: TgAuthStartRequest, request: Request) -> dict[str, Any]:
         """Начать беспарольный вход по Telegram @username / ID с подтверждением в @no_itmo_bot."""
         raw_user = req.username.strip().lstrip("@")
         if not raw_user:
             raise HTTPException(status_code=400, detail="Укажите свой Telegram @username или ID.")
         rate_key = raw_user.lower()
         now_m = time.monotonic()
+        client_ip = _extract_client_ip(request)
+        if len(_tg_auth_ip_rate) > 5000:
+            for ip_k in [k for k, dq in _tg_auth_ip_rate.items() if not dq or now_m - dq[-1] > 120.0]:
+                _tg_auth_ip_rate.pop(ip_k, None)
+        ip_dq = _tg_auth_ip_rate.setdefault(client_ip, deque())
+        while ip_dq and now_m - ip_dq[0] > 60.0:
+            ip_dq.popleft()
+        if len(ip_dq) >= 20:
+            raise HTTPException(status_code=429, detail="Слишком много попыток входа. Подождите минуту.")
+        ip_dq.append(now_m)
+
         if len(_tg_auth_rate) > 5000:
             cutoff = now_m - 60.0
             for k_old in [k for k, ts in _tg_auth_rate.items() if ts < cutoff]:
@@ -1167,6 +1233,18 @@ def create_app(
         if now_m - _tg_auth_rate.get(rate_key, 0.0) < 4.0:
             raise HTTPException(status_code=429, detail="Запрос уже отправлен. Проверьте Telegram-бота.")
         _tg_auth_rate[rate_key] = now_m
+
+        if len(_tg_auth_push_window) > 5000:
+            for u_k in [k for k, dq in _tg_auth_push_window.items() if not dq or now_m - dq[-1] > 300.0]:
+                _tg_auth_push_window.pop(u_k, None)
+        push_dq = _tg_auth_push_window.setdefault(rate_key, deque())
+        while push_dq and now_m - push_dq[0] > 300.0:
+            push_dq.popleft()
+        if len(push_dq) >= 6:
+            raise HTTPException(status_code=429, detail="Слишком много запросов на вход для этого аккаунта. Подождите пару минут.")
+        push_dq.append(now_m)
+
+        clean_dev = "".join(ch for ch in (req.device_name or "Windows PC") if ch.isprintable() and ch not in "\r\n\t").strip()[:60] or "Windows PC"
 
         user = db_inst.find_tg_user(raw_user)
         if user:
@@ -1191,7 +1269,7 @@ def create_app(
             tg_user_id=int(user["tg_user_id"]) if user else None,
             username=raw_user,
             hwid=req.hwid,
-            device_name=req.device_name or "Windows PC",
+            device_name=clean_dev,
             ttl_sec=300,
         )
         bot_username = os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@")
@@ -1201,7 +1279,7 @@ def create_app(
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         if user and bot_token:
             uid = int(user["tg_user_id"])
-            dev_label = html.escape((req.device_name or "ПК").strip()[:60])
+            dev_label = html.escape(clean_dev)
             msg_text = (
                 "<b>🔐 Запрос входа в NO ITMO</b>\n\n"
                 f"💻 Устройство: <b>{dev_label}</b>\n"
@@ -1368,11 +1446,14 @@ def create_app(
                 headers=headers,
                 data=body if body else None,
                 timeout=timeout,
+                allow_redirects=False,
             )
         except (TimeoutError, asyncio.TimeoutError) as exc:
-            raise HTTPException(status_code=504, detail=f"Таймаут РФ-хоста при обращении к апстриму: {exc}") from exc
+            log.warning("Таймаут РФ-хоста: %s", mask_secrets(str(exc)))
+            raise HTTPException(status_code=504, detail="Таймаут РФ-хоста при обращении к апстриму.") from exc
         except aiohttp.ClientError as exc:
-            raise HTTPException(status_code=502, detail=f"Ошибка соединения РФ-хоста с апстримом: {exc}") from exc
+            log.warning("Сбой соединения РФ-хоста: %s", mask_secrets(str(exc)))
+            raise HTTPException(status_code=502, detail="Ошибка соединения РФ-хоста с апстримом.") from exc
 
         ctype = resp.headers.get("Content-Type", "application/json")
         if resp.status >= 400 or "text/event-stream" not in ctype.lower():
@@ -1382,9 +1463,11 @@ def create_app(
                     raise HTTPException(status_code=502, detail="Ответ апстрима превышает лимит размера (10 МБ).")
                 status = resp.status
             except (TimeoutError, asyncio.TimeoutError) as exc:
-                raise HTTPException(status_code=504, detail=f"Таймаут чтения ответа апстрима: {exc}") from exc
+                log.warning("Таймаут чтения ответа РФ-хоста: %s", mask_secrets(str(exc)))
+                raise HTTPException(status_code=504, detail="Таймаут чтения ответа апстрима.") from exc
             except aiohttp.ClientError as exc:
-                raise HTTPException(status_code=502, detail=f"Ошибка чтения ответа апстрима: {exc}") from exc
+                log.warning("Сбой чтения ответа РФ-хоста: %s", mask_secrets(str(exc)))
+                raise HTTPException(status_code=502, detail="Ошибка чтения ответа апстрима.") from exc
             finally:
                 resp.release()
             return Response(content=raw, status_code=status, media_type=ctype.split(";")[0])
@@ -1427,7 +1510,7 @@ def create_app(
             fwd_headers["Content-Type"] = request.headers["content-type"]
         if request.headers.get("x-goog-api-key"):
             fwd_headers["x-goog-api-key"] = request.headers["x-goog-api-key"]
-        body = await request.body()
+        body = await _read_body_limited(request, _MAX_PROXY_REQ_BYTES)
         params = list(request.query_params.multi_items())
         return await _proxy_stream(
             method=request.method,
@@ -1472,7 +1555,7 @@ def create_app(
         if provider == "openrouter":
             fwd_headers["HTTP-Referer"] = "https://no-itmo.app"
             fwd_headers["X-Title"] = "NO ITMO BYOK"
-        body = await request.body()
+        body = await _read_body_limited(request, _MAX_PROXY_REQ_BYTES)
         params = list(request.query_params.multi_items())
         return await _proxy_stream(
             method=request.method,
@@ -1595,7 +1678,7 @@ def create_app(
                                 cooldown_sec=180.0,
                                 db=db_inst,
                             )
-                            err_payload = {"type": "error", "message": str(exc)}
+                            err_payload = {"type": "error", "message": mask_secrets(str(exc))}
                             yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                             break
                         elif ev_type == "__exc__":
@@ -1606,12 +1689,12 @@ def create_app(
                             fire_admin_error(
                                 "ИИ / Сервер",
                                 f"Непредвиденная ошибка /v1/solve ({eff_mode})",
-                                f"{type(exc).__name__}: {exc}",
+                                mask_secrets(f"{type(exc).__name__}: {exc}"),
                                 dedupe_key=f"solve_exc:{type(exc).__name__}",
                                 cooldown_sec=180.0,
                                 db=db_inst,
                             )
-                            err_payload = {"type": "error", "message": f"Ошибка сервера: {exc}"}
+                            err_payload = {"type": "error", "message": "Внутренняя ошибка сервера при обработке запроса. Кредит возвращён."}
                             yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                             break
             finally:
@@ -1643,7 +1726,7 @@ def create_app(
         crypto_pay_api_signature: str | None = Header(default=None, alias="crypto-pay-api-signature"),
     ) -> dict[str, Any]:
         """Webhook от @CryptoBot (Crypto Pay API) с проверкой HMAC-SHA256 подписи."""
-        raw_body = await request.body()
+        raw_body = await _read_body_limited(request, 2 * 1024 * 1024)
         if not cryptobot_token:
             raise HTTPException(status_code=503, detail="CRYPTOBOT_TOKEN не задан.")
         secret = hashlib.sha256(cryptobot_token.encode("utf-8")).digest()
@@ -1659,8 +1742,9 @@ def create_app(
         if data.get("update_type") == "invoice_paid":
             invoice = data.get("payload") or {}
             invoice_id = str(invoice.get("invoice_id") or "")
-            if invoice_id:
-                completed = db_inst.complete_payment(invoice_id)
+            inv_st = str(invoice.get("status") or "").lower()
+            if invoice_id and inv_st in ("", "paid"):
+                completed = db_inst.complete_payment(invoice_id, expected_provider="cryptobot")
                 if completed is not None:
                     tr = await treasury_inst.on_payment_completed(completed, provider="cryptobot")
                     await _notify_referral_reward_http(completed)
@@ -1701,7 +1785,7 @@ def create_app(
         status = str(data.get("status") or "").upper()
         invoice_id = str(data.get("id") or data.get("transactionId") or "")
         if status in ("CONFIRMED", "PAID", "SUCCESS") and invoice_id:
-            completed = db_inst.complete_payment(invoice_id)
+            completed = db_inst.complete_payment(invoice_id, expected_provider="platega")
             if completed is not None:
                 tr = await treasury_inst.on_payment_completed(completed, provider="platega")
                 await _notify_referral_reward_http(completed)
@@ -1738,7 +1822,7 @@ def create_app(
         state = str(data.get("state") or "").lower()
         invoice_id = str(data.get("id") or "")
         if state == "payed" and invoice_id:
-            completed = db_inst.complete_payment(invoice_id)
+            completed = db_inst.complete_payment(invoice_id, expected_provider="crystalpay")
             if completed is not None:
                 tr = await treasury_inst.on_payment_completed(completed, provider="crystalpay")
                 await _notify_referral_reward_http(completed)

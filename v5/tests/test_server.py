@@ -1557,6 +1557,148 @@ class ServerTests(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_security_hardening_and_channel_url_sync(self) -> None:
+        """Проверка автосинхронизации ссылки нового канала, атомарного триала, маскировки секретов и security headers."""
+        from concurrent.futures import ThreadPoolExecutor
+        from urllib.parse import parse_qs, urlparse
+
+        from server.admin_bot import (
+            mask_secrets,
+            probe_user_bot_is_channel_admin,
+            sync_required_channel_binding,
+        )
+        from server.db import register_mod_tg_id, resolve_required_channel, revoke_staff_tg_id
+
+        # 1. Маскировка секретов в логах/ошибках
+        masked = mask_secrets("err https://api.telegram.org/bot123456:ABCDEF1234567890abcdef_XYZ/send?key=AIzaSyA12345678901234567890 sk-or-v1-abcdef1234567890abcd")
+        self.assertNotIn("ABCDEF1234567890", masked)
+        self.assertNotIn("AIzaSyA1234567890", masked)
+        self.assertNotIn("sk-or-v1-abcdef", masked)
+
+        # 2. Атомарный триал под гонкой из 16 потоков -> выдаётся ровно 1 раз
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            trial_res = list(pool.map(lambda _i: self.db.claim_trial(919191)[0], range(16)))
+        self.assertEqual(sum(1 for x in trial_res if x), 1)
+        self.assertTrue(self.db.has_used_trial(919191))
+
+        # 3. Защита от кросс-провайдерного закрытия инвойса
+        self.db.create_payment("inv-prov-guard-1", "cryptobot", 919192, "starter", 3.0, "USDT")
+        self.assertIsNone(self.db.complete_payment("inv-prov-guard-1", expected_provider="platega"))
+        comp_ok = self.db.complete_payment("inv-prov-guard-1", expected_provider="cryptobot")
+        self.assertIsNotNone(comp_ok)
+
+        # 4. Отзыв кэшированного staff ID из БД
+        register_mod_tg_id(self.db, 888999)
+        self.assertTrue(revoke_staff_tg_id(self.db, 888999))
+        self.assertFalse(revoke_staff_tg_id(self.db, 888999))
+
+        # 5. Автосинхронизация req_channel_url + проверка статуса бота в канале (mock Telegram Bot API)
+        tg_chats = {
+            "-1009990001": {"id": -1009990001, "title": "NO ITMO New", "invite_link": "https://t.me/+NewInviteLink777"},
+            "-1009990002": {"id": -1009990002, "title": "NO ITMO Public", "username": "no_itmo_news"},
+            "-1009990003": {"id": -1009990003, "title": "Private No Link"},
+        }
+        tg_members = {
+            "-1009990001": {"ok": True, "result": {"status": "administrator"}},
+            "-1005846599519": {"ok": False, "error_code": 403, "description": "Forbidden: bot was kicked from the channel chat"},
+        }
+
+        class MockChanTg(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                cid = (qs.get("chat_id") or [""])[0]
+                if parsed.path.endswith("/getChat"):
+                    ch = tg_chats.get(cid)
+                    body = {"ok": True, "result": ch} if ch else {"ok": False, "description": "Bad Request: chat not found"}
+                elif parsed.path.endswith("/getChatMember"):
+                    body = tg_members.get(cid, {"ok": True, "result": {"status": "administrator"}})
+                else:
+                    body = {"ok": False, "description": "unknown"}
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                raw = json.dumps({"ok": False, "description": "not enough rights"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv_ch = ThreadingHTTPServer(("127.0.0.1", 0), MockChanTg)
+        ch_port = srv_ch.server_address[1]
+        threading.Thread(target=srv_ch.serve_forever, daemon=True).start()
+        prev_tg = {k: os.environ.get(k) for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_API_BASE")}
+        os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TEST_CHAN_SYNC_TOKEN"
+        os.environ["TELEGRAM_API_BASE"] = f"http://127.0.0.1:{ch_port}"
+        try:
+            # Привязка приватного канала с invite_link -> URL обновляется автоматически
+            res1 = asyncio.run(sync_required_channel_binding(self.db, "-1009990001"))
+            self.assertTrue(res1["url_synced"])
+            self.assertEqual(res1["channel"]["title"], "NO ITMO New")
+            self.assertEqual(res1["channel"]["url"], "https://t.me/+NewInviteLink777")
+
+            # Переключение на публичный канал -> URL становится https://t.me/no_itmo_news
+            res2 = asyncio.run(sync_required_channel_binding(self.db, "-1009990002"))
+            self.assertTrue(res2["url_synced"])
+            self.assertEqual(res2["channel"]["url"], "https://t.me/no_itmo_news")
+
+            # Переключение на приватный канал без invite_link -> флаг needs_manual_url=True
+            res3 = asyncio.run(sync_required_channel_binding(self.db, "-1009990003"))
+            self.assertFalse(res3["url_synced"])
+            self.assertTrue(res3["needs_manual_url"])
+            self.assertEqual(resolve_required_channel(self.db)["chat_id"], "-1009990003")
+
+            # Проверка статуса самого бота в живом vs выгнанном канале
+            ok_live, st_live = asyncio.run(probe_user_bot_is_channel_admin("-1009990001"))
+            self.assertTrue(ok_live)
+            self.assertEqual(st_live, "administrator")
+            ok_dead, st_dead = asyncio.run(probe_user_bot_is_channel_admin("-1005846599519"))
+            self.assertFalse(ok_dead)
+            self.assertIn("kicked", st_dead.lower())
+        finally:
+            srv_ch.shutdown()
+            srv_ch.server_close()
+            for k, v in prev_tg.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 6. HTTP Security Headers + лимит Content-Length в BYOK proxy + rate limit /v1/auth/tg/start
+        self.db.set_setting("req_channel_enabled", "0")
+        app = create_app(db=self.db, router=LLMRouter(api_key="test", base_url="http://127.0.0.1:9/v1"))
+        with TestClient(app) as client:
+            r_terms = client.get("/terms")
+            self.assertEqual(r_terms.status_code, 200)
+            self.assertEqual(r_terms.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(r_terms.headers.get("x-frame-options"), "DENY")
+            r_app = client.get("/app")
+            self.assertEqual(r_app.status_code, 200)
+            self.assertIn("frame-ancestors", r_app.headers.get("content-security-policy", ""))
+            self.assertIsNone(r_app.headers.get("x-frame-options"))
+
+            # BYOK oversized Content-Length отклоняется до буферизации (413)
+            byok_lic = self.db.create_license("byok", tg_user_id=919193)
+            r_big = client.post(
+                "/byok/gemini/v1beta/models/gemini-helium:generateContent",
+                headers={
+                    "X-License-Key": byok_lic["license_key"],
+                    "X-Device-HWID": "hwid-big-1",
+                    "Content-Length": str(30 * 1024 * 1024),
+                },
+                content=b"{}",
+            )
+            self.assertEqual(r_big.status_code, 413)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

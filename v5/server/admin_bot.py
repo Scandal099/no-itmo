@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -18,6 +19,7 @@ from aiogram.filters import Command
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -28,11 +30,14 @@ from .db import (
     Database,
     get_admin_tg_ids,
     get_admin_usernames,
+    get_mod_tg_ids,
     get_staff_role,
     is_admin_user,
+    is_member_status_subscribed,
     register_admin_tg_id,
     resolve_download_links,
     resolve_required_channel,
+    revoke_staff_tg_id,
 )
 from .payments import PaymentGateways
 from .router import LLMRouter
@@ -140,7 +145,29 @@ async def notify_admin_promo_redemption(
     return await notify_admin_text("\n".join(lines), db=use_db)
 
 
-async def notify_admin_text(text: str, *, db: Database | None = None) -> bool:
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(https?://[^\s/]+/bot)\d+:[A-Za-z0-9_-]{20,}", re.I), r"\1<REDACTED>"),
+    (re.compile(r"\bbot\d+:[A-Za-z0-9_-]{20,}\b"), "bot<REDACTED>"),
+    (re.compile(r"([?&](?:key|api_key|token)=)[^&\s'\"]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "AIza<REDACTED>"),
+    (re.compile(r"\bsk-or-v1-[0-9A-Za-z_-]{16,}\b"), "sk-or-v1-<REDACTED>"),
+)
+
+
+def mask_secrets(text: str) -> str:
+    """Скрыть возможные токены/API-ключи перед логированием или отправкой в алерты/ответы."""
+    s = str(text or "")
+    for rx, repl in _SECRET_PATTERNS:
+        s = rx.sub(repl, s)
+    return s
+
+
+async def notify_admin_text(
+    text: str,
+    *,
+    db: Database | None = None,
+    reply_markup: dict[str, Any] | None = None,
+) -> bool:
     """Отправить служебное HTML-уведомление всем создателям в админ-бот."""
     token = get_admin_bot_token()
     admin_ids = get_admin_tg_ids(db or _ACTIVE_ADMIN_DB)
@@ -151,12 +178,14 @@ async def notify_admin_text(text: str, *, db: Database | None = None) -> bool:
     try:
         async with aiohttp.ClientSession() as sess:
             for admin_tg in admin_ids:
-                body = {
+                body: dict[str, Any] = {
                     "chat_id": admin_tg,
                     "parse_mode": "HTML",
                     "text": text[:4000],
                     "disable_web_page_preview": True,
                 }
+                if reply_markup is not None:
+                    body["reply_markup"] = reply_markup
                 try:
                     async with sess.post(f"{tg_base}/bot{token}/sendMessage", json=body, timeout=12) as resp:
                         res = await resp.json(content_type=None)
@@ -169,9 +198,9 @@ async def notify_admin_text(text: str, *, db: Database | None = None) -> bool:
                                 (res or {}).get("description") if isinstance(res, dict) else resp.status,
                             )
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("Не удалось отправить уведомление админу %s: %s", admin_tg, exc)
+                    log.warning("Не удалось отправить уведомление админу %s: %s", admin_tg, mask_secrets(str(exc)))
     except Exception as exc:  # noqa: BLE001
-        log.warning("Не удалось отправить уведомление в админ-бот: %s", exc)
+        log.warning("Не удалось отправить уведомление в админ-бот: %s", mask_secrets(str(exc)))
     return any_ok
 
 
@@ -205,8 +234,8 @@ async def notify_admin_error(
     sup_line = f"\n<i>(подавлено повторов за паузу: {suppressed})</i>" if suppressed > 0 else ""
     msg = (
         f"🚨 <b>Ошибка · {html.escape(str(category)[:80])}</b>\n"
-        f"• <b>{html.escape(str(title)[:200])}</b>\n"
-        f"• Детали: <code>{html.escape(str(detail or '')[:900])}</code>"
+        f"• <b>{html.escape(mask_secrets(str(title))[:200])}</b>\n"
+        f"• Детали: <code>{html.escape(mask_secrets(str(detail or ''))[:900])}</code>"
         f"{sup_line}"
     )
     return await notify_admin_text(msg, db=db)
@@ -248,11 +277,12 @@ async def _probe_user_bot_channel_access(chat_id: str, probe_user_id: int) -> tu
     user_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not user_token:
         return False, "Не задан TELEGRAM_BOT_TOKEN"
-    target: int | str = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
+    tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+    target: int | str = int(chat_id) if str(chat_id).lstrip("-").isdigit() else str(chat_id)
     try:
         async with aiohttp.ClientSession() as sess:
             async with sess.get(
-                f"https://api.telegram.org/bot{user_token}/getChatMember",
+                f"{tg_base}/bot{user_token}/getChatMember",
                 params={"chat_id": str(target), "user_id": str(probe_user_id)},
                 timeout=10,
             ) as resp:
@@ -263,7 +293,121 @@ async def _probe_user_bot_channel_access(chat_id: str, probe_user_id: int) -> tu
                 desc = str((res or {}).get("description") if isinstance(res, dict) else f"HTTP {resp.status}")
                 return False, desc
     except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
+        return False, mask_secrets(str(exc))
+
+
+async def probe_user_bot_is_channel_admin(chat_id: str) -> tuple[bool, str]:
+    """Проверить, является ли сам @no_itmo_bot администратором указанного канала."""
+    user_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not user_token or ":" not in user_token:
+        return False, "Не задан TELEGRAM_BOT_TOKEN"
+    bot_uid_str = user_token.split(":", 1)[0].strip()
+    if not bot_uid_str.isdigit():
+        return False, "Некорректный TELEGRAM_BOT_TOKEN"
+    ok, info = await _probe_user_bot_channel_access(str(chat_id), int(bot_uid_str))
+    if not ok:
+        return False, info
+    st = str(info or "").strip().lower()
+    return st in ("administrator", "creator"), st
+
+
+async def fetch_channel_meta_via_user_bot(chat_id: str) -> dict[str, Any]:
+    """Получить название, canonical ID и актуальную ссылку (username / invite_link) канала через @no_itmo_bot."""
+    user_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not user_token:
+        return {"ok": False, "chat_id": str(chat_id), "title": "", "url": "", "error": "Не задан TELEGRAM_BOT_TOKEN"}
+    tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+    target: int | str = int(chat_id) if str(chat_id).lstrip("-").isdigit() else str(chat_id)
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async with sess.get(
+                f"{tg_base}/bot{user_token}/getChat",
+                params={"chat_id": str(target)},
+                timeout=10,
+            ) as resp:
+                res = await resp.json(content_type=None)
+            if not isinstance(res, dict) or not res.get("ok"):
+                desc = str((res or {}).get("description") if isinstance(res, dict) else f"HTTP {resp.status}")
+                return {"ok": False, "chat_id": str(chat_id), "title": "", "url": "", "error": desc}
+            chat = res.get("result") or {}
+            canon_id = str(chat.get("id") or chat_id)
+            title = str(chat.get("title") or "").strip()[:120]
+            username = str(chat.get("username") or "").strip().lstrip("@")
+            inv_link = str(chat.get("invite_link") or "").strip()
+            url = f"https://t.me/{username}" if username else inv_link
+            if not url:
+                # Пробуем получить или создать пригласительную ссылку, если у бота есть право "Приглашать по ссылке"
+                for ep, body in (
+                    ("exportChatInviteLink", {"chat_id": canon_id}),
+                    ("createChatInviteLink", {"chat_id": canon_id, "name": "NO ITMO Bot"}),
+                ):
+                    try:
+                        async with sess.post(f"{tg_base}/bot{user_token}/{ep}", json=body, timeout=8) as r2:
+                            d2 = await r2.json(content_type=None)
+                        if isinstance(d2, dict) and d2.get("ok"):
+                            val = d2.get("result")
+                            cand = val if isinstance(val, str) else (val.get("invite_link") if isinstance(val, dict) else "")
+                            if isinstance(cand, str) and cand.startswith("https://t.me/"):
+                                url = cand.strip()
+                                break
+                    except Exception:
+                        continue
+            return {
+                "ok": True,
+                "chat_id": canon_id,
+                "title": title,
+                "url": url,
+                "username": username,
+                "error": "",
+            }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "chat_id": str(chat_id), "title": "", "url": "", "error": mask_secrets(str(exc))}
+
+
+async def sync_required_channel_binding(
+    db: Database,
+    chat_id: str,
+    *,
+    title: str = "",
+    explicit_url: str = "",
+) -> dict[str, Any]:
+    """Привязать новый обязательный канал и автоматически синхронизировать его название и пригласительную ссылку."""
+    prev = resolve_required_channel(db)
+    meta = await fetch_channel_meta_via_user_bot(str(chat_id))
+    canon_id = str(meta.get("chat_id") or chat_id).strip()
+    changed_channel = bool(prev.get("chat_id") and prev["chat_id"] != canon_id)
+    final_title = (str(title or "").strip() or str(meta.get("title") or "").strip() or prev.get("title") or "NO ITMO")[:120]
+
+    db.set_setting("req_channel_id", canon_id)
+    db.set_setting("req_channel_title", final_title)
+    db.set_setting("req_channel_enabled", "1")
+    db.set_setting("pending_req_channel", "")
+
+    url_synced = False
+    clean_exp = str(explicit_url or "").strip()
+    if clean_exp:
+        if not clean_exp.startswith(("http://", "https://")):
+            clean_exp = f"https://{clean_exp}"
+        db.set_setting("req_channel_url", clean_exp)
+        url_synced = True
+    elif meta.get("url") and str(meta["url"]).startswith("https://t.me/"):
+        db.set_setting("req_channel_url", str(meta["url"]).strip())
+        url_synced = True
+    elif str(chat_id).strip().startswith("@"):
+        uname = str(chat_id).strip().lstrip("@")
+        if uname:
+            db.set_setting("req_channel_url", f"https://t.me/{uname}")
+            url_synced = True
+
+    ch_now = resolve_required_channel(db)
+    return {
+        "channel": ch_now,
+        "meta_ok": bool(meta.get("ok")),
+        "url_synced": url_synced,
+        "changed_channel": changed_channel,
+        "needs_manual_url": bool(changed_channel and not url_synced),
+        "error": str(meta.get("error") or ""),
+    }
 
 
 def _extract_forwarded_channel(msg: Message) -> tuple[int, str] | None:
@@ -903,16 +1047,21 @@ async def run_admin_bot(
             await msg.answer("✅ Ссылка на канал обновлена.\n\n" + txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
             return
         if first.lstrip("-").isdigit() or first.startswith("@"):
-            db.set_setting("req_channel_id", first)
-            db.set_setting("req_channel_enabled", "1")
+            explicit_u = ""
             if len(args) >= 2 and (args[1].startswith("http") or args[1].startswith("t.me/")):
-                u2 = args[1].strip()
-                db.set_setting("req_channel_url", u2 if u2.startswith("http") else f"https://{u2}")
-            ok, info = await _probe_user_bot_channel_access(first, msg.from_user.id)
+                explicit_u = args[1].strip()
+            bound = await sync_required_channel_binding(db, first, explicit_url=explicit_u)
+            cid_bound = bound["channel"]["chat_id"]
+            ok, info = await _probe_user_bot_channel_access(cid_bound, msg.from_user.id)
+            url_warn = (
+                "\n⚠️ <b>Ссылка на канал не определилась автоматически</b> (дайте боту право «Приглашать по ссылке» или отправьте <code>/set_channel https://t.me/+...</code>)."
+                if bound["needs_manual_url"]
+                else (f"\n🔗 Ссылка обновлена автоматически: <code>{html.escape(bound['channel']['url'])}</code>" if bound["url_synced"] else "")
+            )
             probe_note = (
-                f"✅ <b>@no_itmo_bot видит участников канала!</b> (ваш статус: <code>{html.escape(info)}</code>)"
+                f"✅ <b>@no_itmo_bot видит участников канала!</b> (ваш статус: <code>{html.escape(info)}</code>){url_warn}"
                 if ok
-                else f"⚠️ <b>ID сохранён, но @no_itmo_bot пока не видит канал</b> (<code>{html.escape(info)}</code>).\nДобавьте <b>@no_itmo_bot</b> в администраторы канала!"
+                else f"⚠️ <b>ID сохранён, но @no_itmo_bot пока не видит канал</b> (<code>{html.escape(info)}</code>).{url_warn}\nДобавьте <b>@no_itmo_bot</b> в администраторы канала!"
             )
             txt, kb = _channel_status_panel()
             await msg.answer(probe_note + "\n\n" + txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
@@ -922,6 +1071,134 @@ async def run_admin_bot(
             "• <code>/set_channel -1001234567890 [https://t.me/+...]</code>\n"
             "• <code>/set_channel https://t.me/+...</code>\n"
             "• <code>/set_channel on</code> / <code>off</code> / <code>clear</code>",
+            parse_mode="HTML",
+        )
+
+    @dp.callback_query(F.data == "adm:ch_switch_apply")
+    async def cb_adm_ch_switch_apply(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        raw_pend = db.get_setting("pending_req_channel") or ""
+        try:
+            cand = json.loads(raw_pend) if raw_pend else None
+        except Exception:
+            cand = None
+        if not isinstance(cand, dict) or not cand.get("chat_id"):
+            await cb.answer("Запрос на переключение уже устарел.", show_alert=True)
+            return
+        bound = await sync_required_channel_binding(
+            db,
+            str(cand["chat_id"]),
+            title=str(cand.get("title") or ""),
+            explicit_url=str(cand.get("url") or ""),
+        )
+        url_warn = (
+            "\n⚠️ <b>Внимание:</b> ссылка на новый канал не подтянулась автоматически — задайте её командой <code>/set_channel https://t.me/+...</code>."
+            if bound["needs_manual_url"]
+            else ""
+        )
+        txt, kb = _channel_status_panel()
+        await cb.message.answer(
+            f"✅ <b>Обязательный канал переключён на «{html.escape(bound['channel']['title'])}»!</b>{url_warn}\n\n{txt}",
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+        await cb.answer("Канал переключён!")
+
+    @dp.callback_query(F.data == "adm:ch_switch_keep")
+    async def cb_adm_ch_switch_keep(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        db.set_setting("pending_req_channel", "")
+        await cb.answer("Оставлен текущий канал.")
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+    @dp.my_chat_member()
+    async def on_admin_bot_channel_membership(event: ChatMemberUpdated) -> None:
+        chat_type = str(getattr(event.chat.type, "value", event.chat.type)).lower()
+        if chat_type not in ("channel", "supergroup"):
+            return
+        new_st = str(getattr(event.new_chat_member.status, "value", event.new_chat_member.status)).lower()
+        if new_st not in ("administrator", "creator"):
+            return
+        actor_id = int(event.from_user.id) if event.from_user else 0
+        actor_uname = str(getattr(event.from_user, "username", "") or "") if event.from_user else ""
+        if not is_admin_user(db, actor_id, actor_uname):
+            return
+        cid_str = str(event.chat.id)
+        ctitle = str(event.chat.title or "NO ITMO")[:120]
+        user_bot_ok, _st = await probe_user_bot_is_channel_admin(cid_str)
+        if user_bot_ok:
+            cur = resolve_required_channel(db)
+            old_alive = False
+            if cur["chat_id"] and cur["chat_id"] != cid_str:
+                old_alive, _ = await probe_user_bot_is_channel_admin(cur["chat_id"])
+            if not old_alive:
+                bound = await sync_required_channel_binding(db, cid_str, title=ctitle)
+                url_warn = (
+                    "\n⚠️ Задайте ссылку на канал командой <code>/set_channel https://t.me/+...</code>."
+                    if bound["needs_manual_url"]
+                    else ""
+                )
+                await notify_admin_text(
+                    "✅ <b>Новый канал обязательной подписки подключён!</b>\n\n"
+                    f"• Канал: <b>{html.escape(bound['channel']['title'])}</b>\n"
+                    f"• ID: <code>{html.escape(bound['channel']['chat_id'])}</code>\n"
+                    f"• Ссылка: <code>{html.escape(bound['channel']['url'])}</code>{url_warn}",
+                    db=db,
+                )
+        else:
+            await notify_admin_text(
+                "ℹ️ <b>Вы добавили админ-бота в канал</b>\n\n"
+                f"• Канал: <b>{html.escape(ctitle)}</b> (<code>{html.escape(cid_str)}</code>)\n\n"
+                "Проверка подписок работает через пользовательского бота — добавьте в администраторы этого канала <b>@no_itmo_bot</b> "
+                "(или перешлите сюда любой пост после добавления).",
+                db=db,
+            )
+
+    @dp.message(Command("staff"))
+    async def cmd_staff(msg: Message) -> None:
+        if not await _require_owner_msg(msg):
+            return
+        owners = get_admin_tg_ids(db)
+        mods = get_mod_tg_ids(db)
+        lines = ["👥 <b>Доступ к админ-боту (числовые TG ID)</b>\n", "<b>Владельцы (owner):</b>"]
+        for oid in owners:
+            u = db.get_tg_user(oid)
+            lines.append("• " + _format_tg_actor(oid, (u or {}).get("username", ""), (u or {}).get("first_name", "")))
+        lines.append("\n<b>Помощники (mod):</b>")
+        if mods:
+            for mid in mods:
+                u = db.get_tg_user(mid)
+                lines.append("• " + _format_tg_actor(mid, (u or {}).get("username", ""), (u or {}).get("first_name", "")))
+        else:
+            lines.append("• <i>пока нет</i>")
+        lines.append("\nУдалить кэшированный ID из БД: <code>/staff_revoke TG_ID</code>")
+        await msg.answer("\n".join(lines), parse_mode="HTML")
+
+    @dp.message(Command("staff_revoke"))
+    async def cmd_staff_revoke(msg: Message) -> None:
+        if not await _require_owner_msg(msg):
+            return
+        args = (msg.text or "").split()[1:]
+        if not args or not args[0].isdigit():
+            await msg.answer("Использование: <code>/staff_revoke 123456789</code>", parse_mode="HTML")
+            return
+        target_id = int(args[0])
+        if target_id == msg.from_user.id:
+            await msg.answer("⛔ Нельзя удалить собственный ID.")
+            return
+        ok = revoke_staff_tg_id(db, target_id)
+        await msg.answer(
+            f"✅ ID <code>{target_id}</code> удалён из кэшированного списка персонала в БД."
+            if ok
+            else f"ℹ️ ID <code>{target_id}</code> не найден в БД (проверьте переменные окружения).",
             parse_mode="HTML",
         )
 
@@ -1336,14 +1613,18 @@ async def run_admin_bot(
                 await msg.answer("⛔ Привязка обязательного канала доступна только владельцу.")
                 return
             cid, ctitle = fwd_ch
-            db.set_setting("req_channel_id", str(cid))
-            db.set_setting("req_channel_title", ctitle[:120])
-            db.set_setting("req_channel_enabled", "1")
-            ok, info = await _probe_user_bot_channel_access(str(cid), actor_uid)
+            bound = await sync_required_channel_binding(db, str(cid), title=ctitle)
+            cid_bound = bound["channel"]["chat_id"]
+            ok, info = await _probe_user_bot_channel_access(cid_bound, actor_uid)
+            url_warn = (
+                "\n⚠️ <b>Ссылка на канал не определилась автоматически</b> — отправьте <code>/set_channel https://t.me/+...</code> (или дайте @no_itmo_bot право «Приглашать по ссылке»)."
+                if bound["needs_manual_url"]
+                else (f"\n🔗 Ссылка обновлена автоматически: <code>{html.escape(bound['channel']['url'])}</code>" if bound["url_synced"] else "")
+            )
             probe_note = (
-                f"✅ <b>Канал привязан и проверен!</b> Автоподписка активна (ваш статус: <code>{html.escape(info)}</code>)."
+                f"✅ <b>Канал привязан и проверен!</b> Автоподписка активна (ваш статус: <code>{html.escape(info)}</code>).{url_warn}"
                 if ok
-                else f"⚠️ <b>Канал «{html.escape(ctitle)}» (<code>{cid}</code>) сохранён</b>, но @no_itmo_bot пока не администратор канала (<code>{html.escape(info)}</code>).\nДобавьте <b>@no_itmo_bot</b> в администраторы канала!"
+                else f"⚠️ <b>Канал «{html.escape(bound['channel']['title'])}» (<code>{cid_bound}</code>) сохранён</b>, но @no_itmo_bot пока не администратор канала (<code>{html.escape(info)}</code>).{url_warn}\nДобавьте <b>@no_itmo_bot</b> в администраторы канала!"
             )
             txt, kb = _channel_status_panel()
             await msg.answer(probe_note + "\n\n" + txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)

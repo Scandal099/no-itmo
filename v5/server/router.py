@@ -254,7 +254,7 @@ class LLMRouter:
             model = model[len("models/") :]
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
         use_key = (api_key_override or "").strip() or (self.gemini_api_keys[0] if self.gemini_api_keys else self.gemini_api_key)
-        params = {"alt": "sse", "key": use_key}
+        params = {"alt": "sse"}
         gen_cfg: dict[str, Any] = {"temperature": 0.1, "maxOutputTokens": 8192}
         ml = model.lower()
         if any(g in ml for g in ("gemini-3", "gemini-4", "gemini-helium", "gemini-hydrogen", "helium", "argon", "carbon", "neon")):
@@ -286,7 +286,13 @@ class LLMRouter:
             ],
             "generationConfig": gen_cfg,
         }
-        headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Accept-Encoding": "identity"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Accept-Encoding": "identity",
+        }
+        if use_key:
+            headers["x-goog-api-key"] = use_key
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         base_read = 110 if reasoning_effort in ("medium", "high") else 60
         req_timeout = aiohttp.ClientTimeout(
