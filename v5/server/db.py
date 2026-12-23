@@ -12,20 +12,20 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Актуальные релизные установщики NO ITMO v5.0.0 (Windows) / v4.0.4 (macOS) — GitHub Releases, прямые HTTPS-ссылки
+# Актуальные релизные установщики NO ITMO v5.0.0 (Windows / macOS) — GitHub Releases, прямые HTTPS-ссылки
 DEFAULT_DOWNLOADS: dict[str, str] = {
     "win_setup": "https://github.com/Scandal099/no-itmo/releases/download/v5.0.0/NO_ITMO_v5_Setup.exe",
     "win_zip": "https://github.com/Scandal099/no-itmo/releases/download/v5.0.0/NO_ITMO_v5_RuntimeBroker_by_Scandal099.zip",
-    "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.dmg",
-    "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.pkg",
-    "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.dmg",
-    "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-x86_64.pkg",
+    "mac_arm_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v5.0.0/NO_ITMO-macOS-arm64.dmg",
+    "mac_arm_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v5.0.0/NO_ITMO-macOS-arm64.pkg",
+    "mac_intel_dmg": "https://github.com/Scandal099/no-itmo/releases/download/v5.0.0/NO_ITMO-macOS-x86_64.dmg",
+    "mac_intel_pkg": "https://github.com/Scandal099/no-itmo/releases/download/v5.0.0/NO_ITMO-macOS-x86_64.pkg",
     "release_page": "https://github.com/Scandal099/no-itmo/releases/tag/v5.0.0",
 }
 
 
 def resolve_download_links(db: "Database") -> dict[str, str]:
-    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v5.0.0 / macOS v4.0.4)."""
+    """Разрешить актуальные ссылки на установщики Win / macOS (приоритет: БД /set_win,/set_mac -> env -> GitHub v5.0.0)."""
 
     def _clean(u: str, *, ignore_stale_win_v4: bool = False) -> str:
         s = str(u or "").strip()
@@ -2254,6 +2254,8 @@ class Database:
     def stats_summary(self) -> dict[str, Any]:
         now = time.time()
         day_ago = now - 86400
+        rub_rate = max(1.0, float(os.getenv("TREASURY_RUB_PER_USD", "90.0") or 90.0))
+        star_usd = max(0.001, float(os.getenv("TREASURY_STAR_USD", "0.013") or 0.013))
         with self._lock:
             total_keys = self._conn.execute("SELECT COUNT(*) FROM licenses").fetchone()[0]
             active_keys = self._conn.execute(
@@ -2265,21 +2267,65 @@ class Database:
             avg_ms = self._conn.execute(
                 "SELECT AVG(elapsed_ms) FROM usage_log WHERE ok=1 AND created_at >= ?", (day_ago,)
             ).fetchone()[0]
-            paid_rub = self._conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND currency='RUB'"
+            paid_orders = self._conn.execute(
+                "SELECT COUNT(*) FROM payments WHERE status='paid' AND amount > 0"
             ).fetchone()[0]
-            paid_usdt = self._conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND currency='USDT'"
-            ).fetchone()[0]
-            paid_stars = self._conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND currency='XTR'"
-            ).fetchone()[0]
+            paid_rub = float(
+                self._conn.execute(
+                    "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND UPPER(currency)='RUB'"
+                ).fetchone()[0]
+                or 0.0
+            )
+            paid_usdt = float(
+                self._conn.execute(
+                    "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND UPPER(currency) IN ('USDT','USDC','USD')"
+                ).fetchone()[0]
+                or 0.0
+            )
+            paid_stars = float(
+                self._conn.execute(
+                    "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND UPPER(currency) IN ('XTR','STARS')"
+                ).fetchone()[0]
+                or 0.0
+            )
+            paid_rub_24h = float(
+                self._conn.execute(
+                    "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND UPPER(currency)='RUB' AND COALESCE(paid_at, created_at) >= ?",
+                    (day_ago,),
+                ).fetchone()[0]
+                or 0.0
+            )
+            paid_usdt_24h = float(
+                self._conn.execute(
+                    "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND UPPER(currency) IN ('USDT','USDC','USD') AND COALESCE(paid_at, created_at) >= ?",
+                    (day_ago,),
+                ).fetchone()[0]
+                or 0.0
+            )
+            paid_stars_24h = float(
+                self._conn.execute(
+                    "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status='paid' AND UPPER(currency) IN ('XTR','STARS') AND COALESCE(paid_at, created_at) >= ?",
+                    (day_ago,),
+                ).fetchone()[0]
+                or 0.0
+            )
+            revenue_rub_usd = round(paid_rub / rub_rate, 2)
+            revenue_stars_usd = round(paid_stars * star_usd, 2)
+            revenue_usd_total = round(paid_usdt + (paid_rub / rub_rate) + (paid_stars * star_usd), 2)
+            revenue_usd_24h = round(paid_usdt_24h + (paid_rub_24h / rub_rate) + (paid_stars_24h * star_usd), 2)
             return {
                 "total_keys": int(total_keys),
                 "active_keys": int(active_keys),
                 "requests_24h": int(reqs_24h),
                 "avg_ms_24h": int(round(avg_ms or 0)),
-                "revenue_rub": round(float(paid_rub), 2),
-                "revenue_usdt": round(float(paid_usdt), 2),
-                "revenue_stars": int(paid_stars),
+                "paid_orders": int(paid_orders),
+                "revenue_rub": round(paid_rub, 2),
+                "revenue_usdt": round(paid_usdt, 2),
+                "revenue_stars": int(round(paid_stars)),
+                "revenue_rub_usd": revenue_rub_usd,
+                "revenue_stars_usd": revenue_stars_usd,
+                "revenue_usd_total": revenue_usd_total,
+                "revenue_usd_24h": revenue_usd_24h,
+                "rub_per_usd": rub_rate,
+                "star_usd": star_usd,
             }

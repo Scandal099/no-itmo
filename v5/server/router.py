@@ -829,20 +829,71 @@ class LLMRouter:
                     raise
         raise last_error or UpstreamError("Все модели временно недоступны.", status_code=503)
 
-    async def fetch_openrouter_credits(self) -> dict[str, float] | None:
-        """Узнать остаток баланса OpenRouter (для алертов админу в Telegram)."""
+    async def fetch_openrouter_credits(self) -> dict[str, Any] | None:
+        """Узнать остаток баланса и реальный расход OpenRouter (для финансов и алертов админу в Telegram)."""
         if not self.api_key or "openrouter.ai" not in self.base_url:
             return None
         await self.start()
         assert self._session is not None
-        url = self.base_url.rstrip("/") + "/credits"
+        base = self.base_url.rstrip("/")
+        req_timeout = aiohttp.ClientTimeout(total=10, connect=6, sock_connect=6, sock_read=8)
+        credits_key = (
+            os.getenv("OPENROUTER_PROVISIONING_KEY", "").strip()
+            or os.getenv("OPENROUTER_MGMT_KEY", "").strip()
+            or self.api_key
+        )
         try:
-            async with self._session.get(url, headers={"Authorization": f"Bearer {self.api_key}"}) as resp:
+            async with self._session.get(
+                f"{base}/credits",
+                headers={"Authorization": f"Bearer {credits_key}"},
+                timeout=req_timeout,
+            ) as resp:
+                if resp.status == 200:
+                    data = (await resp.json(content_type=None)).get("data") or {}
+                    total = float(data.get("total_credits", 0.0))
+                    used = float(data.get("total_usage", 0.0))
+                    return {
+                        "total": round(total, 4),
+                        "used": round(used, 4),
+                        "remaining": round(max(0.0, total - used), 4),
+                        "source": "credits",
+                    }
+        except Exception:
+            pass
+
+        # Фолбэк на /key (работает для любых обычных ключей OpenRouter, если /credits недоступен)
+        try:
+            async with self._session.get(
+                f"{base}/key",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                timeout=req_timeout,
+            ) as resp:
                 if resp.status != 200:
                     return None
-                data = (await resp.json()).get("data") or {}
-                total = float(data.get("total_credits", 0.0))
-                used = float(data.get("total_usage", 0.0))
-                return {"total": total, "used": used, "remaining": max(0.0, total - used)}
+                data = (await resp.json(content_type=None)).get("data") or {}
+                if not isinstance(data, dict):
+                    return None
+                used = float(data.get("usage", 0.0) or 0.0)
+                usage_daily = float(data.get("usage_daily", 0.0) or 0.0)
+                eff = data.get("effective_budget") if isinstance(data.get("effective_budget"), dict) else {}
+                rem_raw = data.get("limit_remaining")
+                if rem_raw is None and eff.get("remaining_usd") is not None:
+                    rem_raw = eff.get("remaining_usd")
+                lim_raw = data.get("limit")
+                if lim_raw is None and eff.get("limit_usd") is not None:
+                    lim_raw = eff.get("limit_usd")
+                remaining = round(max(0.0, float(rem_raw)), 4) if rem_raw is not None else None
+                total = (
+                    round(float(lim_raw), 4)
+                    if lim_raw is not None
+                    else (round(used + remaining, 4) if remaining is not None else None)
+                )
+                return {
+                    "total": total,
+                    "used": round(used, 4),
+                    "remaining": remaining,
+                    "usage_daily": round(usage_daily, 4),
+                    "source": "key" if remaining is not None else "key_usage_only",
+                }
         except Exception:
             return None

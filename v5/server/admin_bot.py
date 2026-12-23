@@ -317,11 +317,11 @@ def _admin_menu_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats"),
-                InlineKeyboardButton(text="🎫 Тикеты", callback_data="adm:tickets"),
+                InlineKeyboardButton(text="💵 Финансы / Баланс", callback_data="adm:treasury"),
             ],
             [
+                InlineKeyboardButton(text="🎫 Тикеты", callback_data="adm:tickets"),
                 InlineKeyboardButton(text="🎟 Промокоды", callback_data="adm:promos"),
-                InlineKeyboardButton(text="💰 Казначейство", callback_data="adm:treasury"),
             ],
             [
                 InlineKeyboardButton(text="🔑 Ключи / Бан", callback_data="adm:keys_help"),
@@ -334,18 +334,30 @@ def _admin_menu_kb() -> InlineKeyboardMarkup:
     )
 
 
+def _treasury_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Обновить баланс", callback_data="adm:treasury")],
+            [InlineKeyboardButton(text="⚡ Запустить авто-сплит сейчас", callback_data="admin_split_now")],
+            [InlineKeyboardButton(text="💳 Пополнить OpenRouter", url="https://openrouter.ai/settings/credits")],
+            [InlineKeyboardButton(text="← Меню", callback_data="adm:menu")],
+        ]
+    )
+
+
 def _admin_home_html() -> str:
     return (
         "🛠 <b>NO ITMO ADMIN · Панель владельца</b>\n\n"
-        "Сюда приходят все уведомления: новые тикеты поддержки, продажи, сплит казначейства и алерты баланса OpenRouter.\n\n"
+        "Сюда приходят все уведомления: новые тикеты поддержки, продажи, ошибки, сплит казначейства и алерты баланса OpenRouter.\n\n"
         "<b>Быстрые команды:</b>\n"
-        "• <code>/stats</code> — статистика и баланс OpenRouter\n"
+        "• <code>/stats</code> — статистика, заработок ($), баланс и прибыль\n"
+        "• <code>/balance</code> · <code>/finance</code> · <code>/treasury</code> — финансы, OpenRouter и казначейство\n"
         "• <code>/tickets</code> · <code>/reply T-XXXX текст</code> — поддержка\n"
         "• <code>/promo_free КОД ТАРИФ [ЛИМИТ]</code> — бесплатная подписка\n"
         "• <code>/promo_sale КОД % [ЛИМИТ] [ТАРИФ]</code> — скидка %\n"
         "• <code>/promos</code> · <code>/promo_del КОД</code> — управление промокодами\n"
         "• <code>/channel</code> · <code>/set_channel</code> — обязательная подписка на ТГК\n"
-        "• <code>/treasury</code> · <code>/split_now</code> — казначейство\n"
+        "• <code>/split_now</code> — ручной авто-сплит казначейства\n"
         "• <code>/genkey [тариф] [дни] [кредиты]</code> · <code>/ban КЛЮЧ</code>\n"
         "• <code>/revoke_byok [all|@user|КЛЮЧ]</code> — отобрать безлимит (BYOK)\n"
         "• <code>/set_win</code> · <code>/set_mac</code> — файлы/ссылки на скачивание"
@@ -402,21 +414,16 @@ async def run_admin_bot(
         return is_admin_user(db, uid, uname)
 
     async def _stats_text() -> str:
-        s = db.stats_summary()
-        bal = await router.fetch_openrouter_credits()
-        if bal:
-            low_warn = " ⚠️ <b>МАЛО ТОКЕНОВ!</b>" if bal["remaining"] < low_balance_usd else ""
-            bal_line = f"\nOpenRouter баланс: <b>${bal['remaining']:.2f}</b>{low_warn}"
-        else:
-            bal_line = ""
+        snap = await treasury.get_status_snapshot()
+        s = snap["stats"]
         open_t = len(db.list_open_tickets(limit=50))
+        finance_html = treasury.format_finance_block_html(snap)
         return (
             f"📊 <b>Статистика NO ITMO v5</b>\n"
             f"• Ключей всего / активных: <b>{s['total_keys']} / {s['active_keys']}</b>\n"
             f"• Запросов за 24ч: <b>{s['requests_24h']}</b> (средн. {s['avg_ms_24h']} мс)\n"
-            f"• Выручка: <b>{s.get('revenue_rub', 0):.0f} ₽</b> · <b>${s['revenue_usdt']:.2f} USDT</b> · <b>{s['revenue_stars']}⭐</b>\n"
-            f"• Открытых тикетов: <b>{open_t}</b>"
-            f"{bal_line}"
+            f"• Открытых тикетов: <b>{open_t}</b>\n\n"
+            f"{finance_html}"
         )
 
     def _promos_text() -> str:
@@ -510,13 +517,7 @@ async def run_admin_bot(
             await cb.answer("Только для владельца.", show_alert=True)
             return
         snap = await treasury.get_status_snapshot()
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="⚡ Запустить авто-сплит сейчас", callback_data="admin_split_now")],
-                [InlineKeyboardButton(text="💳 Пополнить OpenRouter", url="https://openrouter.ai/settings/credits")],
-            ]
-        )
-        await cb.message.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=kb)
+        await cb.message.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=_treasury_kb())
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:keys_help")
@@ -856,18 +857,12 @@ async def run_admin_bot(
     async def doc_set_mac(msg: Message) -> None:
         await _handle_set_download(msg, "mac")
 
-    @dp.message(Command("treasury"))
+    @dp.message(Command("treasury", "finance", "balance", "money"))
     async def cmd_treasury(msg: Message) -> None:
         if not msg.from_user or not _is_owner(msg.from_user):
             return
         snap = await treasury.get_status_snapshot()
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="⚡ Запустить авто-сплит сейчас", callback_data="admin_split_now")],
-                [InlineKeyboardButton(text="💳 Пополнить OpenRouter (Base USDC / Карта)", url="https://openrouter.ai/settings/credits")],
-            ]
-        )
-        await msg.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=kb)
+        await msg.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=_treasury_kb())
 
     @dp.message(Command("split_now"))
     async def cmd_split_now(msg: Message) -> None:
@@ -893,7 +888,7 @@ async def run_admin_bot(
             if actions
             else "\n\nℹ️ Нет сумм к автовыплате (или шлюз/контракт не настроен)."
         )
-        await cb.message.answer(treasury.format_treasury_html(snap) + note, parse_mode="HTML")
+        await cb.message.answer(treasury.format_treasury_html(snap) + note, parse_mode="HTML", reply_markup=_treasury_kb())
         await cb.answer("Готово!")
 
     @dp.message(Command("genkey"))
@@ -1088,9 +1083,10 @@ async def run_admin_bot(
             if not admin_ids:
                 continue
             bal = await router.fetch_openrouter_credits()
-            if bal is None:
+            if bal is None or bal.get("remaining") is None:
                 continue
-            if bal["remaining"] < low_balance_usd and not alerted:
+            rem_usd = float(bal["remaining"])
+            if rem_usd < low_balance_usd and not alerted:
                 alerted = True
                 kb = InlineKeyboardMarkup(
                     inline_keyboard=[
@@ -1101,14 +1097,14 @@ async def run_admin_bot(
                     try:
                         await bot.send_message(
                             aid,
-                            f"⚠️ <b>На OpenRouter мало токенов: ${bal['remaining']:.2f}</b> (порог &lt; ${low_balance_usd:g})\n"
+                            f"⚠️ <b>На OpenRouter мало токенов: ${rem_usd:.2f}</b> (порог &lt; ${low_balance_usd:g})\n"
                             "Пополните баланс OpenRouter, чтобы запросы не остановились.",
                             parse_mode="HTML",
                             reply_markup=kb,
                         )
                     except Exception:
                         pass
-            elif bal["remaining"] >= low_balance_usd:
+            elif rem_usd >= low_balance_usd:
                 alerted = False
 
     watchdog_task = asyncio.create_task(balance_watchdog())

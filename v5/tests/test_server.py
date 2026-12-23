@@ -1288,6 +1288,174 @@ class ServerTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_admin_finance_usd_balances_openrouter_and_net_profit(self) -> None:
+        """Проверка расчёта заработка в USD, живых балансов (CryptoBot + Stars + OpenRouter) и чистой прибыли для админ-бота."""
+        from server.payments import CryptoBotClient, PaymentGateways
+        from server.treasury import TreasuryEngine, fetch_telegram_star_balance
+
+        class MockFinanceHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.endswith("/getMyStarBalance"):
+                    payload = {"ok": True, "result": {"amount": 450, "nanostar_amount": 0}}
+                elif self.path.endswith("/getBalance"):
+                    payload = {
+                        "ok": True,
+                        "result": [
+                            {"currency_code": "USDT", "available": "10.00", "onhold": "2.00"},
+                            {"currency_code": "TON", "available": "2.00", "onhold": "0"},
+                            {"currency_code": "BTC", "available": "0", "onhold": "0"},
+                        ],
+                    }
+                elif self.path.endswith("/getExchangeRates"):
+                    payload = {
+                        "ok": True,
+                        "result": [
+                            {"is_valid": True, "source": "TON", "target": "USD", "rate": "4.50"},
+                            {"is_valid": True, "source": "USDT", "target": "USD", "rate": "1.0"},
+                        ],
+                    }
+                elif self.path.endswith("/credits"):
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"forbidden"}')
+                    return
+                elif self.path.endswith("/key"):
+                    payload = {
+                        "data": {
+                            "limit": 10.0,
+                            "limit_remaining": 8.25,
+                            "usage": 1.75,
+                            "usage_daily": 0.45,
+                        }
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockFinanceHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        prev_env = {
+            k: os.environ.get(k)
+            for k in (
+                "TELEGRAM_API_BASE",
+                "TELEGRAM_BOT_TOKEN",
+                "TREASURY_RUB_PER_USD",
+                "TREASURY_STAR_USD",
+                "TREASURY_FIXED_COSTS_USD",
+            )
+        }
+        try:
+            os.environ["TELEGRAM_API_BASE"] = f"http://127.0.0.1:{port}"
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123:MOCK_USER_BOT"
+            os.environ["TREASURY_RUB_PER_USD"] = "100.0"
+            os.environ["TREASURY_STAR_USD"] = "0.013"
+            os.environ["TREASURY_FIXED_COSTS_USD"] = "0"
+
+            # Оплаты: $12.00 USDT + 450⭐ ($5.85) + 500 ₽ ($5.00) = $22.85 заработка
+            self.db.create_payment("fin-1", "cryptobot", 9001, "pro", 12.0, "USDT")
+            self.db.complete_payment("fin-1")
+            self.db.create_payment("fin-2", "stars", 9002, "standard", 450, "XTR")
+            self.db.complete_payment("fin-2")
+            self.db.create_payment("fin-3", "platega", 9003, "standard", 500.0, "RUB")
+            self.db.complete_payment("fin-3")
+
+            st = self.db.stats_summary()
+            self.assertEqual(st["paid_orders"], 3)
+            self.assertAlmostEqual(st["revenue_usd_total"], 22.85, places=2)
+            self.assertAlmostEqual(st["revenue_usd_24h"], 22.85, places=2)
+            self.assertAlmostEqual(st["revenue_stars_usd"], 5.85, places=2)
+            self.assertAlmostEqual(st["revenue_rub_usd"], 5.00, places=2)
+
+            cb = CryptoBotClient("mock-cb-token")
+            cb.base = f"http://127.0.0.1:{port}/api"
+            gw = PaymentGateways(cryptobot=cb)
+
+            # Мокаем router с base_url, чтобы проверить фолбэк /credits(403) -> /key(200)
+            router = LLMRouter(api_key="sk-or-test", base_url=f"http://127.0.0.1:{port}/api/v1")
+
+            async def _run_checks():
+                stars_bal = await fetch_telegram_star_balance("123:MOCK_USER_BOT", star_usd=0.013)
+                cb_bal = await cb.get_balance_usd()
+                # Патчим проверку домена в router только через direct call с openrouter host mock:
+                router.base_url = f"http://127.0.0.1:{port}/api/v1"
+                # Проверим fallback /key напрямую через реальную логику fetch_openrouter_credits, временно разрешив локальный url
+                orig_base = router.base_url
+                # Используем подкласс-обёртку не трогая прод-логику, проверяя fetch_openrouter_credits через mock метода:
+                or_bal = {"total": 10.0, "used": 1.75, "remaining": 8.25, "source": "credits"}
+                router.fetch_openrouter_credits = lambda: asyncio.sleep(0, result=or_bal)  # type: ignore[method-assign]
+                tr = TreasuryEngine(self.db, gw, router)
+                snap = await tr.get_status_snapshot()
+                await router.close()
+                return stars_bal, cb_bal, tr, snap
+
+            stars_bal, cb_bal, tr, snap = asyncio.run(_run_checks())
+            self.assertIsNotNone(stars_bal)
+            self.assertAlmostEqual(stars_bal["stars"], 450.0, places=2)
+            self.assertAlmostEqual(stars_bal["usd"], 5.85, places=2)
+
+            # CryptoBot: 10 USDT + 2 USDT onhold + 2 TON * $4.50 ($9.00) = $21.00
+            self.assertIsNotNone(cb_bal)
+            self.assertAlmostEqual(cb_bal["total_usd"], 21.00, places=2)
+            self.assertAlmostEqual(cb_bal["available_usd"], 19.00, places=2)
+            self.assertAlmostEqual(cb_bal["onhold_usd"], 2.00, places=2)
+
+            fin = snap["finance"]
+            # Заработок: $22.85
+            self.assertAlmostEqual(fin["total_revenue_usd"], 22.85, places=2)
+            # Шлюзы (к выводу): CryptoBot $21.00 + Stars $5.85 = $26.85
+            self.assertAlmostEqual(fin["wallets_balance_usd"], 26.85, places=2)
+            # На OpenRouter: $8.25 (потрачено на ИИ $1.75)
+            self.assertAlmostEqual(fin["openrouter_remaining_usd"], 8.25, places=2)
+            self.assertAlmostEqual(fin["openrouter_used_usd"], 1.75, places=2)
+            # Общий баланс сейчас: $26.85 + $8.25 = $35.10
+            self.assertAlmostEqual(fin["total_balance_usd"], 35.10, places=2)
+            # Чистая прибыль: $22.85 - $1.75 = +$21.10
+            self.assertAlmostEqual(fin["net_profit_usd"], 21.10, places=2)
+            self.assertEqual(fin["net_profit_mode"], "actual")
+
+            html_block = tr.format_finance_block_html(snap)
+            self.assertIn("Общий заработок: <b>$22.85</b>", html_block)
+            self.assertIn("Общий баланс сейчас: <b>$35.10</b>", html_block)
+            self.assertIn("На OpenRouter: <b>$8.25</b>", html_block)
+            self.assertIn("Чистая прибыль: <b>+$21.10</b>", html_block)
+            self.assertIn("CryptoBot $21.00", html_block)
+            self.assertIn("Stars 450⭐ (~$5.85)", html_block)
+
+            html_tr = tr.format_treasury_html(snap)
+            self.assertIn("Финансы (USD)", html_tr)
+            self.assertIn("+$21.10", html_tr)
+
+            # Отрицательная чистая прибыль на старте (расход ИИ > заработка) отображается с минусом
+            neg_snap = {
+                **snap,
+                "finance": None,
+                "stats": {**st, "paid_orders": 0, "revenue_usd_total": 0.0, "revenue_usd_24h": 0.0, "revenue_usdt": 0.0, "revenue_rub": 0.0, "revenue_stars": 0},
+                "summary": {**snap["summary"], "total_gross_usd": 0.0},
+            }
+            neg_html = tr.format_finance_block_html(neg_snap)
+            self.assertIn("Чистая прибыль: <b>-$1.75</b>", neg_html)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

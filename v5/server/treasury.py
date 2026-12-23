@@ -77,6 +77,62 @@ def compute_revenue_split(
     }
 
 
+def _fmt_usd(val: float) -> str:
+    v = float(val or 0.0)
+    if abs(v) < 0.005:
+        v = 0.0
+    return f"${v:.2f}"
+
+
+def _fmt_signed_usd(val: float) -> str:
+    v = float(val or 0.0)
+    if abs(v) < 0.005:
+        return "$0.00"
+    return f"+${v:.2f}" if v > 0 else f"-${abs(v):.2f}"
+
+
+def _fmt_stars(val: float) -> str:
+    v = float(val or 0.0)
+    if abs(v - round(v)) < 1e-3:
+        return str(int(round(v)))
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+async def fetch_telegram_star_balance(
+    bot_token: str,
+    *,
+    star_usd: float | None = None,
+) -> dict[str, float] | None:
+    """Прочитать живой баланс Telegram Stars пользовательского бота (`getMyStarBalance`)."""
+    token = (bot_token or "").strip()
+    if not token:
+        return None
+    rate = max(0.001, float(star_usd if star_usd is not None else os.getenv("TREASURY_STAR_USD", "0.013") or 0.013))
+    tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{tg_base}/bot{token}/getMyStarBalance", timeout=10) as resp:
+                if resp.status >= 400:
+                    return None
+                data = await resp.json(content_type=None)
+        if not isinstance(data, dict) or not data.get("ok"):
+            return None
+        res = data.get("result") or {}
+        if not isinstance(res, dict):
+            return None
+        amount = int(res.get("amount") or 0)
+        nanostars = int(res.get("nanostar_amount") or 0)
+        stars = float(amount) + (float(nanostars) / 1_000_000_000.0)
+        return {
+            "stars": round(stars, 4),
+            "usd": round(stars * rate, 2),
+            "star_usd": rate,
+        }
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Не удалось получить баланс Telegram Stars (getMyStarBalance): %s", exc)
+        return None
+
+
 async def fetch_erc20_balance(
     rpc_url: str,
     token_address: str,
@@ -199,7 +255,11 @@ class TreasuryEngine:
             "splitter_chain_id": int(os.getenv("SPLITTER_CHAIN_ID", "8453") or 8453),
             "splitter_pk": os.getenv("SPLITTER_CALLER_PRIVATE_KEY", "").strip(),
             "low_balance_usd": float(os.getenv("OPENROUTER_LOW_BALANCE_USD", "5.0") or 5.0),
+            "rub_per_usd": max(1.0, float(os.getenv("TREASURY_RUB_PER_USD", "90.0") or 90.0)),
+            "star_usd": max(0.001, float(os.getenv("TREASURY_STAR_USD", "0.013") or 0.013)),
+            "fixed_costs_usd": max(0.0, float(os.getenv("TREASURY_FIXED_COSTS_USD", "0.0") or 0.0)),
             "admin_tg_id": int(os.getenv("ADMIN_TG_ID", "0") or 0),
+            "user_bot_token": os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             "bot_token": os.getenv("ADMIN_BOT_TOKEN", "").strip() or os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         }
 
@@ -329,23 +389,140 @@ class TreasuryEngine:
 
             return actions
 
+    def _build_finance_dict(
+        self,
+        *,
+        stats: dict[str, Any],
+        summary: dict[str, Any],
+        or_bal: dict[str, Any] | None,
+        cb_bal: dict[str, Any] | None,
+        st_bal: dict[str, Any] | None,
+        cp_bal: dict[str, Any] | None,
+        splitter_usdc: float | None,
+        cfg: dict[str, Any],
+    ) -> dict[str, Any]:
+        paid_orders = int(stats.get("paid_orders") or 0)
+        stats_rev_usd = float(stats.get("revenue_usd_total") or 0.0)
+        ledger_rev_usd = float(summary.get("total_gross_usd") or 0.0)
+        total_revenue_usd = round(
+            ledger_rev_usd if (paid_orders == 0 and ledger_rev_usd > 0) else stats_rev_usd,
+            2,
+        )
+        revenue_24h_usd = round(float(stats.get("revenue_usd_24h") or 0.0), 2)
+
+        or_remaining: float | None = None
+        or_used: float | None = None
+        or_total: float | None = None
+        or_usage_daily: float | None = None
+        if isinstance(or_bal, dict):
+            if or_bal.get("remaining") is not None:
+                or_remaining = round(float(or_bal["remaining"]), 2)
+            raw_used = or_bal.get("used", or_bal.get("usage"))
+            if raw_used is not None:
+                or_used = round(float(raw_used), 2)
+            if or_bal.get("total") is not None:
+                or_total = round(float(or_bal["total"]), 2)
+            if or_bal.get("usage_daily") is not None:
+                or_usage_daily = round(float(or_bal["usage_daily"]), 2)
+
+        cb_usd = round(float(cb_bal["total_usd"]), 2) if isinstance(cb_bal, dict) and cb_bal.get("total_usd") is not None else None
+        st_usd = round(float(st_bal["usd"]), 2) if isinstance(st_bal, dict) and st_bal.get("usd") is not None else None
+        st_stars = round(float(st_bal["stars"]), 4) if isinstance(st_bal, dict) and st_bal.get("stars") is not None else None
+        cp_usd = round(float(cp_bal["total_usd"]), 2) if isinstance(cp_bal, dict) and cp_bal.get("total_usd") is not None else None
+        sp_usd = round(float(splitter_usdc), 2) if splitter_usdc is not None else None
+
+        wallets_balance_usd = round(
+            sum(v for v in (cb_usd, st_usd, cp_usd, sp_usd) if v is not None),
+            2,
+        )
+        total_balance_usd = round(wallets_balance_usd + (or_remaining or 0.0), 2)
+
+        fixed_costs_usd = round(float(cfg.get("fixed_costs_usd") or 0.0), 2)
+        if or_used is not None:
+            total_expenses_usd = round(or_used + fixed_costs_usd, 2)
+            net_profit_usd = round(total_revenue_usd - total_expenses_usd, 2)
+            net_profit_mode = "actual"
+        else:
+            planned_api = float(summary.get("api_total_usd") or 0.0)
+            total_expenses_usd = round(planned_api + fixed_costs_usd, 2)
+            net_profit_usd = round(total_revenue_usd - total_expenses_usd, 2)
+            net_profit_mode = "estimated"
+
+        return {
+            "total_revenue_usd": total_revenue_usd,
+            "revenue_24h_usd": revenue_24h_usd,
+            "paid_orders": paid_orders,
+            "revenue_usdt": round(float(stats.get("revenue_usdt") or 0.0), 2),
+            "revenue_rub": round(float(stats.get("revenue_rub") or 0.0), 2),
+            "revenue_rub_usd": round(float(stats.get("revenue_rub_usd") or 0.0), 2),
+            "revenue_stars": int(stats.get("revenue_stars") or 0),
+            "revenue_stars_usd": round(float(stats.get("revenue_stars_usd") or 0.0), 2),
+            "wallets_balance_usd": wallets_balance_usd,
+            "cryptobot_usd": cb_usd,
+            "stars_balance": st_stars,
+            "stars_usd": st_usd,
+            "crystalpay_usd": cp_usd,
+            "splitter_usd": sp_usd,
+            "openrouter_remaining_usd": or_remaining,
+            "openrouter_used_usd": or_used,
+            "openrouter_total_usd": or_total,
+            "openrouter_usage_daily_usd": or_usage_daily,
+            "total_balance_usd": total_balance_usd,
+            "fixed_costs_usd": fixed_costs_usd,
+            "total_expenses_usd": total_expenses_usd,
+            "net_profit_usd": net_profit_usd,
+            "net_profit_mode": net_profit_mode,
+        }
+
     async def get_status_snapshot(self) -> dict[str, Any]:
         c = self._cfg()
         summary = self.db.treasury_summary()
-        or_bal = await self.router.fetch_openrouter_credits() if self.router else None
-        splitter_usdc = (
-            await fetch_erc20_balance(
-                c["splitter_rpc"],
-                c["splitter_token"],
-                c["splitter_contract"],
-                decimals=c["splitter_decimals"],
-            )
-            if c["splitter_contract"]
-            else None
+        stats = self.db.stats_summary()
+
+        async def _none() -> None:
+            return None
+
+        results = await asyncio.gather(
+            self.router.fetch_openrouter_credits() if self.router else _none(),
+            self.gateways.cryptobot.get_balance_usd() if self.gateways.cryptobot.enabled else _none(),
+            fetch_telegram_star_balance(c["user_bot_token"], star_usd=c["star_usd"]) if c["user_bot_token"] else _none(),
+            self.gateways.crystalpay.get_balance_usd(rub_per_usd=c["rub_per_usd"]) if self.gateways.crystalpay.enabled else _none(),
+            (
+                fetch_erc20_balance(
+                    c["splitter_rpc"],
+                    c["splitter_token"],
+                    c["splitter_contract"],
+                    decimals=c["splitter_decimals"],
+                )
+                if c["splitter_contract"]
+                else _none()
+            ),
+            return_exceptions=True,
+        )
+        or_bal = None if isinstance(results[0], BaseException) else results[0]
+        cb_bal = None if isinstance(results[1], BaseException) else results[1]
+        st_bal = None if isinstance(results[2], BaseException) else results[2]
+        cp_bal = None if isinstance(results[3], BaseException) else results[3]
+        splitter_usdc = None if isinstance(results[4], BaseException) else results[4]
+
+        finance = self._build_finance_dict(
+            stats=stats,
+            summary=summary,
+            or_bal=or_bal,
+            cb_bal=cb_bal,
+            st_bal=st_bal,
+            cp_bal=cp_bal,
+            splitter_usdc=splitter_usdc,
+            cfg=c,
         )
         return {
             "summary": summary,
+            "stats": stats,
+            "finance": finance,
             "openrouter_credits": or_bal,
+            "cryptobot_balance": cb_bal,
+            "stars_balance": st_bal,
+            "crystalpay_balance": cp_bal,
             "splitter_contract": c["splitter_contract"],
             "splitter_usdc_balance": splitter_usdc,
             "gateways": {
@@ -361,16 +538,115 @@ class TreasuryEngine:
             },
         }
 
-    def format_treasury_html(self, snap: dict[str, Any]) -> str:
+    def format_finance_block_html(self, snap: dict[str, Any]) -> str:
+        """Единый финансовый блок в USD: общий заработок, общий баланс сейчас, OpenRouter и чистая прибыль."""
         c = self._cfg()
-        s = snap["summary"]
+        s = snap.get("summary") or self.db.treasury_summary()
+        st = snap.get("stats") or self.db.stats_summary()
         or_bal = snap.get("openrouter_credits")
-        if or_bal:
-            used_val = float(or_bal.get("used", or_bal.get("usage", 0.0)))
-            low_warn = " ⚠️ <b>МАЛО ТОКЕНОВ!</b>" if or_bal["remaining"] < c["low_balance_usd"] else ""
-            or_line = f"<b>${or_bal['remaining']:.2f}</b> (использовано ${used_val:.2f}){low_warn}"
+        cb_bal = snap.get("cryptobot_balance")
+        st_bal = snap.get("stars_balance")
+        cp_bal = snap.get("crystalpay_balance")
+        gw = snap.get("gateways") or {}
+        fin = snap.get("finance") or self._build_finance_dict(
+            stats=st,
+            summary=s,
+            or_bal=or_bal,
+            cb_bal=cb_bal,
+            st_bal=st_bal,
+            cp_bal=cp_bal,
+            splitter_usdc=snap.get("splitter_usdc_balance"),
+            cfg=c,
+        )
+
+        # 1. Общий заработок в USD
+        rev_meta_parts: list[str] = []
+        if fin["revenue_24h_usd"] > 0:
+            rev_meta_parts.append(f"за 24ч: +{_fmt_usd(fin['revenue_24h_usd'])}")
+        rev_meta_parts.append(f"оплат: {fin['paid_orders']}")
+        rev_meta = f" ({' · '.join(rev_meta_parts)})"
+        lines = [
+            "💵 <b>Финансы (USD)</b>",
+            f"• Общий заработок: <b>{_fmt_usd(fin['total_revenue_usd'])}</b>{rev_meta}",
+        ]
+        rev_break: list[str] = []
+        if fin["revenue_usdt"] > 0:
+            rev_break.append(f"USDT: {_fmt_usd(fin['revenue_usdt'])}")
+        if fin["revenue_stars"] > 0:
+            rev_break.append(f"Stars: {fin['revenue_stars']}⭐ (~{_fmt_usd(fin['revenue_stars_usd'])})")
+        if fin["revenue_rub"] > 0:
+            rev_break.append(f"₽: {fin['revenue_rub']:.0f} ₽ (~{_fmt_usd(fin['revenue_rub_usd'])})")
+        if rev_break:
+            lines.append("  └ " + " · ".join(rev_break))
+
+        # 2. Общий баланс сейчас (шлюзы/бот + OpenRouter)
+        lines.append(f"• Общий баланс сейчас: <b>{_fmt_usd(fin['total_balance_usd'])}</b>")
+
+        wallet_parts: list[str] = []
+        if fin["cryptobot_usd"] is not None:
+            cb_str = f"CryptoBot {_fmt_usd(fin['cryptobot_usd'])}"
+            assets = (cb_bal or {}).get("assets") if isinstance(cb_bal, dict) else None
+            if isinstance(assets, dict):
+                non_usd = [
+                    f"{str(round(float(v.get('amount') or 0.0), 4)).rstrip('0').rstrip('.')} {k}"
+                    for k, v in assets.items()
+                    if k not in ("USDT", "USDC", "USD") and float(v.get("amount") or 0.0) > 0
+                ]
+                if non_usd:
+                    cb_str += f" ({', '.join(non_usd[:3])})"
+            if isinstance(cb_bal, dict) and float(cb_bal.get("onhold_usd") or 0.0) > 0:
+                cb_str += f" [холд {_fmt_usd(float(cb_bal['onhold_usd']))}]"
+            wallet_parts.append(cb_str)
+        elif gw.get("cryptobot"):
+            wallet_parts.append("CryptoBot: нет ответа")
+
+        if fin["stars_usd"] is not None and fin["stars_balance"] is not None:
+            wallet_parts.append(f"Stars {_fmt_stars(fin['stars_balance'])}⭐ (~{_fmt_usd(fin['stars_usd'])})")
+
+        if fin["crystalpay_usd"] is not None:
+            wallet_parts.append(f"CrystalPay {_fmt_usd(fin['crystalpay_usd'])}")
+        elif gw.get("crystalpay"):
+            wallet_parts.append("CrystalPay: нет ответа")
+
+        if fin["splitter_usd"] is not None:
+            wallet_parts.append(f"Контракт {_fmt_usd(fin['splitter_usd'])}")
+
+        wallets_detail = f" ({' · '.join(wallet_parts)})" if wallet_parts else ""
+        lines.append(f"  ├ На шлюзах (к выводу): <b>{_fmt_usd(fin['wallets_balance_usd'])}</b>{wallets_detail}")
+
+        # 3. Баланс и расход на OpenRouter
+        if fin["openrouter_remaining_usd"] is not None:
+            low_warn = " ⚠️ <b>МАЛО ТОКЕНОВ!</b>" if fin["openrouter_remaining_usd"] < c["low_balance_usd"] else ""
+            or_extra_parts: list[str] = []
+            if fin["openrouter_used_usd"] is not None:
+                if fin["openrouter_total_usd"] is not None and fin["openrouter_total_usd"] > 0:
+                    or_extra_parts.append(
+                        f"потрачено на ИИ: {_fmt_usd(fin['openrouter_used_usd'])} из {_fmt_usd(fin['openrouter_total_usd'])}"
+                    )
+                else:
+                    or_extra_parts.append(f"потрачено на ИИ: {_fmt_usd(fin['openrouter_used_usd'])}")
+            or_extra = f" ({'; '.join(or_extra_parts)})" if or_extra_parts else ""
+            lines.append(f"  └ На OpenRouter: <b>{_fmt_usd(fin['openrouter_remaining_usd'])}</b>{or_extra}{low_warn}")
+        elif fin["openrouter_used_usd"] is not None:
+            lines.append(
+                f"  └ На OpenRouter: <i>остаток скрыт ключом</i> (потрачено на ИИ: <b>{_fmt_usd(fin['openrouter_used_usd'])}</b>)"
+            )
         else:
-            or_line = "<i>не удалось получить</i>"
+            lines.append("  └ На OpenRouter: <i>не удалось получить</i>")
+
+        # 4. Чистая прибыль (факт = заработок - реальный расход ИИ OpenRouter [- фикс. расходы])
+        if fin["net_profit_mode"] == "actual":
+            cost_note = f"расход ИИ {_fmt_usd(fin['openrouter_used_usd'] or 0.0)}"
+            if fin["fixed_costs_usd"] > 0:
+                cost_note += f" + фикс {_fmt_usd(fin['fixed_costs_usd'])}"
+            profit_note = f" (заработок {_fmt_usd(fin['total_revenue_usd'])} − {cost_note})"
+        else:
+            profit_note = " (оценка по сплиту, нет данных OpenRouter)"
+        lines.append(f"• Чистая прибыль: <b>{_fmt_signed_usd(fin['net_profit_usd'])}</b>{profit_note}")
+        return "\n".join(lines)
+
+    def format_treasury_html(self, snap: dict[str, Any]) -> str:
+        s = snap["summary"]
         gw = snap["gateways"]
         active_gw = [
             name
@@ -383,18 +659,20 @@ class TreasuryEngine:
         ]
         gw_str = ", ".join(active_gw) if active_gw else "только Telegram Stars"
         lines = [
-            "💰 <b>NO ITMO v5 · Казначейство и авто-сплит</b>\n",
+            "💰 <b>NO ITMO v5 · Финансы и казначейство</b>\n",
+            self.format_finance_block_html(snap),
+            "",
+            "⚙️ <b>Казначейство и авто-сплит</b>",
             f"• Подключённые шлюзы: <b>{gw_str}</b>",
-            f"• Всего продаж в реестре: <b>{s['entries_count']}</b> на <b>${s['total_gross_usd']:.2f}</b>",
-            f"• Резерв API (OpenRouter): <b>${s['api_total_usd']:.2f}</b> "
-            f"(отправлено ${s['api_sent_usd']:.2f} · ждёт ${s['api_pending_usd']:.2f})",
-            f"• Чистая прибыль тебе: <b>${s['owner_total_usd']:.2f}</b> "
-            f"(отправлено ${s['owner_sent_usd']:.2f} · ждёт ${s['owner_pending_usd']:.2f})",
-            f"• Баланс OpenRouter сейчас: {or_line}",
+            f"• В реестре сплита: <b>{s['entries_count']}</b> оплат на <b>{_fmt_usd(s['total_gross_usd'])}</b>",
+            f"• Резерв под API (план): <b>{_fmt_usd(s['api_total_usd'])}</b> "
+            f"(отправлено {_fmt_usd(s['api_sent_usd'])} · ждёт {_fmt_usd(s['api_pending_usd'])})",
+            f"• Доля владельца (план): <b>{_fmt_usd(s['owner_total_usd'])}</b> "
+            f"(отправлено {_fmt_usd(s['owner_sent_usd'])} · ждёт {_fmt_usd(s['owner_pending_usd'])})",
         ]
         if snap.get("splitter_contract"):
             sb = snap.get("splitter_usdc_balance")
-            sb_str = f"<b>${sb:.2f} USDC</b>" if sb is not None else "—"
+            sb_str = f"<b>{_fmt_usd(sb)} USDC</b>" if sb is not None else "—"
             lines.append(f"• Смарт-контракт <code>{snap['splitter_contract'][:10]}...</code>: {sb_str}")
         return "\n".join(lines)
 
@@ -405,7 +683,7 @@ class TreasuryEngine:
         provider: str,
         split: dict[str, float],
         actions: list[str],
-        or_bal: dict[str, float] | None,
+        or_bal: dict[str, Any] | None,
     ) -> None:
         c = self._cfg()
         admin_ids = get_admin_tg_ids(self.db)
@@ -413,18 +691,29 @@ class TreasuryEngine:
             return
         plan = str(completed["plan"])
         plan_title = (PLANS.get(plan) or {}).get("title") or plan
+        st = self.db.stats_summary()
+        total_rev_usd = float(st.get("revenue_usd_total") or 0.0)
         lines = [
             f"💵 <b>Новая продажа ({provider})</b>",
             f"• Тариф: <b>{plan_title}</b>",
-            f"• Оплачено: <b>{completed['amount']:g} {completed['currency']}</b> (~${split['gross_usd']:.2f})",
+            f"• Оплачено: <b>{completed['amount']:g} {completed['currency']}</b> (~{_fmt_usd(split['gross_usd'])})",
             f"• Сплит ({split['api_share_pct']:g}% / {100 - split['api_share_pct']:g}%): "
-            f"API-резерв <b>+${split['api_reserve_usd']:.2f}</b> · Тебе <b>+${split['owner_profit_usd']:.2f}</b>",
+            f"API-резерв <b>+{_fmt_usd(split['api_reserve_usd'])}</b> · Тебе <b>+{_fmt_usd(split['owner_profit_usd'])}</b>",
         ]
         if actions:
             lines.append("• Авто-сплит: " + "; ".join(actions))
-        if or_bal is not None:
-            warn = " ⚠️ МАЛО ТОКЕНОВ — ПОРА ПОПОЛНИТЬ!" if or_bal["remaining"] < c["low_balance_usd"] else ""
-            lines.append(f"• OpenRouter остаток: <b>${or_bal['remaining']:.2f}</b>{warn}")
+        or_rem = float(or_bal["remaining"]) if (isinstance(or_bal, dict) and or_bal.get("remaining") is not None) else None
+        or_used = float(or_bal["used"]) if (isinstance(or_bal, dict) and or_bal.get("used") is not None) else None
+        if or_used is not None:
+            net_now = total_rev_usd - or_used - float(c.get("fixed_costs_usd") or 0.0)
+            lines.append(
+                f"• Итого заработок: <b>{_fmt_usd(total_rev_usd)}</b> · Чистая прибыль: <b>{_fmt_signed_usd(net_now)}</b>"
+            )
+        else:
+            lines.append(f"• Итого заработок: <b>{_fmt_usd(total_rev_usd)}</b>")
+        if or_rem is not None:
+            warn = " ⚠️ МАЛО ТОКЕНОВ — ПОРА ПОПОЛНИТЬ!" if or_rem < c["low_balance_usd"] else ""
+            lines.append(f"• OpenRouter остаток: <b>{_fmt_usd(or_rem)}</b>{warn}")
 
         tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
         reply_markup = (
@@ -433,7 +722,7 @@ class TreasuryEngine:
                     [{"text": "💳 Пополнить OpenRouter (Base USDC / Карта)", "url": "https://openrouter.ai/settings/credits"}]
                 ]
             }
-            if (or_bal is not None and or_bal["remaining"] < c["low_balance_usd"])
+            if (or_rem is not None and or_rem < c["low_balance_usd"])
             else None
         )
         try:

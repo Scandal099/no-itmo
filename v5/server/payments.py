@@ -318,6 +318,83 @@ class CrystalPayClient:
                     "raw": submitted,
                 }
 
+    async def get_balance_usd(self, *, rub_per_usd: float = 90.0) -> dict[str, Any] | None:
+        """Получить живой баланс кассы CrystalPay в USD (если шлюз включён)."""
+        if not self.enabled:
+            return None
+        body = {
+            "auth_login": self.auth_login,
+            "auth_secret": self.auth_secret,
+            "hide_empty": True,
+        }
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{self.BASE_URL}/balance/list/",
+                    json=body,
+                    headers={"User-Agent": "NO-ITMO/4.0"},
+                    timeout=10,
+                ) as resp:
+                    if resp.status >= 400:
+                        return None
+                    data = await resp.json(content_type=None)
+            if not isinstance(data, dict) or data.get("error"):
+                return None
+            raw_bal = data.get("balances")
+            assets: dict[str, dict[str, float]] = {}
+            total_usd = 0.0
+            rate_rub = max(1.0, float(rub_per_usd or 90.0))
+
+            def _add_item(code: str, amount: float) -> None:
+                nonlocal total_usd
+                if amount <= 0:
+                    return
+                c = code.strip().upper()
+                if c in ("USD", "USDT", "USDC", "USDTTRC", "USDTERC", "USDTTON"):
+                    usd_v = amount
+                elif c in ("RUB", "RUR") or "RUB" in c or "RUR" in c or "SBP" in c:
+                    usd_v = amount / rate_rub
+                else:
+                    return
+                total_usd += usd_v
+                prev = assets.get(c)
+                if prev:
+                    prev["amount"] = round(prev["amount"] + amount, 6)
+                    prev["usd"] = round(prev["usd"] + usd_v, 4)
+                else:
+                    assets[c] = {"amount": round(amount, 6), "usd": round(usd_v, 4)}
+
+            if isinstance(raw_bal, list):
+                for row in raw_bal:
+                    if not isinstance(row, dict):
+                        continue
+                    cur = str(row.get("currency") or row.get("method") or "").upper()
+                    try:
+                        amt = float(row.get("amount") or 0.0)
+                    except (TypeError, ValueError):
+                        amt = 0.0
+                    _add_item(cur, amt)
+            elif isinstance(raw_bal, dict):
+                for key, val in raw_bal.items():
+                    if isinstance(val, dict):
+                        cur = str(val.get("currency") or key).upper()
+                        raw_amt = val.get("amount", 0.0)
+                    else:
+                        cur = str(key).upper()
+                        raw_amt = val
+                    try:
+                        amt = float(raw_amt or 0.0)
+                    except (TypeError, ValueError):
+                        amt = 0.0
+                    _add_item(cur, amt)
+            return {
+                "total_usd": round(total_usd, 2),
+                "assets": assets,
+            }
+        except Exception as exc:  # noqa: BLE001
+            log.debug("CrystalPay balance/list error: %s", exc)
+            return None
+
 
 class CryptoBotClient:
     """Клиент Crypto Pay API (@CryptoBot / @CryptoTestnetBot): приём и автосплит USDT/TON/USDC."""
@@ -373,9 +450,9 @@ class CryptoBotClient:
         if not self.enabled:
             return {}
         async with aiohttp.ClientSession() as session:
-            async with session.get(f"{self.base}/getBalance", headers=self._headers(), timeout=15) as resp:
-                data = await resp.json()
-                if not data.get("ok"):
+            async with session.get(f"{self.base}/getBalance", headers=self._headers(), timeout=10) as resp:
+                data = await resp.json(content_type=None)
+                if not isinstance(data, dict) or not data.get("ok"):
                     return {}
                 out: dict[str, float] = {}
                 for row in data.get("result") or []:
@@ -385,6 +462,86 @@ class CryptoBotClient:
                     except (TypeError, ValueError):
                         pass
                 return out
+
+    async def get_exchange_rates(self) -> dict[str, float]:
+        """Текущие курсы криптовалют к USD из Crypto Pay API (`getExchangeRates`)."""
+        rates: dict[str, float] = {"USDT": 1.0, "USDC": 1.0, "USD": 1.0}
+        if not self.enabled:
+            return rates
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"{self.base}/getExchangeRates", headers=self._headers(), timeout=10) as resp:
+                    data = await resp.json(content_type=None)
+            if isinstance(data, dict) and data.get("ok"):
+                for row in data.get("result") or []:
+                    if not row.get("is_valid", True):
+                        continue
+                    src = str(row.get("source") or "").upper()
+                    tgt = str(row.get("target") or "").upper()
+                    if tgt == "USD" and src:
+                        try:
+                            rates[src] = float(row.get("rate") or 0.0)
+                        except (TypeError, ValueError):
+                            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("CryptoBot getExchangeRates error: %s", exc)
+        return rates
+
+    async def get_balance_usd(self) -> dict[str, Any] | None:
+        """Живой баланс приложения @CryptoBot в USD (учитывает available + onhold и курсы TON/BTC/ETH)."""
+        if not self.enabled:
+            return None
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"{self.base}/getBalance", headers=self._headers(), timeout=10) as resp:
+                    if resp.status >= 400:
+                        return None
+                    data = await resp.json(content_type=None)
+            if not isinstance(data, dict) or not data.get("ok"):
+                return None
+
+            raw_items: list[tuple[str, float, float]] = []
+            need_rates = False
+            for row in data.get("result") or []:
+                code = str(row.get("currency_code") or "").upper()
+                try:
+                    avail = max(0.0, float(row.get("available") or 0.0))
+                except (TypeError, ValueError):
+                    avail = 0.0
+                try:
+                    onhold = max(0.0, float(row.get("onhold") or 0.0))
+                except (TypeError, ValueError):
+                    onhold = 0.0
+                if avail > 0 or onhold > 0:
+                    raw_items.append((code, avail, onhold))
+                    if code not in ("USDT", "USDC", "USD"):
+                        need_rates = True
+
+            rates = await self.get_exchange_rates() if need_rates else {"USDT": 1.0, "USDC": 1.0, "USD": 1.0}
+            avail_usd = 0.0
+            onhold_usd = 0.0
+            assets: dict[str, dict[str, float]] = {}
+            for code, avail, onhold in raw_items:
+                rate = float(rates.get(code, 0.0))
+                a_usd = avail * rate
+                h_usd = onhold * rate
+                avail_usd += a_usd
+                onhold_usd += h_usd
+                assets[code] = {
+                    "available": round(avail, 6),
+                    "onhold": round(onhold, 6),
+                    "amount": round(avail + onhold, 6),
+                    "usd": round(a_usd + h_usd, 4),
+                }
+            return {
+                "total_usd": round(avail_usd + onhold_usd, 2),
+                "available_usd": round(avail_usd, 2),
+                "onhold_usd": round(onhold_usd, 2),
+                "assets": assets,
+            }
+        except Exception as exc:  # noqa: BLE001
+            log.debug("CryptoBot getBalance error: %s", exc)
+            return None
 
     async def transfer(
         self,
