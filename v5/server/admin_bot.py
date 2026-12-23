@@ -63,6 +63,82 @@ def _fmt_date(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
 
 
+def _format_tg_actor(tg_user_id: int, username: str = "", first_name: str = "") -> str:
+    """Отформатировать @username (имя + ID) пользователя Telegram для админ-отчётов."""
+    uid = int(tg_user_id or 0)
+    uname = str(username or "").strip().lstrip("@")
+    fname = str(first_name or "").strip()
+    if uname:
+        name_part = f"{html.escape(fname)} · " if fname else ""
+        return f"<b>@{html.escape(uname)}</b> ({name_part}<code>{uid}</code>)" if uid > 0 else f"<b>@{html.escape(uname)}</b>"
+    if fname and uid > 0:
+        return f"<b>{html.escape(fname)}</b> (<code>{uid}</code>)"
+    if uid > 0:
+        return f"<code>ID {uid}</code>"
+    return "<i>неизвестно</i>"
+
+
+def _format_tg_actor_short(tg_user_id: int, username: str = "", first_name: str = "") -> str:
+    """Компактное отображение пользователя в списках (/promos, /sales)."""
+    uid = int(tg_user_id or 0)
+    uname = str(username or "").strip().lstrip("@")
+    fname = str(first_name or "").strip()
+    if uname:
+        return f"<b>@{html.escape(uname)}</b>"
+    if fname:
+        return f"<b>{html.escape(fname)}</b> (<code>{uid}</code>)" if uid > 0 else f"<b>{html.escape(fname)}</b>"
+    return f"<code>ID {uid}</code>" if uid > 0 else "<i>веб</i>"
+
+
+async def notify_admin_promo_redemption(
+    *,
+    tg_user_id: int,
+    result: dict[str, Any],
+    source: str = "Бот",
+    username: str = "",
+    first_name: str = "",
+    db: Database | None = None,
+) -> bool:
+    """Отправить уведомление в админ-бот о каждой активации промокода с @username пользователя."""
+    use_db = db or _ACTIVE_ADMIN_DB
+    uid = int(tg_user_id or 0)
+    uname = str(username or "").strip().lstrip("@")
+    fname = str(first_name or "").strip()
+    if use_db is not None and uid > 0 and not uname:
+        u_row = use_db.get_tg_user(uid)
+        if u_row:
+            uname = str(u_row.get("username") or "").strip().lstrip("@")
+            if not fname:
+                fname = str(u_row.get("first_name") or "").strip()
+
+    code = str(result.get("code") or "").strip().upper()
+    kind = str(result.get("kind") or "")
+    uses_cnt = int(result.get("uses_count") or 0)
+    max_u = int(result.get("max_uses") or 0)
+    lim_s = "∞" if max_u <= 0 else str(max_u)
+
+    lines = [
+        f"🎟 <b>Активация промокода</b> ({html.escape(source)})",
+        f"• Кто: {_format_tg_actor(uid, uname, fname)}",
+        f"• Код: <code>{html.escape(code)}</code>",
+    ]
+    if kind == "free_plan":
+        plan_code = str(result.get("plan") or "")
+        plan_title = (PLANS.get(plan_code) or {}).get("title") or plan_code
+        lines.append(f"• Награда: <b>Бесплатно · {html.escape(plan_title)}</b>")
+        lic = result.get("license")
+        if isinstance(lic, dict) and lic.get("license_key"):
+            lines.append(f"• Ключ: <code>{html.escape(str(lic['license_key']))}</code>")
+    else:
+        pct = int(result.get("discount_pct") or 0)
+        p_code = str(result.get("plan_code") or "")
+        scope = (PLANS.get(p_code) or {}).get("title") if p_code in PLANS else "любой тариф"
+        lines.append(f"• Награда: <b>Скидка -{pct}%</b> ({html.escape(str(scope))})")
+    if uses_cnt > 0:
+        lines.append(f"• Использований: <b>{uses_cnt} / {lim_s}</b>")
+    return await notify_admin_text("\n".join(lines), db=use_db)
+
+
 async def notify_admin_text(text: str, *, db: Database | None = None) -> bool:
     """Отправить служебное HTML-уведомление всем создателям в админ-бот."""
     token = get_admin_bot_token()
@@ -337,9 +413,24 @@ def _admin_menu_kb() -> InlineKeyboardMarkup:
 def _treasury_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 Обновить баланс", callback_data="adm:treasury")],
+            [
+                InlineKeyboardButton(text="🔄 Обновить баланс", callback_data="adm:treasury"),
+                InlineKeyboardButton(text="🧾 Покупки", callback_data="adm:sales"),
+            ],
             [InlineKeyboardButton(text="⚡ Запустить авто-сплит сейчас", callback_data="admin_split_now")],
             [InlineKeyboardButton(text="💳 Пополнить OpenRouter", url="https://openrouter.ai/settings/credits")],
+            [InlineKeyboardButton(text="← Меню", callback_data="adm:menu")],
+        ]
+    )
+
+
+def _promos_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📋 Кто активировал", callback_data="adm:promo_log"),
+                InlineKeyboardButton(text="🧾 Покупки", callback_data="adm:sales"),
+            ],
             [InlineKeyboardButton(text="← Меню", callback_data="adm:menu")],
         ]
     )
@@ -348,14 +439,15 @@ def _treasury_kb() -> InlineKeyboardMarkup:
 def _admin_home_html() -> str:
     return (
         "🛠 <b>NO ITMO ADMIN · Панель владельца</b>\n\n"
-        "Сюда приходят все уведомления: новые тикеты поддержки, продажи, ошибки, сплит казначейства и алерты баланса OpenRouter.\n\n"
+        "Сюда приходят все уведомления: новые тикеты поддержки, покупки (с @username), активации промокодов (с @username), ошибки, сплит казначейства и алерты баланса OpenRouter.\n\n"
         "<b>Быстрые команды:</b>\n"
         "• <code>/stats</code> — статистика, заработок ($), баланс и прибыль\n"
         "• <code>/balance</code> · <code>/finance</code> · <code>/treasury</code> — финансы, OpenRouter и казначейство\n"
+        "• <code>/sales</code> — последние покупки (кто купил, тариф, сумма)\n"
         "• <code>/tickets</code> · <code>/reply T-XXXX текст</code> — поддержка\n"
         "• <code>/promo_free КОД ТАРИФ [ЛИМИТ]</code> — бесплатная подписка\n"
         "• <code>/promo_sale КОД % [ЛИМИТ] [ТАРИФ]</code> — скидка %\n"
-        "• <code>/promos</code> · <code>/promo_del КОД</code> — управление промокодами\n"
+        "• <code>/promos</code> · <code>/promo_log [КОД]</code> · <code>/promo_del КОД</code> — промокоды и кто активировал\n"
         "• <code>/channel</code> · <code>/set_channel</code> — обязательная подписка на ТГК\n"
         "• <code>/split_now</code> — ручной авто-сплит казначейства\n"
         "• <code>/genkey [тариф] [дни] [кредиты]</code> · <code>/ban КЛЮЧ</code>\n"
@@ -428,22 +520,72 @@ async def run_admin_bot(
 
     def _promos_text() -> str:
         items = db.list_promo_codes(active_only=True)
+        recent = db.list_promo_redemptions(limit=10)
+        lines: list[str] = []
         if not items:
-            return (
-                "🎟 <b>Активных промокодов нет.</b>\n\n"
-                "Создать бесплатную подписку:\n<code>/promo_free ITMO100 starter 50</code>\n"
+            lines.append("🎟 <b>Активных промокодов нет.</b>")
+            lines.append(
+                "\nСоздать бесплатную подписку:\n<code>/promo_free ITMO100 starter 50</code>\n"
                 "Создать скидку (%):\n<code>/promo_sale SALE30 30 100</code>"
             )
-        lines = ["🎟 <b>Активные промокоды:</b>\n"]
-        for it in items:
-            lim = "∞" if it["max_uses"] == 0 else str(it["max_uses"])
-            if it["kind"] == "free_plan":
-                what = f"🎁 бесплатно <b>{it['plan_code']}</b>"
+        else:
+            lines.append("🎟 <b>Активные промокоды:</b>\n")
+            for it in items:
+                lim = "∞" if it["max_uses"] == 0 else str(it["max_uses"])
+                if it["kind"] == "free_plan":
+                    what = f"🎁 бесплатно <b>{it['plan_code']}</b>"
+                else:
+                    sc = it["plan_code"] or "все"
+                    what = f"🏷 <b>-{it['discount_pct']}%</b> ({sc})"
+                lines.append(f"• <code>{it['code']}</code> — {what} · исп: {it['uses_count']}/{lim}")
+        if recent:
+            lines.append("\n📋 <b>Последние активации:</b>")
+            for r in recent:
+                who = _format_tg_actor_short(int(r.get("tg_user_id") or 0), r.get("username", ""), r.get("first_name", ""))
+                when = _fmt_date(float(r.get("applied_at") or 0.0))
+                lines.append(f"• {who} — <code>{html.escape(str(r['code']))}</code> · {when}")
+        lines.append("\nСоздать: <code>/promo_free</code> · <code>/promo_sale</code>")
+        lines.append("История: <code>/promo_log [КОД]</code> · Отключить: <code>/promo_del КОД</code>")
+        return "\n".join(lines)
+
+    def _promo_log_text(code: str | None = None) -> str:
+        clean = (code or "").strip().upper()
+        rows = db.list_promo_redemptions(code=clean or None, limit=25)
+        title = f"📋 <b>Активации промокода <code>{html.escape(clean)}</code></b>" if clean else "📋 <b>Последние активации промокодов</b>"
+        if not rows:
+            return f"{title}\n\nПока никто не активировал."
+        lines = [title + "\n"]
+        for r in rows:
+            who = _format_tg_actor(int(r.get("tg_user_id") or 0), r.get("username", ""), r.get("first_name", ""))
+            when = _fmt_date(float(r.get("applied_at") or 0.0))
+            if r.get("kind") == "free_plan":
+                what = f"🎁 {r.get('plan_code') or ''}"
+            elif int(r.get("discount_pct") or 0) > 0:
+                st_tag = " (применена)" if r.get("status") == "used" else ""
+                what = f"🏷 -{int(r['discount_pct'])}%{st_tag}"
             else:
-                sc = it["plan_code"] or "все"
-                what = f"🏷 <b>-{it['discount_pct']}%</b> ({sc})"
-            lines.append(f"• <code>{it['code']}</code> — {what} · исп: {it['uses_count']}/{lim}")
-        lines.append("\nСоздать: <code>/promo_free</code> · <code>/promo_sale</code>\nОтключить: <code>/promo_del КОД</code>")
+                what = str(r.get("status") or "")
+            lines.append(f"• {who} — <code>{html.escape(str(r['code']))}</code> ({what}) · {when}")
+        return "\n".join(lines)
+
+    def _recent_sales_text() -> str:
+        rows = db.list_recent_payments(limit=15)
+        if not rows:
+            return "🧾 <b>Последние покупки</b>\n\nОплаченных покупок пока нет."
+        lines = ["🧾 <b>Последние покупки (кто купил)</b>\n"]
+        for r in rows:
+            who = _format_tg_actor(int(r.get("tg_user_id") or 0), r.get("username", ""), r.get("first_name", ""))
+            plan_code = str(r.get("plan") or "")
+            plan_title = (PLANS.get(plan_code) or {}).get("title") or plan_code
+            amt = float(r.get("amount") or 0.0)
+            cur = str(r.get("currency") or "").upper()
+            usd_v = float(r.get("usd_amount") or 0.0)
+            when = _fmt_date(float(r.get("paid_at") or r.get("created_at") or 0.0))
+            prov = html.escape(str(r.get("provider") or ""))
+            lines.append(
+                f"• {who}\n"
+                f"  └ <b>{html.escape(plan_title)}</b> · {amt:g} {html.escape(cur)} (~<b>${usd_v:.2f}</b>) · {prov} · {when}"
+            )
         return "\n".join(lines)
 
     async def _send_open_tickets(chat_id: int) -> None:
@@ -508,7 +650,23 @@ async def run_admin_bot(
         if not _is_owner(cb.from_user):
             await cb.answer("Только для владельца.", show_alert=True)
             return
-        await cb.message.answer(_promos_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+        await cb.message.answer(_promos_text(), parse_mode="HTML", reply_markup=_promos_kb())
+        await cb.answer()
+
+    @dp.callback_query(F.data == "adm:promo_log")
+    async def cb_adm_promo_log(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        await cb.message.answer(_promo_log_text(), parse_mode="HTML", reply_markup=_promos_kb())
+        await cb.answer()
+
+    @dp.callback_query(F.data == "adm:sales")
+    async def cb_adm_sales(cb: CallbackQuery) -> None:
+        if not _is_owner(cb.from_user):
+            await cb.answer("Только для владельца.", show_alert=True)
+            return
+        await cb.message.answer(_recent_sales_text(), parse_mode="HTML", reply_markup=_treasury_kb())
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:treasury")
@@ -1012,7 +1170,21 @@ async def run_admin_bot(
     async def cmd_promos(msg: Message) -> None:
         if not msg.from_user or not _is_owner(msg.from_user):
             return
-        await msg.answer(_promos_text(), parse_mode="HTML")
+        await msg.answer(_promos_text(), parse_mode="HTML", reply_markup=_promos_kb())
+
+    @dp.message(Command("promo_log"))
+    async def cmd_promo_log(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user):
+            return
+        args = (msg.text or "").split()[1:]
+        code_arg = args[0].strip() if args else None
+        await msg.answer(_promo_log_text(code_arg), parse_mode="HTML", reply_markup=_promos_kb())
+
+    @dp.message(Command("sales", "orders"))
+    async def cmd_sales(msg: Message) -> None:
+        if not msg.from_user or not _is_owner(msg.from_user):
+            return
+        await msg.answer(_recent_sales_text(), parse_mode="HTML", reply_markup=_treasury_kb())
 
     @dp.message(Command("promo_del"))
     async def cmd_promo_del(msg: Message) -> None:

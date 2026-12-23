@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import time
@@ -691,15 +692,43 @@ class TreasuryEngine:
             return
         plan = str(completed["plan"])
         plan_title = (PLANS.get(plan) or {}).get("title") or plan
+        uid = int(completed.get("tg_user_id") or 0)
+        uname = str(completed.get("tg_username") or "").strip().lstrip("@")
+        fname = str(completed.get("tg_first_name") or "").strip()
+        if uid > 0 and not uname:
+            u_row = self.db.get_tg_user(uid)
+            if u_row:
+                uname = str(u_row.get("username") or "").strip().lstrip("@")
+                if not fname:
+                    fname = str(u_row.get("first_name") or "").strip()
+        if uname:
+            extra_name = f"{html.escape(fname)} · " if fname else ""
+            buyer_label = f"<b>@{html.escape(uname)}</b> ({extra_name}<code>{uid}</code>)" if uid > 0 else f"<b>@{html.escape(uname)}</b>"
+        elif fname and uid > 0:
+            buyer_label = f"<b>{html.escape(fname)}</b> (<code>{uid}</code>)"
+        elif uid > 0:
+            buyer_label = f"<code>ID {uid}</code>"
+        else:
+            buyer_label = "<i>веб-сайт</i>"
+
         st = self.db.stats_summary()
         total_rev_usd = float(st.get("revenue_usd_total") or 0.0)
         lines = [
-            f"💵 <b>Новая продажа ({provider})</b>",
-            f"• Тариф: <b>{plan_title}</b>",
-            f"• Оплачено: <b>{completed['amount']:g} {completed['currency']}</b> (~{_fmt_usd(split['gross_usd'])})",
-            f"• Сплит ({split['api_share_pct']:g}% / {100 - split['api_share_pct']:g}%): "
-            f"API-резерв <b>+{_fmt_usd(split['api_reserve_usd'])}</b> · Тебе <b>+{_fmt_usd(split['owner_profit_usd'])}</b>",
+            f"💵 <b>Новая продажа ({html.escape(provider)})</b>",
+            f"• Покупатель: {buyer_label}",
+            f"• Тариф: <b>{html.escape(plan_title)}</b>",
+            f"• Оплачено: <b>{completed['amount']:g} {html.escape(str(completed['currency']))}</b> (~{_fmt_usd(split['gross_usd'])})",
         ]
+        lic_obj = completed.get("license")
+        if isinstance(lic_obj, dict) and lic_obj.get("license_key"):
+            lines.append(f"• Ключ: <code>{html.escape(str(lic_obj['license_key']))}</code>")
+        promo_used = str(completed.get("promo_code_used") or "").strip()
+        if promo_used:
+            lines.append(f"• Промокод: <code>{html.escape(promo_used)}</code>")
+        lines.append(
+            f"• Сплит ({split['api_share_pct']:g}% / {100 - split['api_share_pct']:g}%): "
+            f"API-резерв <b>+{_fmt_usd(split['api_reserve_usd'])}</b> · Тебе <b>+{_fmt_usd(split['owner_profit_usd'])}</b>"
+        )
         if actions:
             lines.append("• Авто-сплит: " + "; ".join(actions))
         or_rem = float(or_bal["remaining"]) if (isinstance(or_bal, dict) and or_bal.get("remaining") is not None) else None

@@ -1447,6 +1447,78 @@ class ServerTests(unittest.TestCase):
             }
             neg_html = tr.format_finance_block_html(neg_snap)
             self.assertIn("Чистая прибыль: <b>-$1.75</b>", neg_html)
+
+            # Проверка @username в уведомлениях о продажах, активациях промокодов и списках истории
+            sent_admin_msgs: list[dict] = []
+
+            class MockTgAdminHandler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length", "0") or 0)
+                    body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                    sent_admin_msgs.append(body)
+                    raw = json.dumps({"ok": True, "result": {"message_id": 1}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            srv_tg = ThreadingHTTPServer(("127.0.0.1", 0), MockTgAdminHandler)
+            port_tg = srv_tg.server_address[1]
+            threading.Thread(target=srv_tg.serve_forever, daemon=True).start()
+            prev_adm = {k: os.environ.get(k) for k in ("TELEGRAM_API_BASE", "ADMIN_BOT_TOKEN", "ADMIN_TG_ID")}
+            try:
+                from server.admin_bot import notify_admin_promo_redemption
+
+                os.environ["TELEGRAM_API_BASE"] = f"http://127.0.0.1:{port_tg}"
+                os.environ["ADMIN_BOT_TOKEN"] = "999:MOCK_ADMIN_BOT"
+                os.environ["ADMIN_TG_ID"] = "777888"
+
+                self.db.upsert_tg_user(55501, "vasya_itmo", "Вася")
+                self.db.create_promo_code("PROMO50", kind="discount", discount_pct=50, max_uses=10)
+                ok_p, _, res_p = self.db.redeem_promo_code(55501, "PROMO50")
+                self.assertTrue(ok_p and res_p is not None)
+                self.assertEqual(res_p["uses_count"], 1)
+                self.assertEqual(res_p["max_uses"], 10)
+
+                asyncio.run(notify_admin_promo_redemption(tg_user_id=55501, result=res_p, source="Бот", db=self.db))
+                self.assertEqual(len(sent_admin_msgs), 1)
+                promo_txt = sent_admin_msgs[0]["text"]
+                self.assertIn("@vasya_itmo", promo_txt)
+                self.assertIn("PROMO50", promo_txt)
+                self.assertIn("1 / 10", promo_txt)
+
+                # Покупка этим же юзером: уведомление содержит @vasya_itmo, ключ и использованный промокод PROMO50
+                self.db.create_payment("inv-vasya-1", "stars", 55501, "starter", 75, "XTR")
+                comp = self.db.complete_payment("inv-vasya-1")
+                self.assertIsNotNone(comp)
+                self.assertEqual(comp["tg_username"], "vasya_itmo")
+                self.assertEqual(comp["promo_code_used"], "PROMO50")
+                asyncio.run(tr.on_payment_completed(comp, provider="stars", notify_admin=True))
+                self.assertEqual(len(sent_admin_msgs), 2)
+                sale_txt = sent_admin_msgs[1]["text"]
+                self.assertIn("@vasya_itmo", sale_txt)
+                self.assertIn("Покупатель:", sale_txt)
+                self.assertIn("PROMO50", sale_txt)
+
+                # Списки истории промокодов и последних покупок содержат @username
+                red_list = self.db.list_promo_redemptions(code="PROMO50")
+                self.assertEqual(len(red_list), 1)
+                self.assertEqual(red_list[0]["username"], "vasya_itmo")
+                sales_list = self.db.list_recent_payments(limit=10)
+                self.assertEqual(sales_list[0]["username"], "vasya_itmo")
+                self.assertEqual(sales_list[0]["invoice_id"], "inv-vasya-1")
+            finally:
+                srv_tg.shutdown()
+                srv_tg.server_close()
+                for k, v in prev_adm.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
         finally:
             srv.shutdown()
             srv.server_close()

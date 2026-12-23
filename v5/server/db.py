@@ -1596,11 +1596,13 @@ class Database:
             (lic["license_key"], inv),
         )
         # Если на аккаунте была активная промо-скидка для этого тарифа — помечаем использованной
+        promo_code_used = ""
         disc = self._conn.execute(
             "SELECT code, plan_code FROM user_discounts WHERE tg_user_id = ?",
             (uid_int,),
         ).fetchone()
         if disc is not None and (not disc["plan_code"] or disc["plan_code"] == plan_str):
+            promo_code_used = str(disc["code"] or "")
             self._conn.execute("DELETE FROM user_discounts WHERE tg_user_id = ?", (uid_int,))
             self._conn.execute(
                 "UPDATE promo_redemptions SET status = 'used' WHERE code = ? AND tg_user_id = ?",
@@ -1705,14 +1707,25 @@ class Database:
                             "referrer_license_key": str(ref_lic["license_key"]) if ref_lic else "",
                         }
 
+        tg_u = (
+            self._conn.execute(
+                "SELECT username, first_name FROM tg_users WHERE tg_user_id = ?",
+                (uid_int,),
+            ).fetchone()
+            if uid_int > 0
+            else None
+        )
         return {
             "invoice_id": inv,
             "provider": prov_str,
             "tg_user_id": uid_int,
+            "tg_username": str(tg_u["username"] or "") if tg_u else "",
+            "tg_first_name": str(tg_u["first_name"] or "") if tg_u else "",
             "plan": plan_str,
             "amount": amt_val,
             "currency": cur_str,
             "paid_rub_equiv": paid_rub,
+            "promo_code_used": promo_code_used,
             "license": lic,
             "referral_reward": referral_reward,
         }
@@ -1877,7 +1890,14 @@ class Database:
                 return (
                     True,
                     f"Промокод {c} активирован! Бесплатно начислен тариф «{spec['title']}».",
-                    {"kind": "free_plan", "code": c, "plan": p_code, "license": lic},
+                    {
+                        "kind": "free_plan",
+                        "code": c,
+                        "plan": p_code,
+                        "license": lic,
+                        "uses_count": used + 1,
+                        "max_uses": max_u,
+                    },
                 )
 
             if kind == "discount":
@@ -1911,10 +1931,104 @@ class Database:
                 return (
                     True,
                     f"Промокод {c} активирован! Скидка -{pct}% {scope_txt} применится автоматически при оплате.",
-                    {"kind": "discount", "code": c, "discount_pct": pct, "plan_code": p_code, "discount": disc_obj},
+                    {
+                        "kind": "discount",
+                        "code": c,
+                        "discount_pct": pct,
+                        "plan_code": p_code,
+                        "discount": disc_obj,
+                        "uses_count": used + 1,
+                        "max_uses": max_u,
+                    },
                 )
 
             return False, "Неизвестный тип промокода.", None
+
+    def list_promo_redemptions(
+        self, *, code: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Список последних активаций промокодов с @username и именем пользователя."""
+        clean_code = str(code or "").strip().upper()
+        lim = max(1, min(100, int(limit)))
+        with self._lock:
+            if clean_code:
+                rows = self._conn.execute(
+                    """
+                    SELECT pr.code, pr.tg_user_id, pr.status, pr.applied_at,
+                           COALESCE(u.username, '') AS username,
+                           COALESCE(u.first_name, '') AS first_name,
+                           COALESCE(pc.kind, '') AS kind,
+                           COALESCE(pc.plan_code, '') AS plan_code,
+                           COALESCE(pc.discount_pct, 0) AS discount_pct
+                    FROM promo_redemptions pr
+                    LEFT JOIN tg_users u ON u.tg_user_id = pr.tg_user_id
+                    LEFT JOIN promo_codes pc ON pc.code = pr.code
+                    WHERE pr.code = ?
+                    ORDER BY pr.applied_at DESC
+                    LIMIT ?
+                    """,
+                    (clean_code, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT pr.code, pr.tg_user_id, pr.status, pr.applied_at,
+                           COALESCE(u.username, '') AS username,
+                           COALESCE(u.first_name, '') AS first_name,
+                           COALESCE(pc.kind, '') AS kind,
+                           COALESCE(pc.plan_code, '') AS plan_code,
+                           COALESCE(pc.discount_pct, 0) AS discount_pct
+                    FROM promo_redemptions pr
+                    LEFT JOIN tg_users u ON u.tg_user_id = pr.tg_user_id
+                    LEFT JOIN promo_codes pc ON pc.code = pr.code
+                    ORDER BY pr.applied_at DESC
+                    LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_recent_payments(self, *, limit: int = 15) -> list[dict[str, Any]]:
+        """Список последних оплаченных покупок с @username, тарифом, суммой и USD-эквивалентом."""
+        lim = max(1, min(100, int(limit)))
+        rub_rate = max(1.0, float(os.getenv("TREASURY_RUB_PER_USD", "90.0") or 90.0))
+        star_usd = max(0.001, float(os.getenv("TREASURY_STAR_USD", "0.013") or 0.013))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT p.invoice_id, p.provider, p.tg_user_id, p.plan, p.amount, p.currency,
+                       p.license_key, p.created_at, p.paid_at,
+                       COALESCE(u.username, '') AS username,
+                       COALESCE(u.first_name, '') AS first_name,
+                       tl.gross_usd AS ledger_usd
+                FROM payments p
+                LEFT JOIN tg_users u ON u.tg_user_id = p.tg_user_id
+                LEFT JOIN treasury_ledger tl ON tl.invoice_id = p.invoice_id
+                WHERE p.status = 'paid' AND p.amount > 0
+                ORDER BY COALESCE(p.paid_at, p.created_at) DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            if d.get("ledger_usd") is not None:
+                usd_v = float(d["ledger_usd"])
+            else:
+                cur = str(d.get("currency") or "").upper()
+                amt = float(d.get("amount") or 0.0)
+                if cur in ("USDT", "USDC", "USD"):
+                    usd_v = amt
+                elif cur == "RUB":
+                    usd_v = amt / rub_rate
+                elif cur in ("XTR", "STARS"):
+                    usd_v = amt * star_usd
+                else:
+                    usd_v = amt
+            d["usd_amount"] = round(usd_v, 2)
+            out.append(d)
+        return out
 
     # ------------------------------------------------------------------ referral system (10% invitee + 10% inviter)
 

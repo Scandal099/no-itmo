@@ -23,7 +23,13 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .admin_bot import fire_admin_error, notify_admin_error, notify_admin_ticket, set_active_admin_db
+from .admin_bot import (
+    fire_admin_error,
+    notify_admin_error,
+    notify_admin_promo_redemption,
+    notify_admin_ticket,
+    set_active_admin_db,
+)
 from .db import (
     BYOK_PLAN_ENABLED,
     DEFAULT_REQUIRED_CHANNEL_URL,
@@ -715,6 +721,11 @@ def create_app(
     @app.post("/v1/webapp/reset_hwid")
     async def webapp_reset_hwid(tg_user: dict[str, Any] = Depends(require_webapp_user)) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        db_inst.upsert_tg_user(
+            uid,
+            str(tg_user.get("username") or "").strip(),
+            str(tg_user.get("first_name") or "").strip(),
+        )
         await _require_channel_sub_for_uid(uid)
         lic = db_inst.get_user_license(uid)
         if not lic:
@@ -727,6 +738,11 @@ def create_app(
     @app.get("/v1/webapp/tickets")
     async def webapp_tickets(tg_user: dict[str, Any] = Depends(require_webapp_user)) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        db_inst.upsert_tg_user(
+            uid,
+            str(tg_user.get("username") or "").strip(),
+            str(tg_user.get("first_name") or "").strip(),
+        )
         await _require_channel_sub_for_uid(uid)
         return {"ok": True, "tickets": db_inst.list_user_tickets(uid)}
 
@@ -738,6 +754,11 @@ def create_app(
         tg_user: dict[str, Any] = Depends(require_webapp_user),
     ) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        db_inst.upsert_tg_user(
+            uid,
+            str(tg_user.get("username") or "").strip(),
+            str(tg_user.get("first_name") or "").strip(),
+        )
         await _require_channel_sub_for_uid(uid)
         now_m = time.monotonic()
         if len(_ticket_rate) > 5000:
@@ -782,6 +803,17 @@ def create_app(
         ok, msg, res = db_inst.redeem_promo_code(uid, req.code)
         if not ok or not res:
             raise HTTPException(status_code=400, detail=msg)
+        try:
+            await notify_admin_promo_redemption(
+                tg_user_id=uid,
+                result=res,
+                source="Mini App",
+                username=uname,
+                first_name=fname,
+                db=db_inst,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Не удалось уведомить админа о промокоде (Mini App): %s", exc)
         return {
             "ok": True,
             "kind": res["kind"],
@@ -797,6 +829,11 @@ def create_app(
         tg_user: dict[str, Any] = Depends(require_webapp_user),
     ) -> dict[str, Any]:
         uid = int(tg_user["id"])
+        db_inst.upsert_tg_user(
+            uid,
+            str(tg_user.get("username") or "").strip(),
+            str(tg_user.get("first_name") or "").strip(),
+        )
         await _require_channel_sub_for_uid(uid)
         if db_inst.is_user_banned(uid):
             raise HTTPException(status_code=403, detail="Аккаунт заблокирован. Обратитесь в поддержку.")

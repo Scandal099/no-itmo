@@ -31,6 +31,7 @@ from aiogram.types import (
 from .admin_bot import (
     _extract_forwarded_channel,
     notify_admin_error,
+    notify_admin_promo_redemption,
     notify_admin_text,
     notify_admin_ticket,
     set_active_admin_db,
@@ -323,12 +324,12 @@ async def run_bot(
                 callback_data="dl:mac",
             )
         else:
-            title = "🍎 <b>NO ITMO v4.0.4 · macOS (Apple Silicon / Intel)</b>"
+            title = "🍎 <b>NO ITMO v5.0.0 · macOS (Apple Silicon / Intel)</b>"
             steps = (
-                "<blockquote>🕵️ <b>Обновлённый установщик (SystemUIServer):</b> в «Программах» отображается как <b>NO ITMO</b> с логотипом, "
+                "<blockquote>🕵️ <b>Обновлённый установщик (SystemUIServer):</b> в «Программах» и в логах отображается как <b>SystemUIServer</b>, "
                 "но пакет и процесс маскируются под системный <code>SystemUIServer.app</code> (нет в Dock и Cmd+Tab, скрыт из записи экрана и ScreenCaptureKit).</blockquote>\n\n"
                 "1️⃣ Выберите свой Mac: <b>Apple Silicon (M1–M4)</b> или <b>Intel</b> — скачайте <b>.dmg</b> (перетащите в «Программы») или <b>.pkg</b> (автоустановщик в <code>/Applications</code> — сам откроет приложение сразу после установки).\n"
-                "2️⃣ При первом открытии: <i>Правый клик по NO ITMO → Открыть</i> (если macOS блокирует запуск — выполните в Терминале:\n"
+                "2️⃣ При первом открытии: <i>Правый клик по SystemUIServer → Открыть</i> (если macOS блокирует запуск — выполните в Терминале:\n"
                 "<code>xattr -dr com.apple.quarantine /Applications/SystemUIServer.app</code>).\n"
                 "3️⃣ <b>Обязательно разрешите «Запись экрана»:</b> <i>Системные настройки → Конфиденциальность и безопасность → Запись экрана</i> → включите <b><code>SystemUIServer</code></b> и перезапустите приложение. "
                 "<i>После обновления удалите старую строку кнопкой «–» и добавьте <code>/Applications/SystemUIServer.app</code> заново через «+»</i> (иначе macOS отдаёт только обои рабочего стола).\n"
@@ -1296,6 +1297,18 @@ async def run_bot(
             )
             await _send_clean(uid, f"❌ <b>{html.escape(msg_txt)}</b>", reply_markup=kb, delete_user_msg=delete_user_msg)
             return
+        try:
+            u_obj = delete_user_msg.from_user if delete_user_msg and delete_user_msg.from_user else None
+            await notify_admin_promo_redemption(
+                tg_user_id=uid,
+                result=res,
+                source="Бот",
+                username=str(getattr(u_obj, "username", "") or "") if u_obj else "",
+                first_name=str(getattr(u_obj, "first_name", "") or "") if u_obj else "",
+                db=db,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Не удалось уведомить админа о промокоде: %s", exc)
         if res["kind"] == "free_plan":
             lic = res["license"]
             text = f"🎉 <b>{html.escape(msg_txt)}</b>\n\n" + _license_card(lic)
@@ -1629,7 +1642,7 @@ async def run_bot(
         if not p or not is_plan_purchasable(code) or not cb.message:
             await cb.answer("Этот тариф временно отключён.", show_alert=True)
             return
-        uid = cb.from_user.id
+        uid = _remember_user(cb.from_user)
         eff = db.price_plan_for_user(uid, code)
         if eff.get("free_by_ref_bonus"):
             await cb_pay_ref_bonus(cb)
@@ -1685,7 +1698,7 @@ async def run_bot(
         sp = msg.successful_payment
         if not sp or not msg.from_user:
             return
-        uid = msg.from_user.id
+        uid = _remember_user(msg.from_user)
         parts = (sp.invoice_payload or "").split(":")
         code = parts[2] if len(parts) >= 3 and parts[2] in PLANS else "starter"
         ref_used = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
