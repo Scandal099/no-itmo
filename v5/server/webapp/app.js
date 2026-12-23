@@ -713,7 +713,7 @@
       if (elPaid) elPaid.textContent = String(ref.paid_referrals_count || 0);
       const earnedCr = Number(ref.total_earned_credits || 0);
       if (elBon) elBon.textContent = "+" + earnedCr;
-      if (elBadge) elBadge.textContent = (earnedCr > 0 ? "+" + earnedCr + " ЗАПР." : ref.has_welcome_discount ? "-10% ОТ ДРУГА" : "+10% / -10%");
+      if (elBadge) elBadge.textContent = (earnedCr > 0 ? "+" + earnedCr + " ЗАПР." : ref.has_welcome_discount ? "-10% ОТ ДРУГА" : "+1 FAST · +10%");
       if (elLink && ref.link) elLink.textContent = ref.link;
       if (elWel) elWel.hidden = !ref.has_welcome_discount;
     }

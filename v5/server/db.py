@@ -470,6 +470,7 @@ _PLAN_RANK = {"trial": 0, "starter": 1, "standard": 2, "pro": 3, "byok": 4}
 
 REFERRAL_INVITEE_DISCOUNT_PCT = 10  # Скидка -10% приглашённому другу на первую покупку
 REFERRAL_INVITER_REWARD_PCT = 10    # Бонус +10% запросов от каждой покупки друга прямо на баланс пригласившего
+REFERRAL_ACTIVATION_FAST_BONUS = 1  # Бонус +1 Fast-решение за каждую активацию бота новым другом по реф-ссылке
 
 
 def compute_referral_credit_reward(plan_code: str, *, pct: int = REFERRAL_INVITER_REWARD_PCT) -> dict[str, int]:
@@ -757,6 +758,7 @@ class Database:
                     referred_tg_id INTEGER PRIMARY KEY,
                     referrer_tg_id INTEGER NOT NULL,
                     welcome_used INTEGER NOT NULL DEFAULT 0,
+                    activation_rewarded INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_tg_id);
@@ -823,6 +825,16 @@ class Database:
             for col_name in ("reward_fast", "reward_pro", "reward_ultra", "reward_total"):
                 if col_name not in rr_cols:
                     self._conn.execute(f"ALTER TABLE referral_rewards ADD COLUMN {col_name} INTEGER NOT NULL DEFAULT 0")
+            ref_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(referrals)").fetchall()
+            }
+            if "activation_rewarded" not in ref_cols:
+                self._conn.execute(
+                    "ALTER TABLE referrals ADD COLUMN activation_rewarded INTEGER NOT NULL DEFAULT 0"
+                )
+                # Старые рефералы, привязанные до внедрения бонуса за активацию, помечаем обработанными
+                self._conn.execute("UPDATE referrals SET activation_rewarded = 1")
 
     @staticmethod
     def _row_to_license(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -1202,7 +1214,7 @@ class Database:
         if row is not None:
             return True
         row2 = self._conn.execute(
-            "SELECT 1 FROM licenses WHERE tg_user_id = ? LIMIT 1",
+            "SELECT 1 FROM licenses WHERE tg_user_id = ? AND COALESCE(note, '') != 'referral_reward' LIMIT 1",
             (uid,),
         ).fetchone()
         return row2 is not None
@@ -1228,6 +1240,26 @@ class Database:
             )
             if cur.rowcount != 1:
                 return False, "Бесплатный тест уже был активирован.", None
+            existing_ref = self._conn.execute(
+                "SELECT * FROM licenses WHERE tg_user_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
+            if existing_ref is not None:
+                spec = PLANS["trial"]
+                key = str(existing_ref["license_key"])
+                new_fast = int(existing_ref["credits_left"]) + int(spec["credits"])
+                new_pro = int(existing_ref["pro_credits_left"]) + int(spec["pro_credits"])
+                new_exp = max(float(existing_ref["expires_at"]), now + int(spec["days"]) * 86400)
+                self._conn.execute(
+                    """
+                    UPDATE licenses
+                    SET credits_left = ?, pro_credits_left = ?, expires_at = ?
+                    WHERE license_key = ?
+                    """,
+                    (new_fast, new_pro, new_exp, key),
+                )
+                row = self._conn.execute("SELECT * FROM licenses WHERE license_key = ?", (key,)).fetchone()
+                return True, "Тестовый доступ активирован!", self._row_to_license(row)
             lic = self._create_license_unlocked("trial", tg_user_id=uid)
             return True, "Тестовый доступ активирован!", lic
 
@@ -1682,9 +1714,9 @@ class Database:
         return base_rub
 
     def _grant_referral_credits_unlocked(
-        self, referrer_tg_id: int, *, fast: int, pro: int, ultra: int
+        self, referrer_tg_id: int, *, fast: int, pro: int, ultra: int, extend_active: bool = True
     ) -> dict[str, Any] | None:
-        """Начислить реферальные +10% запросов напрямую на лицензию пригласившего (или создать новый ключ, если его ещё нет)."""
+        """Начислить реферальные запросы напрямую на лицензию пригласившего (или создать новый ключ, если его ещё нет)."""
         uid = int(referrer_tg_id or 0)
         if uid <= 0 or (fast <= 0 and pro <= 0 and ultra <= 0):
             return None
@@ -1712,7 +1744,11 @@ class Database:
         new_fast = int(existing["credits_left"]) + max(0, int(fast))
         new_pro = int(existing["pro_credits_left"]) + max(0, int(pro))
         new_ultra = int(existing["ultra_credits_left"] or 0) + max(0, int(ultra))
-        new_exp = max(float(existing["expires_at"]), min_exp)
+        cur_exp = float(existing["expires_at"])
+        if extend_active or cur_exp <= now:
+            new_exp = max(cur_exp, min_exp)
+        else:
+            new_exp = cur_exp
         new_tier = "argon" if (str(existing["pro_tier"] or "") == "argon" or ultra > 0) else str(existing["pro_tier"] or "hydrogen")
         self._conn.execute(
             """
@@ -2197,7 +2233,13 @@ class Database:
 
     # ------------------------------------------------------------------ referral system (10% invitee + 10% inviter)
 
-    def bind_referral(self, referred_tg_id: int, referrer_tg_id: int) -> tuple[bool, str]:
+    def bind_referral(
+        self,
+        referred_tg_id: int,
+        referrer_tg_id: int,
+        *,
+        allow_activation_bonus: bool = True,
+    ) -> tuple[bool, str]:
         """Привязать приглашённого пользователя к пригласившему и выдать скидку -10% на первую покупку."""
         uid = int(referred_tg_id or 0)
         ref = int(referrer_tg_id or 0)
@@ -2226,11 +2268,86 @@ class Database:
             ).fetchone()
             if already_paid is not None:
                 return False, "Реферальная скидка -10% действует только для новых покупателей."
+            # Бонус +1 Fast за активацию положен только за действительно нового пользователя (без прошлых лицензий/триалов)
+            eligible_activation = bool(allow_activation_bonus)
+            if eligible_activation:
+                had_lic = self._conn.execute(
+                    "SELECT 1 FROM licenses WHERE tg_user_id = ? LIMIT 1", (uid,)
+                ).fetchone()
+                had_trial = self._conn.execute(
+                    "SELECT 1 FROM trial_claims WHERE tg_user_id = ? LIMIT 1", (uid,)
+                ).fetchone()
+                if had_lic is not None or had_trial is not None:
+                    eligible_activation = False
+            act_flag = 0 if eligible_activation else 1
             self._conn.execute(
-                "INSERT INTO referrals (referred_tg_id, referrer_tg_id, welcome_used, created_at) VALUES (?, ?, 0, ?)",
-                (uid, ref, now),
+                "INSERT INTO referrals (referred_tg_id, referrer_tg_id, welcome_used, activation_rewarded, created_at) VALUES (?, ?, 0, ?, ?)",
+                (uid, ref, act_flag, now),
             )
             return True, f"Скидка -{REFERRAL_INVITEE_DISCOUNT_PCT}% от друга активирована на первую покупку!"
+
+    def claim_referral_activation_reward(self, referred_tg_id: int) -> dict[str, Any] | None:
+        """Идемпотентно начислить пригласившему +1 Fast-решение за первую активацию бота новым рефералом."""
+        uid = int(referred_tg_id or 0)
+        bonus_fast = int(REFERRAL_ACTIVATION_FAST_BONUS)
+        if uid <= 0 or bonus_fast <= 0:
+            return None
+        now = time.time()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT referrer_tg_id, activation_rewarded FROM referrals WHERE referred_tg_id = ?",
+                (uid,),
+            ).fetchone()
+            if row is None or int(row["activation_rewarded"] or 0) != 0:
+                return None
+            ref_uid = int(row["referrer_tg_id"] or 0)
+            if ref_uid <= 0 or ref_uid == uid or self._is_user_banned_unlocked(ref_uid):
+                return None
+            cur = self._conn.execute(
+                "UPDATE referrals SET activation_rewarded = 1 WHERE referred_tg_id = ? AND activation_rewarded = 0",
+                (uid,),
+            )
+            if cur.rowcount != 1:
+                return None
+            inv_key = f"ref_act:{uid}"
+            ins = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO referral_rewards
+                (invoice_id, referrer_tg_id, referred_tg_id, plan, purchase_rub, bonus_rub,
+                 reward_fast, reward_pro, reward_ultra, reward_total, created_at)
+                VALUES (?, ?, ?, 'activation', 0, 0, ?, 0, 0, ?, ?)
+                """,
+                (inv_key, ref_uid, uid, bonus_fast, bonus_fast, now),
+            )
+            if ins.rowcount != 1:
+                return None
+            ref_lic = self._grant_referral_credits_unlocked(
+                ref_uid, fast=bonus_fast, pro=0, ultra=0, extend_active=False
+            )
+            if ref_lic is None:
+                return None
+            self._conn.execute(
+                """
+                INSERT INTO referral_balances
+                (tg_user_id, bonus_rub, total_earned_rub, total_spent_rub, paid_referrals_count,
+                 total_earned_credits, total_earned_fast, total_earned_pro, total_earned_ultra, updated_at)
+                VALUES (?, 0, 0, 0, 0, ?, ?, 0, 0, ?)
+                ON CONFLICT(tg_user_id) DO UPDATE SET
+                    total_earned_credits = total_earned_credits + excluded.total_earned_credits,
+                    total_earned_fast = total_earned_fast + excluded.total_earned_fast,
+                    updated_at = excluded.updated_at
+                """,
+                (ref_uid, bonus_fast, bonus_fast, now),
+            )
+            return {
+                "referrer_tg_id": ref_uid,
+                "referred_tg_id": uid,
+                "reward_fast": bonus_fast,
+                "reward_total": bonus_fast,
+                "new_credits_left": int(ref_lic["credits_left"]),
+                "new_pro_credits_left": int(ref_lic["pro_credits_left"]),
+                "new_ultra_credits_left": int(ref_lic.get("ultra_credits_left") or 0),
+            }
 
     def get_referral_stats(self, tg_user_id: int, *, bot_username: str = "no_itmo_bot") -> dict[str, Any]:
         """Статистика реферальной программы и персональная ссылка пользователя."""
@@ -2260,6 +2377,7 @@ class Database:
             "code": f"ref_{uid}",
             "invitee_pct": REFERRAL_INVITEE_DISCOUNT_PCT,
             "inviter_pct": REFERRAL_INVITER_REWARD_PCT,
+            "activation_fast_bonus": REFERRAL_ACTIVATION_FAST_BONUS,
             "invited_count": invited_cnt,
             "paid_referrals_count": int(bal["paid_referrals_count"]) if bal else 0,
             "total_earned_credits": int(bal["total_earned_credits"]) if bal else 0,

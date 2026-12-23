@@ -1699,6 +1699,95 @@ class ServerTests(unittest.TestCase):
             )
             self.assertEqual(r_big.status_code, 413)
 
+    def test_referral_activation_fast_bonus_and_anti_abuse(self) -> None:
+        """Бонус +1 Fast за каждую активацию бота новым другом: идемпотентность, сохранение триала, антиабуз."""
+        import time as _time
+        from server.db import REFERRAL_ACTIVATION_FAST_BONUS
+
+        self.assertEqual(REFERRAL_ACTIVATION_FAST_BONUS, 1)
+
+        inviter = 950001
+        friend1 = 950002
+        friend2 = 950003
+        existing_trial_user = 950004
+        existing_bot_user = 950005
+
+        # 1. Новый друг привязывается -> пока не активировал бота, награда не выдана
+        ok1, _ = self.db.bind_referral(friend1, inviter, allow_activation_bonus=True)
+        self.assertTrue(ok1)
+        self.assertIsNone(self.db.get_user_license(inviter))
+
+        # 2. Друг завершил активацию бота -> пригласившему +1 Fast (даже без существующего ключа)
+        act1 = self.db.claim_referral_activation_reward(friend1)
+        self.assertIsNotNone(act1)
+        self.assertEqual(act1["referrer_tg_id"], inviter)
+        self.assertEqual(act1["reward_fast"], 1)
+        self.assertEqual(act1["reward_total"], 1)
+        self.assertEqual(act1["new_credits_left"], 1)
+
+        # Повторный вызов идемпотентен — двойного начисления нет
+        self.assertIsNone(self.db.claim_referral_activation_reward(friend1))
+
+        # Статистика пригласившего учитывает +1 Fast, но не накручивает paid_referrals_count
+        st_inv = self.db.get_referral_stats(inviter)
+        self.assertEqual(st_inv["invited_count"], 1)
+        self.assertEqual(st_inv["paid_referrals_count"], 0)
+        self.assertEqual(st_inv["total_earned_credits"], 1)
+        self.assertEqual(st_inv["total_earned_fast"], 1)
+        self.assertEqual(st_inv["activation_fast_bonus"], 1)
+
+        # 3. Пригласивший с 1 реферальным Fast НЕ теряет свой бесплатный триал (+10 Fast / +2 Pro -> итого 11 Fast, 2 Pro)
+        self.assertFalse(self.db.has_used_trial(inviter))
+        ok_t, _, lic_t = self.db.claim_trial(inviter)
+        self.assertTrue(ok_t)
+        self.assertIsNotNone(lic_t)
+        self.assertEqual(lic_t["credits_left"], 11)
+        self.assertEqual(lic_t["pro_credits_left"], 2)
+        # Повторно триал взять нельзя
+        ok_t2, _, _ = self.db.claim_trial(inviter)
+        self.assertFalse(ok_t2)
+
+        # 4. Второй новый друг активирует бота -> +1 Fast поверх, но срок активной лицензии НЕ продлевается на 30 дн.
+        short_exp = _time.time() + 2 * 86400
+        with self.db._lock, self.db._conn:
+            self.db._conn.execute(
+                "UPDATE licenses SET expires_at = ? WHERE license_key = ?",
+                (short_exp, lic_t["license_key"]),
+            )
+        ok2, _ = self.db.bind_referral(friend2, inviter, allow_activation_bonus=True)
+        self.assertTrue(ok2)
+        act2 = self.db.claim_referral_activation_reward(friend2)
+        self.assertIsNotNone(act2)
+        self.assertEqual(act2["new_credits_left"], 12)
+        lic_after2 = self.db.get_user_license(inviter)
+        self.assertAlmostEqual(float(lic_after2["expires_at"]), short_exp, delta=2.0)
+
+        # 5. Антиабуз: старый пользователь бота (allow_activation_bonus=False) и юзер с прошлым триалом НЕ дают +1 Fast
+        ok_old_bot, _ = self.db.bind_referral(existing_bot_user, inviter, allow_activation_bonus=False)
+        self.assertTrue(ok_old_bot)
+        self.assertIsNone(self.db.claim_referral_activation_reward(existing_bot_user))
+
+        ok_et, _, _ = self.db.claim_trial(existing_trial_user)
+        self.assertTrue(ok_et)
+        ok_old_tr, _ = self.db.bind_referral(existing_trial_user, inviter, allow_activation_bonus=True)
+        self.assertTrue(ok_old_tr)
+        self.assertIsNone(self.db.claim_referral_activation_reward(existing_trial_user))
+
+        # 6. Если лицензия пригласившего истекла, +1 Fast за нового друга снова делает её активной на 30 дней
+        friend3 = 950006
+        with self.db._lock, self.db._conn:
+            self.db._conn.execute(
+                "UPDATE licenses SET expires_at = ? WHERE license_key = ?",
+                (_time.time() - 3600, lic_t["license_key"]),
+            )
+        ok3, _ = self.db.bind_referral(friend3, inviter, allow_activation_bonus=True)
+        self.assertTrue(ok3)
+        act3 = self.db.claim_referral_activation_reward(friend3)
+        self.assertIsNotNone(act3)
+        lic_revived = self.db.get_user_license(inviter)
+        self.assertFalse(lic_revived["expired"])
+        self.assertEqual(lic_revived["credits_left"], 13)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

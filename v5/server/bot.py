@@ -47,6 +47,7 @@ from .db import (
     MACOS_DOWNLOAD_ENABLED,
     PACK_PLAN_CODES,
     PLANS,
+    REFERRAL_ACTIVATION_FAST_BONUS,
     REFERRAL_INVITEE_DISCOUNT_PCT,
     REFERRAL_INVITER_REWARD_PCT,
     SUBSCRIPTION_PLAN_CODES,
@@ -127,7 +128,7 @@ def _main_menu(
             InlineKeyboardButton(text="📥 Скачать", callback_data="download_app"),
         ]
     )
-    rows.append([InlineKeyboardButton(text="🤝 Рефералка · +10% запросов", callback_data="referral")])
+    rows.append([InlineKeyboardButton(text=f"🤝 Рефералка · +{REFERRAL_ACTIVATION_FAST_BONUS} Fast и +{REFERRAL_INVITER_REWARD_PCT}%", callback_data="referral")])
     if t_url.startswith("https://") and p_url.startswith("https://"):
         rows.append(
             [
@@ -599,11 +600,40 @@ async def run_bot(
                 return int(tail)
         return 0
 
-    def _try_bind_ref_from_arg(uid: int, arg: str) -> tuple[bool, str]:
+    def _try_bind_ref_from_arg(uid: int, arg: str, *, allow_activation_bonus: bool = True) -> tuple[bool, str]:
         ref_id = _parse_ref_arg(arg)
         if ref_id <= 0:
             return False, ""
-        return db.bind_referral(uid, ref_id)
+        return db.bind_referral(uid, ref_id, allow_activation_bonus=allow_activation_bonus)
+
+    async def _claim_and_notify_ref_activation(uid: int) -> None:
+        act = db.claim_referral_activation_reward(uid)
+        if not act:
+            return
+        ref_uid = int(act.get("referrer_tg_id") or 0)
+        r_fast = int(act.get("reward_fast") or 0)
+        if ref_uid <= 0 or r_fast <= 0:
+            return
+        bal_u = f" · Ultra: <b>{int(act.get('new_ultra_credits_left') or 0)}</b>" if int(act.get("new_ultra_credits_left") or 0) > 0 else ""
+        try:
+            sent = await bot.send_message(
+                ref_uid,
+                f"🎉 <b>Вам начислено +{r_fast} Fast решение по рефералке!</b>\n\n"
+                "• Новый друг активировал бота по вашей ссылке\n"
+                f"• Ваша награда: <b>+{r_fast} Fast</b>\n"
+                f"• Ваш баланс: Fast <b>{int(act.get('new_credits_left') or 0)}</b> · Pro <b>{int(act.get('new_pro_credits_left') or 0)}</b>{bal_u}\n\n"
+                "Решение уже добавлено на ваш ключ — приводите друзей и копите Fast бесплатно!",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="👤 Мой баланс (ЛК)", callback_data="cabinet_menu")],
+                        [InlineKeyboardButton(text="🤝 Рефералка", callback_data="referral")],
+                    ]
+                ),
+            )
+            db.add_bot_message(ref_uid, sent.message_id)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Не удалось уведомить реферера %s об активации: %s", ref_uid, exc)
 
     async def _notify_referral_reward(completed: dict[str, Any] | None) -> None:
         if not completed:
@@ -670,10 +700,11 @@ async def run_bot(
             earned_parts.append(f"{st['total_earned_ultra']} Ultra")
         earned_detail = f" ({' · '.join(earned_parts)})" if earned_parts else ""
         text = (
-            f"🤝 <b>Реферальная программа NO ITMO (+{REFERRAL_INVITER_REWARD_PCT}% запросов · -{REFERRAL_INVITEE_DISCOUNT_PCT}% другу)</b>\n\n"
+            f"🤝 <b>Реферальная программа NO ITMO (+{REFERRAL_ACTIVATION_FAST_BONUS} Fast за друга · +{REFERRAL_INVITER_REWARD_PCT}% с покупок)</b>\n\n"
+            f"• <b>За каждую активацию бота по вашей ссылке:</b> вам сразу <b>+{REFERRAL_ACTIVATION_FAST_BONUS} Fast решение</b> за каждого нового пользователя!\n"
             f"• <b>Покупателю по вашей ссылке:</b> скидка <b>-{REFERRAL_INVITEE_DISCOUNT_PCT}%</b> на первую покупку любого тарифа или пакета\n"
-            f"• <b>Вам:</b> <b>+{REFERRAL_INVITER_REWARD_PCT}% запросов</b> от <b>каждой</b> покупки друга автоматически прямо на ваш баланс!\n"
-            "• Например: друг взял 100 решений → вам +10, взял 500 → вам +50, взял пакет 250 → вам +25.\n"
+            f"• <b>С покупок друга:</b> <b>+{REFERRAL_INVITER_REWARD_PCT}% запросов</b> от <b>каждой</b> оплаты автоматически прямо на ваш баланс!\n"
+            "• Например: друг зашёл в бота → вам +1 Fast; взял 100 решений → ещё +10, взял 500 → ещё +50.\n"
             f"{welcome_line}\n"
             "📊 <b>Ваша статистика:</b>\n"
             f"• Приглашено друзей: <b>{st['invited_count']}</b>\n"
@@ -706,9 +737,17 @@ async def run_bot(
                     return await handler(event, data)
                 if event.successful_payment is not None:
                     return await handler(event, data)
+                raw_uid = int(event.from_user.id)
+                is_brand_new = db.get_tg_user(raw_uid) is None
                 uid = _remember_user(event.from_user)
                 txt = (event.text or "").strip()
                 cmd_word = txt.split(maxsplit=1)[0].split("@", 1)[0].lower() if txt.startswith("/") else ""
+                if cmd_word == "/start":
+                    parts = txt.split(maxsplit=1)
+                    start_arg = parts[1].strip() if len(parts) > 1 else ""
+                    if start_arg.lower().startswith("ref_"):
+                        # Привязываем реферала при первом /start ref_... с точной проверкой новизны пользователя
+                        _try_bind_ref_from_arg(uid, start_arg, allow_activation_bonus=is_brand_new)
                 if cmd_word in ("/terms", "/privacy", "/tariffs"):
                     return await handler(event, data)
                 if is_admin_user(db, uid, getattr(event.from_user, "username", "")):
@@ -719,8 +758,6 @@ async def run_bot(
                     if cmd_word == "/start":
                         parts = txt.split(maxsplit=1)
                         start_arg = parts[1].strip() if len(parts) > 1 else ""
-                        # Привязываем реферала сразу при первом /start ref_..., чтобы скидка -10% не потерялась на шаге подписки
-                        _try_bind_ref_from_arg(uid, start_arg)
                         pending_sub_actions[uid] = {"kind": "start", "arg": start_arg}
                     g_text, g_kb = _sub_gate_content(ch)
                     await _send_clean(uid, g_text, reply_markup=g_kb, delete_user_msg=event)
@@ -924,7 +961,8 @@ async def run_bot(
         delete_user_msg: Message | None = None,
     ) -> None:
         if arg.lower().startswith("ref_"):
-            bound, _bmsg = _try_bind_ref_from_arg(uid, arg)
+            bound, _bmsg = _try_bind_ref_from_arg(uid, arg, allow_activation_bonus=False)
+            await _claim_and_notify_ref_activation(uid)
             st_ref = db.get_referral_stats(uid)
             ref_banner = ""
             if bound or st_ref["has_welcome_discount"]:
@@ -939,6 +977,7 @@ async def run_bot(
             else:
                 await _send_clean(uid, welcome, reply_markup=_menu_for(uid), delete_user_msg=delete_user_msg)
             return
+        await _claim_and_notify_ref_activation(uid)
         if arg in ("dl_win", "dl_mac"):
             if delete_user_msg is not None:
                 await _delete_safe(uid, delete_user_msg.message_id)
@@ -1001,6 +1040,7 @@ async def run_bot(
             )
             return
         await cb.answer("✅ Подписка подтверждена! Добро пожаловать в NO ITMO.")
+        await _claim_and_notify_ref_activation(uid)
         pending = pending_sub_actions.pop(uid, None)
         if pending and pending.get("kind") == "start":
             await _deliver_start_arg(uid, str(pending.get("arg") or ""), cb=cb)
