@@ -1511,6 +1511,35 @@ class ServerTests(unittest.TestCase):
                 sales_list = self.db.list_recent_payments(limit=10)
                 self.assertEqual(sales_list[0]["username"], "vasya_itmo")
                 self.assertEqual(sales_list[0]["invoice_id"], "inv-vasya-1")
+
+                # Проверка ограниченных прав помощников @microscandal и @ssokurov (без прав владельца и без вывода)
+                from server.admin_bot import _mod_menu_kb, _mod_treasury_kb
+                from server.db import get_admin_tg_ids, get_mod_tg_ids, get_staff_role, is_admin_user, is_mod_user
+
+                self.assertEqual(get_staff_role(self.db, 777888, "owner_acc"), "owner")
+                self.assertEqual(get_staff_role(self.db, 600001, "miniscandal"), "owner")
+                self.assertEqual(get_staff_role(self.db, 600002, "microscandal"), "mod")
+                self.assertEqual(get_staff_role(self.db, 600003, "ssokurov"), "mod")
+                self.assertIsNone(get_staff_role(self.db, 600004, "random_user"))
+
+                # Помощники НЕ попадают в владельцы (is_admin_user / get_admin_tg_ids)
+                self.assertFalse(is_admin_user(self.db, 600002, "microscandal"))
+                self.assertFalse(is_admin_user(self.db, 600003, "ssokurov"))
+                self.assertTrue(is_mod_user(self.db, 600002))
+                self.assertTrue(is_mod_user(self.db, 600003))
+                self.assertNotIn(600002, get_admin_tg_ids(self.db))
+                self.assertNotIn(600003, get_admin_tg_ids(self.db))
+                self.assertIn(600002, get_mod_tg_ids(self.db))
+                self.assertIn(600003, get_mod_tg_ids(self.db))
+
+                # В меню помощника нет опасных кнопок (вывода/сплита, ключей/банов, сборок, канала)
+                mod_cbs = [b.callback_data for row in _mod_menu_kb().inline_keyboard for b in row if b.callback_data]
+                for safe_cb in ("adm:stats", "adm:treasury", "adm:promos", "adm:sales", "adm:tickets"):
+                    self.assertIn(safe_cb, mod_cbs)
+                for danger_cb in ("adm:keys_help", "adm:dl_help", "adm:channel", "admin_split_now"):
+                    self.assertNotIn(danger_cb, mod_cbs)
+                mod_tr_cbs = [b.callback_data for row in _mod_treasury_kb().inline_keyboard for b in row if b.callback_data]
+                self.assertNotIn("admin_split_now", mod_tr_cbs)
             finally:
                 srv_tg.shutdown()
                 srv_tg.server_close()

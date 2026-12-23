@@ -57,6 +57,7 @@ def resolve_download_links(db: "Database") -> dict[str, str]:
 
 DEFAULT_REQUIRED_CHANNEL_URL = "https://t.me/+Cl1HqDoYP38zMmUy"
 DEFAULT_ADMIN_USERNAMES: tuple[str, ...] = ("miniscandal",)
+DEFAULT_MOD_USERNAMES: tuple[str, ...] = ("microscandal", "ssokurov")
 
 
 def get_admin_usernames() -> set[str]:
@@ -69,6 +70,19 @@ def get_admin_usernames() -> set[str]:
             if u:
                 out.add(u)
     return out
+
+
+def get_mod_usernames() -> set[str]:
+    """Telegram @username помощников/модераторов с ограниченными безопасными правами в админ-боте."""
+    raw = os.getenv("ADMIN_MOD_USERNAMES", "").strip()
+    owners = get_admin_usernames()
+    out = {u.strip().lstrip("@").lower() for u in DEFAULT_MOD_USERNAMES if u.strip()}
+    if raw:
+        for part in raw.replace(";", ",").split(","):
+            u = part.strip().lstrip("@").lower()
+            if u:
+                out.add(u)
+    return out - owners
 
 
 def register_admin_tg_id(db: "Database | None", uid: int) -> None:
@@ -88,6 +102,25 @@ def register_admin_tg_id(db: "Database | None", uid: int) -> None:
         ids = []
     norm = sorted({int(x) for x in ids if str(x).lstrip("-").isdigit() and int(x) > 0} | {n_uid})
     db.set_setting("extra_admin_tg_ids", json.dumps(norm))
+
+
+def register_mod_tg_id(db: "Database | None", uid: int) -> None:
+    """Сохранить числовой tg_user_id помощника (модератора) в SQLite settings."""
+    try:
+        n_uid = int(uid or 0)
+    except (TypeError, ValueError):
+        return
+    if db is None or n_uid <= 0:
+        return
+    try:
+        raw = db.get_setting("extra_mod_tg_ids") or "[]"
+        ids = json.loads(raw)
+        if not isinstance(ids, list):
+            ids = []
+    except Exception:
+        ids = []
+    norm = sorted({int(x) for x in ids if str(x).lstrip("-").isdigit() and int(x) > 0} | {n_uid})
+    db.set_setting("extra_mod_tg_ids", json.dumps(norm))
 
 
 def get_admin_tg_ids(db: "Database | None" = None) -> list[int]:
@@ -126,8 +159,44 @@ def get_admin_tg_ids(db: "Database | None" = None) -> list[int]:
     return found
 
 
+def get_mod_tg_ids(db: "Database | None" = None) -> list[int]:
+    """Уникальный список числовых Telegram ID помощников (ограниченный доступ, без прав владельца)."""
+    owner_set = set(get_admin_tg_ids(db))
+    found: list[int] = []
+    seen: set[int] = set()
+
+    def _add(val: Any) -> None:
+        try:
+            n = int(str(val or "").strip())
+        except ValueError:
+            return
+        if n > 0 and n not in owner_set and n not in seen:
+            seen.add(n)
+            found.append(n)
+
+    raw_extra = os.getenv("ADMIN_MOD_TG_IDS", "").strip()
+    if raw_extra:
+        for part in raw_extra.replace(";", ",").split(","):
+            _add(part)
+
+    if db is not None:
+        try:
+            raw_db = db.get_setting("extra_mod_tg_ids") or "[]"
+            parsed = json.loads(raw_db)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    _add(item)
+        except Exception:
+            pass
+        for uname in sorted(get_mod_usernames()):
+            u_row = db.find_tg_user(uname)
+            if u_row and u_row.get("tg_user_id"):
+                _add(u_row["tg_user_id"])
+    return found
+
+
 def is_admin_user(db: "Database | None", uid: int | None, username: str | None = None) -> bool:
-    """Проверить, является ли пользователь создателем/админом (по ID или @username; при совпадении по username сохраняет ID)."""
+    """Проверить, является ли пользователь создателем/владельцем (полные права)."""
     try:
         n_uid = int(uid or 0)
     except (TypeError, ValueError):
@@ -139,6 +208,32 @@ def is_admin_user(db: "Database | None", uid: int | None, username: str | None =
         register_admin_tg_id(db, n_uid)
         return True
     return n_uid in get_admin_tg_ids(db)
+
+
+def is_mod_user(db: "Database | None", uid: int | None, username: str | None = None) -> bool:
+    """Проверить, является ли пользователь помощником/модератором (только безопасные функции в админ-боте)."""
+    try:
+        n_uid = int(uid or 0)
+    except (TypeError, ValueError):
+        return False
+    if n_uid <= 0:
+        return False
+    if is_admin_user(db, n_uid, username):
+        return False
+    uname = str(username or "").strip().lstrip("@").lower()
+    if uname and uname in get_mod_usernames():
+        register_mod_tg_id(db, n_uid)
+        return True
+    return n_uid in get_mod_tg_ids(db)
+
+
+def get_staff_role(db: "Database | None", uid: int | None, username: str | None = None) -> str | None:
+    """Роль пользователя в админ-боте: 'owner' (владелец), 'mod' (помощник без опасных прав) или None."""
+    if is_admin_user(db, uid, username):
+        return "owner"
+    if is_mod_user(db, uid, username):
+        return "mod"
+    return None
 
 
 def resolve_required_channel(db: "Database") -> dict[str, Any]:

@@ -28,6 +28,7 @@ from .db import (
     Database,
     get_admin_tg_ids,
     get_admin_usernames,
+    get_staff_role,
     is_admin_user,
     register_admin_tg_id,
     resolve_download_links,
@@ -410,6 +411,25 @@ def _admin_menu_kb() -> InlineKeyboardMarkup:
     )
 
 
+def _mod_menu_kb() -> InlineKeyboardMarkup:
+    """Ограниченное меню помощника: только безопасные функции (стата, финансы на просмотр, промокоды, тикеты, покупки)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats"),
+                InlineKeyboardButton(text="💵 Финансы / Баланс", callback_data="adm:treasury"),
+            ],
+            [
+                InlineKeyboardButton(text="🎟 Промокоды", callback_data="adm:promos"),
+                InlineKeyboardButton(text="🧾 Покупки", callback_data="adm:sales"),
+            ],
+            [
+                InlineKeyboardButton(text="🎫 Тикеты", callback_data="adm:tickets"),
+            ],
+        ]
+    )
+
+
 def _treasury_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -421,6 +441,35 @@ def _treasury_kb() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="💳 Пополнить OpenRouter", url="https://openrouter.ai/settings/credits")],
             [InlineKeyboardButton(text="← Меню", callback_data="adm:menu")],
         ]
+    )
+
+
+def _mod_treasury_kb() -> InlineKeyboardMarkup:
+    """Меню финансов для помощника: только просмотр, без вывода/сплита."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔄 Обновить баланс", callback_data="adm:treasury"),
+                InlineKeyboardButton(text="🧾 Покупки", callback_data="adm:sales"),
+            ],
+            [InlineKeyboardButton(text="← Меню", callback_data="adm:menu")],
+        ]
+    )
+
+
+def _mod_home_html() -> str:
+    return (
+        "🛠 <b>NO ITMO ADMIN · Панель помощника</b>\n\n"
+        "Доступны безопасные функции (статистика, промокоды, покупки, ответы на тикеты):\n\n"
+        "<b>Команды:</b>\n"
+        "• <code>/stats</code> — статистика, заработок ($), баланс и прибыль\n"
+        "• <code>/balance</code> · <code>/finance</code> · <code>/treasury</code> — финансы (только просмотр)\n"
+        "• <code>/sales</code> — последние покупки\n"
+        "• <code>/tickets</code> · <code>/reply T-XXXX текст</code> — ответы на тикеты\n"
+        "• <code>/promo_free КОД ТАРИФ [ЛИМИТ]</code> — бесплатный промокод\n"
+        "• <code>/promo_sale КОД % [ЛИМИТ] [ТАРИФ]</code> — скидочный промокод %\n"
+        "• <code>/promos</code> · <code>/promo_log [КОД]</code> · <code>/promo_del КОД</code> — промокоды и история\n\n"
+        "<i>⚠️ Вывод денег, авто-сплит, генерация ключей, баны, сборки и настройки канала доступны только владельцу.</i>"
     )
 
 
@@ -493,17 +542,43 @@ async def run_admin_bot(
     bot = Bot(token=token)
     dp = Dispatcher()
 
-    def _is_owner(user_or_uid: Any) -> bool:
+    def _role(user_or_uid: Any) -> str | None:
         if user_or_uid is None:
-            return False
+            return None
         if isinstance(user_or_uid, int):
-            return is_admin_user(db, user_or_uid)
+            return get_staff_role(db, user_or_uid)
         uid = int(getattr(user_or_uid, "id", 0) or 0)
         uname = str(getattr(user_or_uid, "username", "") or "")
         fname = str(getattr(user_or_uid, "first_name", "") or "")
         if uid > 0 and uname:
             db.upsert_tg_user(uid, uname, fname)
-        return is_admin_user(db, uid, uname)
+        return get_staff_role(db, uid, uname)
+
+    def _is_owner(user_or_uid: Any) -> bool:
+        return _role(user_or_uid) == "owner"
+
+    def _is_staff(user_or_uid: Any) -> bool:
+        return _role(user_or_uid) in ("owner", "mod")
+
+    def _menu_kb_for(user_or_uid: Any) -> InlineKeyboardMarkup:
+        return _admin_menu_kb() if _is_owner(user_or_uid) else _mod_menu_kb()
+
+    def _treasury_kb_for(user_or_uid: Any) -> InlineKeyboardMarkup:
+        return _treasury_kb() if _is_owner(user_or_uid) else _mod_treasury_kb()
+
+    def _home_html_for(user_or_uid: Any) -> str:
+        return _admin_home_html() if _is_owner(user_or_uid) else _mod_home_html()
+
+    async def _require_owner_msg(msg: Message) -> bool:
+        """Вернуть True если владелец; если помощник — вежливо запретить; посторонним — молчать."""
+        if not msg.from_user:
+            return False
+        r = _role(msg.from_user)
+        if r == "owner":
+            return True
+        if r == "mod":
+            await msg.answer("⛔ Эта команда доступна только владельцу.", parse_mode="HTML")
+        return False
 
     async def _stats_text() -> str:
         snap = await treasury.get_status_snapshot()
@@ -588,10 +663,10 @@ async def run_admin_bot(
             )
         return "\n".join(lines)
 
-    async def _send_open_tickets(chat_id: int) -> None:
+    async def _send_open_tickets(chat_id: int, actor: Any = None) -> None:
         items = db.list_open_tickets(limit=15)
         if not items:
-            await bot.send_message(chat_id, "✅ Открытых тикетов нет.", reply_markup=_admin_menu_kb())
+            await bot.send_message(chat_id, "✅ Открытых тикетов нет.", reply_markup=_menu_kb_for(actor or chat_id))
             return
         for t in items:
             u_label = f"@{html.escape(t['username'])}" if t.get("username") else f"ID {t['tg_user_id']}"
@@ -614,68 +689,68 @@ async def run_admin_bot(
 
     @dp.message(Command("start", "menu", "help"))
     async def cmd_start(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
-            await msg.answer("⛔ Доступ только для владельца NO ITMO.")
+        if not msg.from_user or not _is_staff(msg.from_user):
+            await msg.answer("⛔ Доступ только для администрации NO ITMO.")
             return
         admin_replying_ticket.pop(msg.from_user.id, None)
-        await msg.answer(_admin_home_html(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+        await msg.answer(_home_html_for(msg.from_user), parse_mode="HTML", reply_markup=_menu_kb_for(msg.from_user))
 
     @dp.callback_query(F.data == "adm:menu")
     async def cb_adm_menu(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+        if not _is_staff(cb.from_user):
+            await cb.answer("Нет доступа.", show_alert=True)
             return
         admin_replying_ticket.pop(cb.from_user.id, None)
-        await cb.message.answer(_admin_home_html(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+        await cb.message.answer(_home_html_for(cb.from_user), parse_mode="HTML", reply_markup=_menu_kb_for(cb.from_user))
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:stats")
     async def cb_adm_stats(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+        if not _is_staff(cb.from_user):
+            await cb.answer("Нет доступа.", show_alert=True)
             return
-        await cb.message.answer(await _stats_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+        await cb.message.answer(await _stats_text(), parse_mode="HTML", reply_markup=_menu_kb_for(cb.from_user))
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:tickets")
     async def cb_adm_tickets(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+        if not _is_staff(cb.from_user):
+            await cb.answer("Нет доступа.", show_alert=True)
             return
-        await _send_open_tickets(cb.from_user.id)
+        await _send_open_tickets(cb.from_user.id, cb.from_user)
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:promos")
     async def cb_adm_promos(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+        if not _is_staff(cb.from_user):
+            await cb.answer("Нет доступа.", show_alert=True)
             return
         await cb.message.answer(_promos_text(), parse_mode="HTML", reply_markup=_promos_kb())
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:promo_log")
     async def cb_adm_promo_log(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+        if not _is_staff(cb.from_user):
+            await cb.answer("Нет доступа.", show_alert=True)
             return
         await cb.message.answer(_promo_log_text(), parse_mode="HTML", reply_markup=_promos_kb())
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:sales")
     async def cb_adm_sales(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+        if not _is_staff(cb.from_user):
+            await cb.answer("Нет доступа.", show_alert=True)
             return
-        await cb.message.answer(_recent_sales_text(), parse_mode="HTML", reply_markup=_treasury_kb())
+        await cb.message.answer(_recent_sales_text(), parse_mode="HTML", reply_markup=_treasury_kb_for(cb.from_user))
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:treasury")
     async def cb_adm_treasury(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+        if not _is_staff(cb.from_user):
+            await cb.answer("Нет доступа.", show_alert=True)
             return
         snap = await treasury.get_status_snapshot()
-        await cb.message.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=_treasury_kb())
+        await cb.message.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=_treasury_kb_for(cb.from_user))
         await cb.answer()
 
     @dp.callback_query(F.data == "adm:keys_help")
@@ -789,14 +864,14 @@ async def run_admin_bot(
 
     @dp.message(Command("channel"))
     async def cmd_channel(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not await _require_owner_msg(msg):
             return
         txt, kb = _channel_status_panel()
         await msg.answer(txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
 
     @dp.message(Command("set_channel"))
     async def cmd_set_channel(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not await _require_owner_msg(msg):
             return
         args = (msg.text or "").split()[1:]
         if not args:
@@ -852,19 +927,19 @@ async def run_admin_bot(
 
     @dp.message(Command("stats"))
     async def cmd_stats(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
-        await msg.answer(await _stats_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+        await msg.answer(await _stats_text(), parse_mode="HTML", reply_markup=_menu_kb_for(msg.from_user))
 
     @dp.message(Command("tickets"))
     async def cmd_tickets(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
-        await _send_open_tickets(msg.chat.id)
+        await _send_open_tickets(msg.chat.id, msg.from_user)
 
     @dp.message(Command("reply"))
     async def cmd_reply_ticket(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
         parts = (msg.text or "").split(maxsplit=2)
         if len(parts) < 3:
@@ -883,8 +958,8 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data.startswith("adm_t_reply:"))
     async def cb_adm_t_reply(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+        if not _is_staff(cb.from_user):
+            await cb.answer("Нет доступа.", show_alert=True)
             return
         code = cb.data.split(":", 1)[1].strip()
         t = db.get_ticket(code)
@@ -903,15 +978,15 @@ async def run_admin_bot(
 
     @dp.callback_query(F.data == "adm_t_cancel")
     async def cb_adm_t_cancel(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
+        if not _is_staff(cb.from_user):
             return
         admin_replying_ticket.pop(cb.from_user.id, None)
         await cb.answer("Отменено.")
 
     @dp.callback_query(F.data.startswith("adm_t_close:"))
     async def cb_adm_t_close(cb: CallbackQuery) -> None:
-        if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+        if not _is_staff(cb.from_user):
+            await cb.answer("Нет доступа.", show_alert=True)
             return
         code = cb.data.split(":", 1)[1].strip()
         closed = db.close_ticket(code)
@@ -957,7 +1032,7 @@ async def run_admin_bot(
             await user_bot.session.close()
 
     async def _handle_set_download(msg: Message, os_key: str) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not await _require_owner_msg(msg):
             return
         label = "Windows" if os_key == "win" else "macOS"
         fid_key = f"dl_{os_key}_file_id"
@@ -1017,14 +1092,14 @@ async def run_admin_bot(
 
     @dp.message(Command("treasury", "finance", "balance", "money"))
     async def cmd_treasury(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
         snap = await treasury.get_status_snapshot()
-        await msg.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=_treasury_kb())
+        await msg.answer(treasury.format_treasury_html(snap), parse_mode="HTML", reply_markup=_treasury_kb_for(msg.from_user))
 
     @dp.message(Command("split_now"))
     async def cmd_split_now(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not await _require_owner_msg(msg):
             return
         actions = await treasury.run_pending_splits(force=True)
         txt = (
@@ -1037,7 +1112,7 @@ async def run_admin_bot(
     @dp.callback_query(F.data == "admin_split_now")
     async def cb_admin_split_now(cb: CallbackQuery) -> None:
         if not _is_owner(cb.from_user):
-            await cb.answer("Только для владельца.", show_alert=True)
+            await cb.answer("⛔ Вывод и авто-сплит доступны только владельцу.", show_alert=True)
             return
         actions = await treasury.run_pending_splits(force=True)
         snap = await treasury.get_status_snapshot()
@@ -1051,7 +1126,7 @@ async def run_admin_bot(
 
     @dp.message(Command("genkey"))
     async def cmd_genkey(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not await _require_owner_msg(msg):
             return
         args = (msg.text or "").split()[1:]
         plan = args[0] if args and args[0] in PLANS else "pro"
@@ -1062,7 +1137,7 @@ async def run_admin_bot(
 
     @dp.message(Command("ban"))
     async def cmd_ban(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not await _require_owner_msg(msg):
             return
         args = (msg.text or "").split()[1:]
         if not args:
@@ -1073,7 +1148,7 @@ async def run_admin_bot(
 
     @dp.message(Command("revoke_byok"))
     async def cmd_revoke_byok(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not await _require_owner_msg(msg):
             return
         args = (msg.text or "").split()[1:]
         if not args:
@@ -1098,28 +1173,40 @@ async def run_admin_bot(
 
     @dp.message(Command("promo_free"))
     async def cmd_promo_free(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
+        role = _role(msg.from_user)
         args = (msg.text or "").split()[1:]
         if len(args) < 2:
-            plans_list = ", ".join(k for k in PLANS if k != "trial")
+            plans_list = ", ".join(k for k in PLANS if k != "trial" and (role == "owner" or k != "byok"))
             await msg.answer(
                 "🎟 <b>Создать промокод на бесплатную подписку / пакет:</b>\n"
                 "<code>/promo_free КОД ТАРИФ [ЛИМИТ=1] [ДНЕЙ=0]</code>\n\n"
                 f"Тарифы: <code>{plans_list}</code>\n"
                 "Примеры:\n"
                 "• <code>/promo_free ITMO100 starter 50</code> (50 раз, бесплатно «Старт»)\n"
-                "• <code>/promo_free VIPPRO pro 5</code> (5 раз, бесплатно «Pro Ultra»)\n"
-                "• <code>/promo_free MYAPI byok 1</code> (1 раз, «Свой API · Навсегда»)",
+                "• <code>/promo_free VIPPRO pro 5</code> (5 раз, бесплатно «Pro Ultra»)",
                 parse_mode="HTML",
             )
             return
         code_s = args[0]
         plan_s = args[1].lower()
+        if role != "owner" and plan_s == "byok":
+            await msg.answer("⛔ Промокод на безлимитный тариф BYOK может создать только владелец.")
+            return
         max_u = int(args[2]) if len(args) > 2 and args[2].isdigit() else 1
         days_v = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
+        actor_uname = str(getattr(msg.from_user, "username", "") or "").strip().lstrip("@")
+        actor_note = f"by @{actor_uname}" if actor_uname else f"by ID {msg.from_user.id}"
         try:
-            pr = db.create_promo_code(code_s, kind="free_plan", plan_code=plan_s, max_uses=max_u, days_valid=days_v)
+            pr = db.create_promo_code(
+                code_s,
+                kind="free_plan",
+                plan_code=plan_s,
+                max_uses=max_u,
+                days_valid=days_v,
+                note=actor_note,
+            )
         except ValueError as exc:
             await msg.answer(f"❌ {exc}")
             return
@@ -1130,11 +1217,20 @@ async def run_admin_bot(
             f"• Лимит активаций: <b>{lim_s}</b>",
             parse_mode="HTML",
         )
+        if role == "mod":
+            who = _format_tg_actor(msg.from_user.id, actor_uname, str(getattr(msg.from_user, "first_name", "") or ""))
+            await notify_admin_text(
+                f"🎟 <b>Помощник создал промокод</b>\n"
+                f"• Кто: {who}\n"
+                f"• Код: <code>{pr['code']}</code> → <b>{PLANS[pr['plan_code']]['title']}</b> (лимит: {lim_s})",
+                db=db,
+            )
 
     @dp.message(Command("promo_sale"))
     async def cmd_promo_sale(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
+        role = _role(msg.from_user)
         args = (msg.text or "").split()[1:]
         if len(args) < 2 or not args[1].isdigit():
             await msg.answer(
@@ -1142,7 +1238,6 @@ async def run_admin_bot(
                 "<code>/promo_sale КОД ПРОЦЕНТ [ЛИМИТ=10] [ТАРИФ=all] [ДНЕЙ=0]</code>\n\n"
                 "Примеры:\n"
                 "• <code>/promo_sale SALE30 30 100</code> (-30% на любой тариф, 100 раз)\n"
-                "• <code>/promo_sale BYOK25 25 10 byok</code> (-25% только на «Свой API», 10 раз)\n"
                 "• <code>/promo_sale FRIENDS 20 0</code> (-20% безлимит активаций)",
                 parse_mode="HTML",
             )
@@ -1151,9 +1246,22 @@ async def run_admin_bot(
         pct = int(args[1])
         max_u = int(args[2]) if len(args) > 2 and args[2].isdigit() else 10
         plan_s = "" if (len(args) <= 3 or args[3].lower() in ("all", "*")) else args[3].lower()
+        if role != "owner" and plan_s == "byok":
+            await msg.answer("⛔ Скидку на тариф BYOK может создать только владелец.")
+            return
         days_v = int(args[4]) if len(args) > 4 and args[4].isdigit() else 0
+        actor_uname = str(getattr(msg.from_user, "username", "") or "").strip().lstrip("@")
+        actor_note = f"by @{actor_uname}" if actor_uname else f"by ID {msg.from_user.id}"
         try:
-            pr = db.create_promo_code(code_s, kind="discount", discount_pct=pct, plan_code=plan_s, max_uses=max_u, days_valid=days_v)
+            pr = db.create_promo_code(
+                code_s,
+                kind="discount",
+                discount_pct=pct,
+                plan_code=plan_s,
+                max_uses=max_u,
+                days_valid=days_v,
+                note=actor_note,
+            )
         except ValueError as exc:
             await msg.answer(f"❌ {exc}")
             return
@@ -1165,16 +1273,24 @@ async def run_admin_bot(
             f"• Лимит активаций: <b>{lim_s}</b>",
             parse_mode="HTML",
         )
+        if role == "mod":
+            who = _format_tg_actor(msg.from_user.id, actor_uname, str(getattr(msg.from_user, "first_name", "") or ""))
+            await notify_admin_text(
+                f"🎟 <b>Помощник создал скидочный промокод</b>\n"
+                f"• Кто: {who}\n"
+                f"• Код: <code>{pr['code']}</code> → <b>-{pr['discount_pct']}%</b> ({html.escape(scope_s)}, лимит: {lim_s})",
+                db=db,
+            )
 
     @dp.message(Command("promos"))
     async def cmd_promos(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
         await msg.answer(_promos_text(), parse_mode="HTML", reply_markup=_promos_kb())
 
     @dp.message(Command("promo_log"))
     async def cmd_promo_log(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
         args = (msg.text or "").split()[1:]
         code_arg = args[0].strip() if args else None
@@ -1182,14 +1298,15 @@ async def run_admin_bot(
 
     @dp.message(Command("sales", "orders"))
     async def cmd_sales(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
-        await msg.answer(_recent_sales_text(), parse_mode="HTML", reply_markup=_treasury_kb())
+        await msg.answer(_recent_sales_text(), parse_mode="HTML", reply_markup=_treasury_kb_for(msg.from_user))
 
     @dp.message(Command("promo_del"))
     async def cmd_promo_del(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
+        if not msg.from_user or not _is_staff(msg.from_user):
             return
+        role = _role(msg.from_user)
         args = (msg.text or "").split()[1:]
         if not args:
             await msg.answer("Использование: <code>/promo_del КОД</code>", parse_mode="HTML")
@@ -1199,15 +1316,25 @@ async def run_admin_bot(
             f"🗑 Промокод <code>{html.escape(args[0].upper())}</code> отключён." if ok else "Промокод не найден.",
             parse_mode="HTML",
         )
+        if ok and role == "mod":
+            actor_uname = str(getattr(msg.from_user, "username", "") or "").strip().lstrip("@")
+            who = _format_tg_actor(msg.from_user.id, actor_uname, str(getattr(msg.from_user, "first_name", "") or ""))
+            await notify_admin_text(
+                f"🗑 <b>Помощник отключил промокод</b> <code>{html.escape(args[0].upper())}</code>\n• Кто: {who}",
+                db=db,
+            )
 
     @dp.message(F.chat.type == "private")
     async def on_admin_text(msg: Message) -> None:
-        if not msg.from_user or not _is_owner(msg.from_user):
-            await msg.answer("⛔ Доступ только для владельца NO ITMO.")
+        if not msg.from_user or not _is_staff(msg.from_user):
+            await msg.answer("⛔ Доступ только для администрации NO ITMO.")
             return
         actor_uid = msg.from_user.id
         fwd_ch = _extract_forwarded_channel(msg)
         if fwd_ch is not None and actor_uid not in admin_replying_ticket:
+            if not _is_owner(msg.from_user):
+                await msg.answer("⛔ Привязка обязательного канала доступна только владельцу.")
+                return
             cid, ctitle = fwd_ch
             db.set_setting("req_channel_id", str(cid))
             db.set_setting("req_channel_title", ctitle[:120])
@@ -1242,7 +1369,7 @@ async def run_admin_bot(
                             parse_mode="HTML",
                         )
             return
-        await msg.answer(_admin_home_html(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+        await msg.answer(_home_html_for(msg.from_user), parse_mode="HTML", reply_markup=_menu_kb_for(msg.from_user))
 
     # Фоновый мониторинг баланса OpenRouter -> алерт владельцам в админ-бот (< $5 по умолчанию)
     async def balance_watchdog() -> None:
