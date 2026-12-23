@@ -62,6 +62,8 @@ def main() -> int:
     notice = ""
     while True:
         cfg = load_config()
+        # Жёсткая гарантия: после любого запуска/перезапуска невидимость на захвате экрана всегда ВКЛ.
+        cfg["ui"]["exclude_from_capture"] = True
         app.setStyleSheet(build_global_qss(cfg["ui"].get("theme", "dark")))
 
         initial_license: dict | None = None

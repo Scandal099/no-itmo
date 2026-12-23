@@ -797,10 +797,16 @@ class SettingsDialog(StealthInputMixin, QtWidgets.QDialog):
 
         self.chk_anchors = QtWidgets.QCheckBox("Показывать плавающие карточки ответов возле вопросов")
         self.chk_explain = QtWidgets.QCheckBox("Выводить краткие пояснения (в режимах Fast, Pro и Ultra)")
-        self.chk_exclude = QtWidgets.QCheckBox(f"Исключать окна {APP_BRAND} из захвата экрана (чтобы не перекрывали снимок)")
+        self.chk_exclude = QtWidgets.QCheckBox(
+            f"Режим невидимости — скрывать окна {APP_BRAND} на захвате экрана, записи и скриншотах"
+        )
+        self.chk_exclude.toggled.connect(self._sync_stealth_warning)
+        self.stealth_warn_lbl = QtWidgets.QLabel("")
+        self.stealth_warn_lbl.setWordWrap(True)
         lay.addWidget(self.chk_anchors)
         lay.addWidget(self.chk_explain)
         lay.addWidget(self.chk_exclude)
+        lay.addWidget(self.stealth_warn_lbl)
 
         # Настройки Авто-режима (F6)
         self.auto_sec_title = QtWidgets.QLabel("Авто-режим (F6)")
@@ -990,6 +996,7 @@ class SettingsDialog(StealthInputMixin, QtWidgets.QDialog):
         self.byok_lock_lbl.setStyleSheet(f"color:{p.ans_card_text}; background:transparent; border:none; font-size:12px;")
         self._render_license_card(self._lic)
         self._sync_byok_ui()
+        self._sync_stealth_warning()
         for combo in (
             self.prov_combo,
             self.scope_combo,
@@ -1181,6 +1188,7 @@ class SettingsDialog(StealthInputMixin, QtWidgets.QDialog):
         self.chk_rf_host.setChecked(bool(c.get("use_rf_host", True)))
         self._render_license_card(self._lic)
         self._sync_byok_ui()
+        self._sync_stealth_warning()
 
         pidx = self.prov_combo.findData(c.get("direct_provider", "gemini"))
         self.prov_combo.blockSignals(True)
@@ -1207,6 +1215,7 @@ class SettingsDialog(StealthInputMixin, QtWidgets.QDialog):
         self.chk_anchors.setChecked(bool(c.get("anchors_enabled", True)))
         self.chk_explain.setChecked(bool(c.get("with_explanations", True)))
         self.chk_exclude.setChecked(bool(c["ui"].get("exclude_from_capture", True)))
+        self._sync_stealth_warning()
         am_idx = self.auto_mode_combo.findData(c.get("auto_mode", "on_change"))
         self.auto_mode_combo.setCurrentIndex(max(0, am_idx))
         self.auto_cooldown_spin.setValue(float(c.get("auto_cooldown", 3.0)))
@@ -1216,6 +1225,27 @@ class SettingsDialog(StealthInputMixin, QtWidgets.QDialog):
         self.opacity_slider.setValue(int(round(float(c["ui"].get("opacity", 0.95)) * 100)))
         for act, ed in self._hk_edits.items():
             ed.setText(str(c["hotkeys"].get(act, "")))
+
+    def _sync_stealth_warning(self, _checked: bool | None = None) -> None:
+        if not hasattr(self, "stealth_warn_lbl") or not hasattr(self, "chk_exclude"):
+            return
+        p = theme.get_palette(self._theme_name)
+        if self.chk_exclude.isChecked():
+            self.stealth_warn_lbl.setText(
+                "Все окна скрыты от захвата экрана (OBS, Discord, прокторинг). После перезапуска всегда включается автоматически."
+            )
+            self.stealth_warn_lbl.setStyleSheet(
+                f"color:{p.text_muted}; background:transparent; border:none; font-size:11px; padding:0 2px;"
+            )
+        else:
+            self.stealth_warn_lbl.setText(
+                "⚠ РЕЖИМ НЕВИДИМОСТИ ВЫКЛЮЧЕН — окна видны на записи и захвате экрана! "
+                "После перезапуска приложения невидимость включится снова автоматически."
+            )
+            self.stealth_warn_lbl.setStyleSheet(
+                "background:#B91C1C; color:#FFFFFF; border:2px solid #FF4D4F; border-radius:2px; "
+                "font-size:11.5px; font-weight:700; padding:6px 10px;"
+            )
 
     def _update_mode_stack(self) -> None:
         if not BYOK_UI_ENABLED:

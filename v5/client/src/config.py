@@ -264,29 +264,39 @@ def _write_json_atomic(target: Path, normalized: dict[str, Any]) -> None:
 
 def load_config(path: Path | None = None) -> dict[str, Any]:
     if path is not None:
-        return normalize_config(_read_json_safe(path))
+        cfg = normalize_config(_read_json_safe(path))
+        # Режим невидимости на захвате экрана ВСЕГДА включается по умолчанию при каждом запуске.
+        cfg["ui"]["exclude_from_capture"] = True
+        return cfg
 
     # Постоянный конфиг на ПК (%LOCALAPPDATA%\NO_ITMO\noitmo_config.json) — единственный источник истины
     # после первого запуска: так выход из аккаунта не воскрешает старый локальный файл,
     # а вход один раз на ПК сохраняется при обновлении/переносе .exe.
     pers = _read_json_safe(PERSISTENT_CONFIG_PATH)
     if pers is not None:
-        return normalize_config(pers)
+        cfg = normalize_config(pers)
+        cfg["ui"]["exclude_from_capture"] = True
+        return cfg
 
     local = _read_json_safe(CONFIG_PATH)
     if local is not None:
         cfg = normalize_config(local)
+        cfg["ui"]["exclude_from_capture"] = True
         if cfg.get("license_key"):
             try:
                 _write_json_atomic(PERSISTENT_CONFIG_PATH, cfg)
             except OSError:
                 pass
         return cfg
-    return normalize_config(None)
+    cfg = normalize_config(None)
+    cfg["ui"]["exclude_from_capture"] = True
+    return cfg
 
 
 def save_config(cfg: dict[str, Any], path: Path | None = None) -> None:
     normalized = normalize_config(cfg)
+    # Никогда не сохраняем выключенный режим невидимости на диск: после перезапуска он всегда ВКЛ!
+    normalized["ui"]["exclude_from_capture"] = True
     if path is not None:
         _write_json_atomic(path, normalized)
         return

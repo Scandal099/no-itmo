@@ -633,6 +633,192 @@ class _AudioEqualizerBar(QtWidgets.QWidget):
                     p.fillRect(bx, py, bar_w, 2, ink)
 
 
+class _StealthOffBannerWindow(QtWidgets.QWidget):
+    """Огромная постоянно видимая красная плашка-предупреждение, пока режим невидимости выключен."""
+
+    re_enable_requested = QtCore.Signal()
+
+    def __init__(self) -> None:
+        flags = (
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        super().__init__(None, flags)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setWindowTitle(STEALTH_TITLE)
+        self._pulse_phase = 0.0
+        self._drag_offset: QtCore.QPoint | None = None
+        self._user_moved = False
+
+        self.setFixedSize(736, 76)
+
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(18, 12, 16, 12)
+        lay.setSpacing(14)
+
+        self.icon_lbl = QtWidgets.QLabel("⚠")
+        self.icon_lbl.setStyleSheet(
+            f"font-family:{theme.FONT_UI}; color:#FEF08A; font-size:28px; font-weight:900; background:transparent;"
+        )
+        self.icon_lbl.setFixedWidth(34)
+        self.icon_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.icon_lbl)
+
+        txt_col = QtWidgets.QVBoxLayout()
+        txt_col.setContentsMargins(0, 0, 0, 0)
+        txt_col.setSpacing(3)
+
+        self.title_lbl = QtWidgets.QLabel("РЕЖИМ НЕВИДИМОСТИ ВЫКЛЮЧЕН")
+        self.title_lbl.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.title_lbl.setStyleSheet(
+            f"font-family:{theme.FONT_UI}; color:#FFFFFF; font-size:17px; font-weight:800; "
+            f"letter-spacing:0.8px; background:transparent;"
+        )
+        txt_col.addWidget(self.title_lbl)
+
+        self.sub_lbl = QtWidgets.QLabel("ОКНА ВИДНЫ НА ЗАПИСИ И ЗАХВАТЕ ЭКРАНА · ПРИ ПЕРЕЗАПУСКЕ ВКЛЮЧИТСЯ СНОВА")
+        self.sub_lbl.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.sub_lbl.setStyleSheet(
+            f"font-family:{theme.FONT_UI}; color:#FFE4E6; font-size:10.5px; font-weight:600; "
+            f"letter-spacing:0.2px; background:transparent;"
+        )
+        txt_col.addWidget(self.sub_lbl)
+        lay.addLayout(txt_col, 1)
+
+        self.enable_btn = QtWidgets.QPushButton("ВКЛЮЧИТЬ")
+        self.enable_btn.setFixedSize(118, 38)
+        self.enable_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.enable_btn.setToolTip("Мгновенно вернуть режим невидимости на захвате экрана")
+        self.enable_btn.setStyleSheet(
+            f"QPushButton {{ font-family:{theme.FONT_UI}; background:#FFFFFF; color:#991B1B; "
+            f"border:2px solid #FEF2F2; border-radius:2px; font-size:12.5px; font-weight:800; letter-spacing:0.7px; }}"
+            f"QPushButton:hover {{ background:#FEF2F2; color:#7F1D1D; border-color:#FFFFFF; }}"
+            f"QPushButton:pressed {{ background:#FECACA; }}"
+        )
+        self.enable_btn.clicked.connect(self.re_enable_requested.emit)
+        lay.addWidget(self.enable_btn)
+
+        self._pulse_timer = QtCore.QTimer(self)
+        self._pulse_timer.setInterval(65)
+        self._pulse_timer.timeout.connect(self._tick_pulse)
+
+    def position_top_center(self) -> None:
+        scr = QtGui.QGuiApplication.primaryScreen()
+        if scr is None:
+            return
+        avail = scr.availableGeometry()
+        w = min(736, max(500, avail.width() - 32))
+        if self.width() != w:
+            self.setFixedWidth(w)
+        x = avail.left() + (avail.width() - self.width()) // 2
+        y = avail.top() + 14
+        self.move(x, y)
+
+    def show_warning(self) -> None:
+        if not self._user_moved:
+            self.position_top_center()
+        self.show()
+        self.raise_()
+        if sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                if hwnd:
+                    set_exstyle_flag(hwnd, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, True)
+                    apply_capture_stealth(self, False)
+                    bring_to_top(hwnd)
+            except Exception:
+                pass
+        if not self._pulse_timer.isActive():
+            self._pulse_timer.start()
+        self.update()
+
+    def hide_warning(self) -> None:
+        self._pulse_timer.stop()
+        self.hide()
+
+    def _tick_pulse(self) -> None:
+        if not self.isVisible():
+            self._pulse_timer.stop()
+            return
+        self._pulse_phase = (self._pulse_phase + 0.22) % (math.tau)
+        if sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                if hwnd:
+                    bring_to_top(hwnd)
+            except Exception:
+                pass
+        self.update()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+        w, h = self.width(), self.height()
+        pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
+
+        # Глубокий сигнальный алый фон
+        bg_r = int(148 + 34 * pulse)
+        bg = QtGui.QColor(bg_r, 16, 22, 248)
+        p.fillRect(0, 0, w, h, bg)
+
+        # Диагональные сигнальные полосы предупреждения по верхнему и нижнему краю (5px)
+        stripe_h = 5
+        stripe_c1 = QtGui.QColor(255, 214, 10, 235)
+        stripe_c2 = QtGui.QColor(30, 8, 10, 240)
+        p.fillRect(0, 0, w, stripe_h, stripe_c2)
+        p.fillRect(0, h - stripe_h, w, stripe_h, stripe_c2)
+        step = 18
+        for x in range(-h, w + step, step):
+            poly_top = QtGui.QPolygon(
+                [
+                    QtCore.QPoint(x, 0),
+                    QtCore.QPoint(x + 9, 0),
+                    QtCore.QPoint(x + 4, stripe_h),
+                    QtCore.QPoint(x - 5, stripe_h),
+                ]
+            )
+            p.setBrush(stripe_c1)
+            p.setPen(QtCore.Qt.PenStyle.NoPen)
+            p.drawPolygon(poly_top)
+            poly_bot = QtGui.QPolygon(
+                [
+                    QtCore.QPoint(x, h - stripe_h),
+                    QtCore.QPoint(x + 9, h - stripe_h),
+                    QtCore.QPoint(x + 4, h),
+                    QtCore.QPoint(x - 5, h),
+                ]
+            )
+            p.drawPolygon(poly_bot)
+
+        # Пульсирующая ярко-красная рамка
+        border_col = QtGui.QColor(255, int(72 + 120 * pulse), int(72 + 110 * pulse), 255)
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.setPen(QtGui.QPen(border_col, 2.0))
+        p.drawRect(1, 1, w - 2, h - 2)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._drag_offset is not None and (event.buttons() & QtCore.Qt.MouseButton.LeftButton):
+            self._user_moved = True
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+
 class OverlayWindow(QtWidgets.QWidget):
     """Плавающая капсула StudyLens AI с мгновенным переключением Чёрная (Void) / Белая инверсия (Invert)."""
 
@@ -668,6 +854,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._applying_collapse = False
         self._collapsed = bool(self.cfg["ui"].get("collapsed", True))
         self._click_through = bool(self.cfg["ui"].get("click_through", False))
+        self._exclude_from_capture = bool(self.cfg["ui"].get("exclude_from_capture", True))
         self._transparent_active = False
         self._expanded_w = max(MIN_EXPANDED_W, int(self.cfg["ui"].get("w", 708)))
         self._expanded_h = max(MIN_EXPANDED_H, int(self.cfg["ui"].get("h", 556)))
@@ -815,6 +1002,9 @@ class OverlayWindow(QtWidgets.QWidget):
         self._answer_decode_timer.timeout.connect(self._tick_answer_decode)
 
         self._tray: QtWidgets.QSystemTrayIcon | None = None
+        self._stealth_off_banner = _StealthOffBannerWindow()
+        self._stealth_off_banner.re_enable_requested.connect(lambda: self.set_capture_stealth(True))
+        self.destroyed.connect(self._stealth_off_banner.deleteLater)
         self._build_ui()
         app = QtWidgets.QApplication.instance()
         if app is not None:
@@ -939,6 +1129,26 @@ class OverlayWindow(QtWidgets.QWidget):
         ws.setContentsMargins(0, 1, 0, 0)
         ws.setSpacing(6)
 
+        # Крупная красная предупреждающая плашка внутри оверлея при выключенном режиме невидимости
+        self.stealth_warn_bar = QtWidgets.QFrame()
+        self.stealth_warn_bar.setObjectName("stealthWarnBar")
+        sw_lay = QtWidgets.QHBoxLayout(self.stealth_warn_bar)
+        sw_lay.setContentsMargins(10, 7, 8, 7)
+        sw_lay.setSpacing(8)
+        self.stealth_warn_lbl = QtWidgets.QLabel("⚠ РЕЖИМ НЕВИДИМОСТИ ВЫКЛЮЧЕН · ВИДНО НА ЗАХВАТЕ ЭКРАНА")
+        self.stealth_warn_lbl.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.stealth_warn_lbl.setWordWrap(True)
+        sw_lay.addWidget(self.stealth_warn_lbl, 1)
+        self.stealth_restore_btn = QtWidgets.QPushButton("Включить")
+        self.stealth_restore_btn.setFixedHeight(26)
+        self.stealth_restore_btn.setMinimumWidth(84)
+        self.stealth_restore_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.stealth_restore_btn.setToolTip("Вернуть режим невидимости на захвате экрана")
+        self.stealth_restore_btn.clicked.connect(lambda: self.set_capture_stealth(True))
+        sw_lay.addWidget(self.stealth_restore_btn)
+        self.stealth_warn_bar.hide()
+        ws.addWidget(self.stealth_warn_bar)
+
         self.telemetry = _TelemetryStrip(self._theme_name)
         self.telemetry.installEventFilter(self)
         ws.addWidget(self.telemetry)
@@ -976,6 +1186,13 @@ class OverlayWindow(QtWidgets.QWidget):
         self.click_btn.setFixedSize(28, 24)
         self.click_btn.clicked.connect(self.toggle_click_through)
         st_tools.addWidget(self.click_btn)
+
+        self.stealth_btn = QtWidgets.QPushButton("Стелс: ВКЛ")
+        self.stealth_btn.setFixedHeight(24)
+        self.stealth_btn.setMinimumWidth(82)
+        self.stealth_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.stealth_btn.clicked.connect(self.toggle_capture_stealth)
+        st_tools.addWidget(self.stealth_btn)
 
         self.history_btn = QtWidgets.QPushButton("История ▾")
         self.history_btn.setProperty("variant", "ghost")
@@ -1254,6 +1471,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._sync_listen_button()
         self._sync_auto_button()
         self._sync_click_button()
+        self._sync_stealth_ui(show_floating=False)
         self._style_history_drawer()
         if self._history_open:
             self._rebuild_history_drawer()
@@ -1662,13 +1880,18 @@ class OverlayWindow(QtWidgets.QWidget):
         )
         rect = self.rect().adjusted(1, 1, -1, -1)
         p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-        p.setPen(QtGui.QPen(QtGui.QColor(pal.border_strong), 1.0))
+        if not self._exclude_from_capture:
+            p.setPen(QtGui.QPen(QtGui.QColor("#FF3B30"), 2.0))
+        else:
+            p.setPen(QtGui.QPen(QtGui.QColor(pal.border_strong), 1.0))
         p.drawRect(rect)
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
         self._expect_visible = True
-        apply_capture_stealth(self, bool(self.cfg["ui"].get("exclude_from_capture", True)))
+        apply_capture_stealth(self, self._exclude_from_capture)
+        if not self._exclude_from_capture and not self._closing:
+            self._stealth_off_banner.show_warning()
         if sys.platform == "win32" and self._desktop_child:
             hwnd = int(self.winId())
             if hwnd:
@@ -2212,6 +2435,77 @@ class OverlayWindow(QtWidgets.QWidget):
                 f"QPushButton {{ font-family:{theme.FONT_PIXEL}; background:{p.bg_surface}; color:{p.text_muted}; "
                 f"border:1px solid {p.border}; border-radius:2px; padding:0; font-size:11px; font-weight:600; }}"
             )
+
+    def _sync_stealth_ui(self, *, show_floating: bool = True) -> None:
+        p = theme.get_palette(self._theme_name)
+        self.stealth_warn_bar.setStyleSheet(
+            "QFrame#stealthWarnBar { background:#B91C1C; border:2px solid #FF4D4F; border-radius:2px; }"
+        )
+        self.stealth_warn_lbl.setStyleSheet(
+            f"font-family:{theme.FONT_UI}; color:#FFFFFF; font-size:12px; font-weight:800; "
+            f"letter-spacing:0.3px; background:transparent;"
+        )
+        self.stealth_restore_btn.setStyleSheet(
+            f"QPushButton {{ font-family:{theme.FONT_UI}; background:#FFFFFF; color:#991B1B; "
+            f"border:1px solid #FFFFFF; border-radius:2px; padding:0 10px; font-size:11.5px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:#FEE2E2; }}"
+        )
+        if self._exclude_from_capture:
+            self.stealth_btn.setText("Стелс: ВКЛ")
+            self.stealth_btn.setToolTip(
+                "Режим невидимости ВКЛ — окна скрыты на записи и захвате экрана.\n"
+                "Нажмите, чтобы временно выключить (после перезапуска включится снова)."
+            )
+            self.stealth_btn.setStyleSheet(
+                f"QPushButton {{ font-family:{theme.FONT_UI}; background:{p.bg_surface}; color:{p.text_secondary}; "
+                f"border:1px solid {p.border}; border-radius:2px; padding:0 8px; font-size:11px; font-weight:600; }}"
+                f"QPushButton:hover {{ background:{p.bg_hover}; border-color:{p.border_strong}; color:{p.text_primary}; }}"
+            )
+            self.stealth_warn_bar.hide()
+            self._stealth_off_banner.hide_warning()
+        else:
+            self.stealth_btn.setText("⚠ ВИДНО")
+            self.stealth_btn.setToolTip(
+                "ВНИМАНИЕ: режим невидимости ВЫКЛЮЧЕН! Окна видны на захвате экрана.\n"
+                "Нажмите, чтобы немедленно включить обратно."
+            )
+            self.stealth_btn.setStyleSheet(
+                f"QPushButton {{ font-family:{theme.FONT_UI}; background:#DC2626; color:#FFFFFF; "
+                f"border:1px solid #FF6B6B; border-radius:2px; padding:0 8px; font-size:11px; font-weight:800; }}"
+                f"QPushButton:hover {{ background:#B91C1C; border-color:#FFFFFF; }}"
+            )
+            self.stealth_warn_bar.show()
+            if show_floating and not self._closing:
+                self._stealth_off_banner.show_warning()
+
+    def set_capture_stealth(self, enabled: bool) -> None:
+        """Включить или временно отключить режим невидимости на захвате экрана (сбросится в ВКЛ при перезапуске)."""
+        val = bool(enabled)
+        self._exclude_from_capture = val
+        self.cfg["ui"]["exclude_from_capture"] = val
+        self._anchors.set_exclude_from_capture(val)
+        self._snip.set_exclude_capture(val)
+        apply_capture_stealth(self, val)
+        if self._settings_dlg is not None:
+            try:
+                apply_capture_stealth(self._settings_dlg, val)
+                if hasattr(self._settings_dlg, "chk_exclude") and self._settings_dlg.chk_exclude.isChecked() != val:
+                    self._settings_dlg.chk_exclude.blockSignals(True)
+                    self._settings_dlg.chk_exclude.setChecked(val)
+                    self._settings_dlg.chk_exclude.blockSignals(False)
+                    self._settings_dlg._sync_stealth_warning()
+            except Exception:
+                pass
+        self._sync_stealth_ui(show_floating=True)
+        if not self._busy:
+            if val:
+                self._set_status("Режим невидимости включён — окна скрыты от захвата экрана", "done")
+            else:
+                self._set_status("⚠ РЕЖИМ НЕВИДИМОСТИ ВЫКЛЮЧЕН — окна видны на захвате экрана!", "error")
+        self.update()
+
+    def toggle_capture_stealth(self) -> None:
+        self.set_capture_stealth(not self._exclude_from_capture)
 
     def _sync_subject_btn(self) -> None:
         code = str(self.cfg.get("subject", "auto") or "auto")
@@ -3435,9 +3729,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._sync_subject_btn()
         self._anchors.set_enabled(bool(self.cfg.get("anchors_enabled", True)))
         exclude = bool(self.cfg["ui"].get("exclude_from_capture", True))
-        self._anchors.set_exclude_from_capture(exclude)
-        self._snip.set_exclude_capture(exclude)
-        apply_capture_stealth(self, exclude)
+        self.set_capture_stealth(exclude)
         self._auto_timer.setInterval(max(300, int(float(self.cfg.get("auto_interval", 1.2)) * 1000)))
         if self.cfg.get("hotkeys") != old_hk:
             self._restart_hotkeys()
@@ -3601,6 +3893,8 @@ class OverlayWindow(QtWidgets.QWidget):
         except queue.Full:
             pass
         self._anchors.clear()
+        self._stealth_off_banner.hide_warning()
+        self._stealth_off_banner.close()
         if self._hotkey_thread is not None:
             self._hotkey_thread.stop()
             self._hotkey_thread = None
@@ -3638,6 +3932,8 @@ class OverlayWindow(QtWidgets.QWidget):
         except queue.Full:
             pass
         self._anchors.clear()
+        self._stealth_off_banner.hide_warning()
+        self._stealth_off_banner.close()
         if self._hotkey_thread is not None:
             self._hotkey_thread.stop()
             self._hotkey_thread = None

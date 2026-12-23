@@ -1502,6 +1502,99 @@ class ClientCoreTests(unittest.TestCase):
             _api._stream_server = orig_srv
             _api.clear_byok_cache()
 
+    def test_stealth_off_warning_banner_and_reset_on_restart(self) -> None:
+        """Проверка: отключение режима невидимости показывает огромную постоянную плашку, а после перезапуска всегда ВКЛ."""
+        import json as _json
+        from src.config import load_config, save_config
+        from src.winapi import WDA_NONE
+
+        # 1. Сохранение и загрузка конфига НИКОГДА не оставляют exclude_from_capture=False после перезапуска
+        tmp_cfg = Path(self._tmp_dir.name) / "stealth_reset_test.json"
+        cfg_off = normalize_config({**DEFAULTS, "license_key": "SL-STEALTH-1", "ui": {**DEFAULTS["ui"], "exclude_from_capture": False}})
+        save_config(cfg_off, path=tmp_cfg)
+        raw_saved = _json.loads(tmp_cfg.read_text(encoding="utf-8"))
+        self.assertTrue(raw_saved["ui"]["exclude_from_capture"], "save_config must never persist stealth OFF")
+
+        # Даже если файл на диске вручную содержит exclude_from_capture: false, load_config при запуске сбрасывает в True
+        tmp_cfg_manual = Path(self._tmp_dir.name) / "stealth_manual_off.json"
+        raw_saved["ui"]["exclude_from_capture"] = False
+        tmp_cfg_manual.write_text(_json.dumps(raw_saved), encoding="utf-8")
+        reloaded = load_config(path=tmp_cfg_manual)
+        self.assertTrue(reloaded["ui"]["exclude_from_capture"], "load_config must always boot with stealth ON")
+
+        # 2. Живое переключение в OverlayWindow: огромная плашка наверху экрана + внутренняя плашка + сброс по кнопке «ВКЛЮЧИТЬ»
+        cfg = normalize_config({**DEFAULTS, "license_key": "SL-STEALTH-1", "ui": {**DEFAULTS["ui"], "collapsed": False, "theme": "dark"}})
+        win = OverlayWindow(cfg)
+        try:
+            win.show()
+            win.finish_entrance_animation()
+            self._app.processEvents()
+
+            # По умолчанию невидимость ВКЛ -> предупреждений нет
+            self.assertTrue(win._exclude_from_capture)
+            self.assertFalse(win.stealth_warn_bar.isVisible())
+            self.assertFalse(win._stealth_off_banner.isVisible())
+            self.assertEqual(win.stealth_btn.text(), "Стелс: ВКЛ")
+
+            # Выключаем режим невидимости
+            win.stealth_btn.click()
+            self._app.processEvents()
+            self.assertFalse(win._exclude_from_capture)
+            self.assertTrue(win.stealth_warn_bar.isVisible())
+            self.assertTrue(win._stealth_off_banner.isVisible())
+            self.assertGreaterEqual(win._stealth_off_banner.width(), 480)
+            self.assertGreaterEqual(win._stealth_off_banner.height(), 68)
+            self.assertIn("РЕЖИМ НЕВИДИМОСТИ ВЫКЛЮЧЕН", win._stealth_off_banner.title_lbl.text())
+            self.assertEqual(win.stealth_btn.text(), "⚠ ВИДНО")
+            if sys.platform == "win32":
+                self.assertEqual(get_window_capture_affinity(int(win.winId())), WDA_NONE)
+
+            # Сохраняем реальные скриншоты для визуального QA (огромная плашка + окно оверлея с предупреждением)
+            shot_banner = SHOTS_DIR / "stealth_off_01_floating_banner.png"
+            shot_overlay = SHOTS_DIR / "stealth_off_02_overlay_dark.png"
+            win._stealth_off_banner.grab().save(str(shot_banner))
+            win.grab().save(str(shot_overlay))
+            self.assertTrue(shot_banner.exists() and shot_banner.stat().st_size > 1000)
+            self.assertTrue(shot_overlay.exists() and shot_overlay.stat().st_size > 1000)
+
+            # Даже если главное окно свернуть в капсулу или скрыть по F9, огромная плашка всё равно висит на экране!
+            win.hide_to_tray()
+            self._app.processEvents()
+            self.assertFalse(win.isVisible())
+            self.assertTrue(win._stealth_off_banner.isVisible())
+
+            # Клик по «ВКЛЮЧИТЬ» на огромной плашке мгновенно возвращает невидимость и убирает плашки
+            win._stealth_off_banner.enable_btn.click()
+            self._app.processEvents()
+            self.assertTrue(win._exclude_from_capture)
+            self.assertFalse(win._stealth_off_banner.isVisible())
+            self.assertFalse(win.stealth_warn_bar.isVisible())
+            self.assertEqual(win.stealth_btn.text(), "Стелс: ВКЛ")
+            if sys.platform == "win32":
+                win.toggle_visible()
+                self._app.processEvents()
+                aff = get_window_capture_affinity(int(win.winId()))
+                self.assertIn(aff, (WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR))
+
+            # 3. SettingsDialog: снятие галочки показывает красное предупреждение прямо в окне настроек
+            dlg = SettingsDialog(cfg)
+            dlg.show()
+            dlg.finish_entrance_animation()
+            dlg.tabs.setCurrentIndex(1)
+            dlg.chk_exclude.setChecked(False)
+            self._app.processEvents()
+            self.assertIn("РЕЖИМ НЕВИДИМОСТИ ВЫКЛЮЧЕН", dlg.stealth_warn_lbl.text())
+            shot_settings = SHOTS_DIR / "stealth_off_03_settings.png"
+            dlg.grab().save(str(shot_settings))
+            self.assertTrue(shot_settings.exists() and shot_settings.stat().st_size > 1000)
+            dlg.close()
+        finally:
+            win._stealth_off_banner.hide_warning()
+            win._stealth_off_banner.close()
+            win.hide()
+            win.deleteLater()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
