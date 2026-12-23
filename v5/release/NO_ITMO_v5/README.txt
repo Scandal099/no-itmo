@@ -30,4 +30,4 @@ NO ITMO v4 — RuntimeBroker
   • Pro   — Gemini Helium (HIGH), глубокое мышление + ГОСТ-сверка
   • Ultra — Gemini 4 Carbon, старший флагман
 
-maked by miniscandal
+maked by scandal099

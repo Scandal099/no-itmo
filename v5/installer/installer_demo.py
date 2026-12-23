@@ -1313,7 +1313,7 @@ class InstallerDemoWindow(QtWidgets.QWidget):
         sig_row = QtWidgets.QHBoxLayout()
         sig_row.setContentsMargins(2, 0, 0, 0)
         sig_row.setSpacing(4)
-        self.credit_lbl = QtWidgets.QLabel("maked by miniscandal")
+        self.credit_lbl = QtWidgets.QLabel("maked by scandal099")
         self.credit_lbl.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.grip = QtWidgets.QLabel("◢")
         self.grip.setFixedSize(22, 16)

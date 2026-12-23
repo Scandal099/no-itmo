@@ -1324,7 +1324,7 @@ class OverlayWindow(QtWidgets.QWidget):
         sig_row = QtWidgets.QHBoxLayout()
         sig_row.setContentsMargins(2, 0, 0, 0)
         sig_row.setSpacing(4)
-        self.credit_lbl = QtWidgets.QLabel("maked by miniscandal")
+        self.credit_lbl = QtWidgets.QLabel("maked by scandal099")
         self.credit_lbl.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.credit_lbl.installEventFilter(self)
         sig_row.addWidget(self.credit_lbl)
@@ -1629,7 +1629,7 @@ class OverlayWindow(QtWidgets.QWidget):
         if not is_pill:
             self._scrambler.start(
                 "credit",
-                "maked by miniscandal",
+                "maked by scandal099",
                 self.credit_lbl.setText,
                 glyph_pool=PIXEL_GLYPHS,
                 duration=1.50,

@@ -458,7 +458,7 @@ async def run_bot(
             "• Работает в РФ напрямую, без VPN · сверка по ГОСТам и ЕСКД\n"
             f"• Подписки <b>100 / 220 / 500</b> решений и пакеты по штукам{byok_part}\n"
             "• Откройте <b>NO ITMO App</b> ниже — личный кабинет, вход по @username и мгновенная оплата\n\n"
-            "<i>maked by miniscandal · plategatest</i>"
+            "<i>maked by scandal099 · plategatest</i>"
         )
 
     def _license_card(lic: dict) -> str:

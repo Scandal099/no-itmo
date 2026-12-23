@@ -226,7 +226,7 @@ class LoginDialog(QtWidgets.QDialog):
         # Низ: ссылка на бота + подпись
         foot = QtWidgets.QHBoxLayout()
         foot.setSpacing(8)
-        self.credit_lbl = QtWidgets.QLabel("maked by miniscandal")
+        self.credit_lbl = QtWidgets.QLabel("maked by scandal099")
         self.bot_btn = QtWidgets.QPushButton("Получить доступ в @no_itmo_bot →")
         self.bot_btn.setProperty("variant", "ghost")
         self.bot_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)

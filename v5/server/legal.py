@@ -360,7 +360,7 @@ def _page_shell(title: str, active: str, body_html: str, cfg: dict[str, str]) ->
       </div>
     </main>
     <footer>
-      <span>NO ITMO · maked by miniscandal · plategatest</span>
+      <span>NO ITMO · maked by scandal099 · plategatest</span>
       <span><a href="/terms">Пользовательское соглашение</a> · <a href="/privacy">Политика конфиденциальности</a></span>
     </footer>
   </div>
