@@ -365,7 +365,7 @@
       ok: true,
       user: { id: 6590068857, username: "miniscandal", first_name: "MiniScandal" },
       has_used_trial: !emptyPreview,
-      api_url: "https://no-itmo-scandal099.waw0.amvera.tech",
+      api_url: "https://no-itmo-scandal099.waw0.amvera.dev",
       bot_username: "no_itmo_bot",
       download_url_win: "https://github.com/Scandal099/no-itmo/releases/download/v5.0.0/NO_ITMO_v5_Setup.exe",
       download_url_mac: "https://github.com/Scandal099/no-itmo/releases/download/v4.0.4/NO_ITMO-macOS-arm64.dmg",
@@ -393,10 +393,10 @@
         welcome_pct: 0,
       },
       byok_hosts: {
-        gemini: "https://no-itmo-scandal099.waw0.amvera.tech/byok/gemini",
-        openrouter: "https://no-itmo-scandal099.waw0.amvera.tech/byok/openrouter/v1",
-        openai: "https://no-itmo-scandal099.waw0.amvera.tech/byok/openai/v1",
-        ping: "https://no-itmo-scandal099.waw0.amvera.tech/v1/byok/ping",
+        gemini: "https://no-itmo-scandal099.waw0.amvera.dev/byok/gemini",
+        openrouter: "https://no-itmo-scandal099.waw0.amvera.dev/byok/openrouter/v1",
+        openai: "https://no-itmo-scandal099.waw0.amvera.dev/byok/openai/v1",
+        ping: "https://no-itmo-scandal099.waw0.amvera.dev/v1/byok/ping",
       },
       devices: emptyPreview
         ? []

@@ -25,7 +25,7 @@
 
 1. Зарегистрируйся на `platega.io` (подключают боты без ИП/СЗ).
 2. В настройках мерчанта укажи Webhook URL:
-   `https://no-itmo-scandal099.waw0.amvera.tech/v1/webhooks/platega`
+   `https://no-itmo-scandal099.waw0.amvera.dev/v1/webhooks/platega`
 3. Добавь переменные окружения на Amvera:
    ```env
    PLATEGA_MERCHANT_ID=ваш-uuid-мерчанта
@@ -41,7 +41,7 @@
 
 1. Создай кассу на `crystalpay.io` (через ТГ-бота/кабинет, без ИП).
 2. В настройках кассы укажи Callback URL:
-   `https://no-itmo-scandal099.waw0.amvera.tech/v1/webhooks/crystalpay`
+   `https://no-itmo-scandal099.waw0.amvera.dev/v1/webhooks/crystalpay`
 3. Добавь в переменные окружения на Amvera:
    ```env
    CRYSTALPAY_LOGIN=логин_кассы

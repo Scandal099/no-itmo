@@ -289,6 +289,26 @@ def _extract_error(resp: requests.Response) -> str:
 # ------------------------------------------------------------------ Server mode
 
 
+def _amvera_fallback_url(url: str) -> str | None:
+    """Зеркальный домен Amvera (.amvera.dev <-> .amvera.tech) на случай блокировки/сбоя DNS."""
+    if ".amvera.dev" in url:
+        return url.replace(".amvera.dev", ".amvera.tech", 1)
+    if ".amvera.tech" in url:
+        return url.replace(".amvera.tech", ".amvera.dev", 1)
+    return None
+
+
+def _request_with_fallback(method: str, url: str, **kwargs: Any) -> requests.Response:
+    """Выполнить HTTP-запрос с однократным DNS/сетевым фолбэком между .amvera.dev и .amvera.tech."""
+    try:
+        return _SESSION.request(method, url, **kwargs)
+    except requests.ConnectionError:
+        alt = _amvera_fallback_url(url)
+        if not alt:
+            raise
+        return _SESSION.request(method, alt, **kwargs)
+
+
 def activate_license(server_url: str, license_key: str) -> dict[str, Any]:
     """Активировать ключ на сервере и получить инфо о тарифе/остатке запросов."""
     url = server_url.rstrip("/") + "/v1/auth/activate"
@@ -298,7 +318,7 @@ def activate_license(server_url: str, license_key: str) -> dict[str, Any]:
         "device_name": get_device_name(),
     }
     try:
-        resp = _SESSION.post(url, json=payload, timeout=(10, 20))
+        resp = _request_with_fallback("POST", url, json=payload, timeout=(10, 20))
     except requests.RequestException as exc:
         raise APIError(f"Не удалось подключиться к серверу: {exc}") from exc
     try:
@@ -319,7 +339,7 @@ def start_tg_login(server_url: str, username: str) -> dict[str, Any]:
         "device_name": get_device_name(),
     }
     try:
-        resp = _SESSION.post(url, json=payload, timeout=(10, 15))
+        resp = _request_with_fallback("POST", url, json=payload, timeout=(10, 15))
     except requests.RequestException as exc:
         raise APIError(f"Не удалось подключиться к серверу: {exc}") from exc
     try:
@@ -334,7 +354,8 @@ def poll_tg_login(server_url: str, request_id: str) -> dict[str, Any]:
     """Проверить статус подтверждения входа через Telegram."""
     url = server_url.rstrip("/") + "/v1/auth/tg/poll"
     try:
-        resp = _SESSION.get(
+        resp = _request_with_fallback(
+            "GET",
             url,
             params={"request_id": request_id, "hwid": get_hwid()},
             timeout=(8, 12),
@@ -356,7 +377,7 @@ def fetch_profile(server_url: str, license_key: str, *, timeout: tuple[int, int]
         "X-Device-HWID": get_hwid(),
     }
     try:
-        resp = _SESSION.get(url, headers=headers, timeout=timeout)
+        resp = _request_with_fallback("GET", url, headers=headers, timeout=timeout)
     except requests.RequestException as exc:
         raise APIError(f"Нет связи с сервером: {exc}") from exc
     try:
@@ -408,7 +429,7 @@ def _stream_server(
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     timeout = (12, 150) if (audio_wav or subject == "drawing" or mode in ("pro", "ultra")) else REQUEST_TIMEOUT
     try:
-        resp = _SESSION.post(url, headers=headers, data=body, stream=True, timeout=timeout)
+        resp = _request_with_fallback("POST", url, headers=headers, data=body, stream=True, timeout=timeout)
     except requests.Timeout as exc:
         raise APIError("Сервер не ответил вовремя. Повторите попытку.") from exc
     except requests.RequestException as exc:

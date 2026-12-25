@@ -102,6 +102,7 @@ DEFAULT_HOTKEYS: dict[str, str] = {
     "collapse": "F7",
     "click_through": "F4",
     "toggle": "F9",
+    "teleport": "Alt+C",
     "clear": "F10",
     "quit": "Ctrl+Shift+Q",
 }
@@ -110,7 +111,7 @@ DEFAULTS: dict[str, Any] = {
     # "server" — коммерческий режим (клиент шлёт на ваш VPS/HF Space по лицензионному ключу);
     # "direct" — прямой режим (свой API-ключ для локальных тестов).
     "connection_mode": "server",
-    "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+    "server_url": "https://no-itmo-scandal099.waw0.amvera.dev",
     "license_key": "",
     "tg_username": "",
     "telegram_bot_url": "https://t.me/no_itmo_bot",
@@ -183,7 +184,10 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         cfg["capture_scope"] = "active_window"
 
     raw_srv = str(cfg.get("server_url", "") or "").strip().rstrip("/")
-    if not raw_srv or any(bad in raw_srv.lower() for bad in ("api.noitmo.app", "api.studylens.app")):
+    if not raw_srv or any(
+        bad in raw_srv.lower()
+        for bad in ("api.noitmo.app", "api.studylens.app", "no-itmo-scandal099.waw0.amvera.tech")
+    ):
         raw_srv = DEFAULTS["server_url"]
     cfg["server_url"] = raw_srv
     cfg["license_key"] = str(cfg.get("license_key", "") or "").strip().upper()

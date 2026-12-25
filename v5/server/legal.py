@@ -15,7 +15,7 @@ def get_support_config() -> dict[str, str]:
     bot_user = os.getenv("TELEGRAM_BOT_USERNAME", "no_itmo_bot").strip().lstrip("@") or "no_itmo_bot"
     sup_user = os.getenv("SUPPORT_TG_USERNAME", "miniscandal").strip().lstrip("@") or "miniscandal"
     sup_email = os.getenv("SUPPORT_EMAIL", "").strip()
-    pub_url = os.getenv("PUBLIC_API_URL", "https://no-itmo-scandal099.waw0.amvera.tech").strip().rstrip("/")
+    pub_url = os.getenv("PUBLIC_API_URL", "https://no-itmo-scandal099.waw0.amvera.dev").strip().rstrip("/")
     return {
         "brand": "NO ITMO",
         "date": EFFECTIVE_DATE,

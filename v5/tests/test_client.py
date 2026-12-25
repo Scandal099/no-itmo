@@ -97,10 +97,21 @@ class ClientCoreTests(unittest.TestCase):
         c_dark = normalize_config({"ui": {"theme": "dark"}})
         c_light = normalize_config({"ui": {"theme": "light"}})
         c_bad = normalize_config({"ui": {"theme": "neon"}, "server_url": "https://api.noitmo.app"})
+        c_old_tech = normalize_config({"server_url": "https://no-itmo-scandal099.waw0.amvera.tech"})
         self.assertEqual(c_dark["ui"]["theme"], "dark")
         self.assertEqual(c_light["ui"]["theme"], "light")
         self.assertEqual(c_bad["ui"]["theme"], "dark")
-        self.assertEqual(c_bad["server_url"], "https://no-itmo-scandal099.waw0.amvera.tech")
+        self.assertEqual(c_bad["server_url"], "https://no-itmo-scandal099.waw0.amvera.dev")
+        self.assertEqual(c_old_tech["server_url"], "https://no-itmo-scandal099.waw0.amvera.dev")
+        from src.api_client import _amvera_fallback_url
+        self.assertEqual(
+            _amvera_fallback_url("https://no-itmo-scandal099.waw0.amvera.dev/v1/me"),
+            "https://no-itmo-scandal099.waw0.amvera.tech/v1/me",
+        )
+        self.assertEqual(
+            _amvera_fallback_url("https://no-itmo-scandal099.waw0.amvera.tech/v1/me"),
+            "https://no-itmo-scandal099.waw0.amvera.dev/v1/me",
+        )
 
     def test_system_prompt_has_gost_verification(self) -> None:
         for subject in ("auto", "drawing", "humanities"):
@@ -334,7 +345,7 @@ class ClientCoreTests(unittest.TestCase):
             {
                 **DEFAULTS,
                 "connection_mode": "server",
-                "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+                "server_url": "https://no-itmo-scandal099.waw0.amvera.dev",
                 "license_key": "NOITMO-TEST-0001",
                 "solve_mode": "balanced",
                 "ui": {**DEFAULTS["ui"], "collapsed": False, "theme": "dark"},
@@ -901,7 +912,7 @@ class ClientCoreTests(unittest.TestCase):
             {
                 **DEFAULTS,
                 "connection_mode": "server",
-                "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+                "server_url": "https://no-itmo-scandal099.waw0.amvera.dev",
                 "license_key": "NOITMO-TEST-0001",
                 "subject": "drawing",
                 "audio_source": "system",
@@ -1064,7 +1075,7 @@ class ClientCoreTests(unittest.TestCase):
             {
                 **DEFAULTS,
                 "connection_mode": "server",
-                "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+                "server_url": "https://no-itmo-scandal099.waw0.amvera.dev",
                 "license_key": "NOITMO-TEST-0001",
                 "ui": {**DEFAULTS["ui"], "collapsed": False, "theme": "light"},
             }
@@ -1130,7 +1141,7 @@ class ClientCoreTests(unittest.TestCase):
             {
                 **DEFAULTS,
                 "connection_mode": "server",
-                "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+                "server_url": "https://no-itmo-scandal099.waw0.amvera.dev",
                 "license_key": "SL-BYOK-0001-INF",
                 "ui": {**DEFAULTS["ui"], "collapsed": False, "theme": "dark"},
             }
@@ -1475,7 +1486,7 @@ class ClientCoreTests(unittest.TestCase):
                 {
                     **DEFAULTS,
                     "connection_mode": "direct",
-                    "server_url": "https://no-itmo-scandal099.waw0.amvera.tech",
+                    "server_url": "https://no-itmo-scandal099.waw0.amvera.dev",
                     "license_key": "SL-KCF4-2YFA-5YM3",
                     "direct_api_key": "AIzaFakeKey",
                     "byok_verified": True,
@@ -1591,6 +1602,96 @@ class ClientCoreTests(unittest.TestCase):
         finally:
             win._stealth_off_banner.hide_warning()
             win._stealth_off_banner.close()
+            win.hide()
+            win.deleteLater()
+            self._app.processEvents()
+
+    def test_teleport_to_cursor_hotkey_and_geometry(self) -> None:
+        """Проверка: хоткей «Окно к курсору» телепортирует верхнюю полосу перетаскивания на курсор и настраивается в Settings."""
+        from src.config import DEFAULT_HOTKEYS
+        from src.hotkeys import build_bindings
+
+        # 1. Дефолтный хоткей валиден, без конфликтов, и дописывается в старые конфиги
+        self.assertEqual(DEFAULT_HOTKEYS["teleport"], "Alt+C")
+        binds, errs = build_bindings(DEFAULT_HOTKEYS)
+        self.assertEqual(errs, [])
+        self.assertTrue(any(b.action == "teleport" for b in binds))
+
+        legacy = normalize_config({"hotkeys": {"solve": "F8"}})
+        self.assertEqual(legacy["hotkeys"]["teleport"], "Alt+C")
+
+        # 2. SettingsDialog показывает пункт «Окно к курсору» и сохраняет новый бинд
+        cfg = normalize_config({**DEFAULTS, "license_key": "SL-TELEPORT-1", "ui": {**DEFAULTS["ui"], "collapsed": False}})
+        dlg = SettingsDialog(cfg)
+        try:
+            self.assertIn("teleport", dlg._hk_edits)
+            self.assertEqual(dlg._hk_edits["teleport"].text(), "Alt+C")
+            dlg._hk_edits["teleport"].setText("Mouse5")
+            dlg._reset_default_hotkeys()
+            self.assertEqual(dlg._hk_edits["teleport"].text(), "Alt+C")
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        # 3. OverlayWindow.teleport_to_cursor: развёрнутый режим, капсула, края экрана и показ скрытого окна
+        win = OverlayWindow(cfg)
+        try:
+            win.show()
+            win.finish_entrance_animation()
+            self._app.processEvents()
+
+            screen = win.screen() or QtGui.QGuiApplication.primaryScreen()
+            avail = screen.availableGeometry()
+            cx = avail.left() + avail.width() // 2
+            cy = avail.top() + min(260, max(80, avail.height() // 3))
+
+            drag_x, drag_y = win._drag_handle_offset()
+            # Точка перетаскивания НЕ попадает в зону ресайза и НЕ нажимает кнопки
+            self.assertEqual(win._resize_edges_at(QtCore.QPointF(drag_x, drag_y)), QtCore.Qt.Edge(0))
+            hit = win.childAt(drag_x, drag_y)
+            self.assertNotIsInstance(hit, QtWidgets.QAbstractButton)
+
+            win.teleport_to_cursor(QtCore.QPoint(cx, cy))
+            self._app.processEvents()
+            expected_x = max(avail.left(), min(cx - drag_x, max(avail.left(), avail.left() + avail.width() - win.width())))
+            expected_y = max(avail.top(), min(cy - drag_y, max(avail.top(), avail.top() + avail.height() - win.height())))
+            self.assertEqual(win.x(), expected_x)
+            self.assertEqual(win.y(), expected_y)
+            self.assertEqual(win.cfg["ui"]["x"], expected_x)
+            self.assertEqual(win.cfg["ui"]["y"], expected_y)
+
+            # Края экрана: окно не улетает за границы монитора
+            win.teleport_to_cursor(QtCore.QPoint(avail.left() - 200, avail.top() - 200))
+            self._app.processEvents()
+            self.assertEqual(win.x(), avail.left())
+            self.assertEqual(win.y(), avail.top())
+
+            win.teleport_to_cursor(QtCore.QPoint(avail.right() + 500, avail.bottom() + 500))
+            self._app.processEvents()
+            self.assertLessEqual(win.x() + win.width(), avail.left() + avail.width())
+            self.assertLessEqual(win.y() + win.height(), avail.top() + avail.height())
+
+            # В свёрнутой капсуле сохраняет свёрнутость и телепортируется на курсор
+            win.toggle_collapse()
+            win.finish_entrance_animation()
+            self._app.processEvents()
+            self.assertTrue(win._collapsed)
+            cy_pill = avail.top() + avail.height() // 2
+            win.teleport_to_cursor(QtCore.QPoint(cx, cy_pill))
+            self._app.processEvents()
+            self.assertTrue(win._collapsed)
+            dx2, dy2 = win._drag_handle_offset()
+            self.assertEqual(win.x(), max(avail.left(), min(cx - dx2, max(avail.left(), avail.left() + avail.width() - win.width()))))
+            self.assertEqual(win.y(), max(avail.top(), min(cy_pill - dy2, max(avail.top(), avail.top() + avail.height() - win.height()))))
+
+            # Если окно было скрыто по F9, телепорт показывает его прямо на курсоре
+            win.hide_to_tray()
+            self._app.processEvents()
+            self.assertFalse(win.isVisible())
+            win.teleport_to_cursor(QtCore.QPoint(cx, cy))
+            self._app.processEvents()
+            self.assertTrue(win.isVisible())
+        finally:
             win.hide()
             win.deleteLater()
             self._app.processEvents()
