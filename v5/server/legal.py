@@ -360,7 +360,7 @@ def _page_shell(title: str, active: str, body_html: str, cfg: dict[str, str]) ->
       </div>
     </main>
     <footer>
-      <span>NO ITMO · maked by scandal099 · plategatest</span>
+      <span>NO ITMO · maked by scandal099</span>
       <span><a href="/terms">Пользовательское соглашение</a> · <a href="/privacy">Политика конфиденциальности</a></span>
     </footer>
   </div>
@@ -575,7 +575,7 @@ def render_tariffs_html(cfg: dict[str, str] | None = None) -> str:
         <strong>NO ITMO</strong> — настольное приложение и Telegram-сервис с AI-разбором учебных задач,
         кода, формул и проверкой по ГОСТам. Выберите тариф ниже для оформления через <strong>СБП</strong> — после оплаты доступ
         (электронный ключ и баланс запросов) активируется автоматически в боте
-        <a href="{html.escape(c['bot_url'])}" target="_blank" rel="noopener">@{html.escape(c['bot_username'])}</a>. (plategatest)
+        <a href="{html.escape(c['bot_url'])}" target="_blank" rel="noopener">@{html.escape(c['bot_username'])}</a>.
       </p>
 
       <h2>Подписки на 30 дней</h2>
