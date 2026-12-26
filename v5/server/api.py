@@ -636,6 +636,55 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             log.debug("Не удалось отправить реф-уведомление %s: %s", ref_uid, exc)
 
+    async def _notify_buyer_payment_http(completed: dict[str, Any] | None, *, provider: str = "") -> None:
+        if not completed:
+            return
+        buyer_uid = int(completed.get("tg_user_id") or 0)
+        lic = completed.get("license")
+        bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        if buyer_uid <= 0 or not isinstance(lic, dict) or not bot_token:
+            return
+        plan_code = str(completed.get("plan") or lic.get("plan") or "")
+        plan_title = html.escape(str(PLANS.get(plan_code, {}).get("title") or plan_code or "тариф"))
+        key = html.escape(str(lic.get("license_key") or ""))
+        u_left = int(lic.get("ultra_credits_left") or 0)
+        ultra_line = f"\n💎 Ultra: <b>{u_left}</b>" if u_left > 0 else ""
+        prov_lbl = {"platega": "СБП (Platega)", "cryptobot": "CryptoBot", "crystalpay": "CrystalPay"}.get(provider, provider or "онлайн")
+        tg_base = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+        msg_html = (
+            f"✅ <b>Оплата получена ({html.escape(prov_lbl)})!</b>\n\n"
+            f"🔑 <b>Ваш ключ:</b> <code>{key}</code>\n"
+            f"📦 Тариф: <b>{plan_title}</b>\n"
+            f"⚡ Fast: <b>{int(lic.get('credits_left') or 0)}</b>\n"
+            f"🧠 Pro: <b>{int(lic.get('pro_credits_left') or 0)}</b>{ultra_line}\n\n"
+            "Доступ уже активен — можно сразу решать в приложении NO ITMO!"
+        )
+        try:
+            await router_inst.start()
+            assert router_inst._session is not None
+            async with router_inst._session.post(
+                f"{tg_base}/bot{bot_token}/sendMessage",
+                json={
+                    "chat_id": buyer_uid,
+                    "text": msg_html,
+                    "parse_mode": "HTML",
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [{"text": "👤 Личный кабинет", "callback_data": "cabinet_menu"}],
+                            [{"text": "📥 Скачать приложение", "callback_data": "download_app"}],
+                        ]
+                    },
+                },
+                timeout=aiohttp.ClientTimeout(total=6),
+            ) as resp:
+                data = await resp.json(content_type=None)
+                if isinstance(data, dict) and data.get("ok"):
+                    mid = int(((data.get("result") or {}).get("message_id")) or 0)
+                    if mid > 0:
+                        db_inst.add_bot_message(buyer_uid, mid)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Не удалось отправить уведомление об оплате покупателю %s: %s", buyer_uid, exc)
+
     @app.get("/v1/webapp/bootstrap")
     async def webapp_bootstrap(
         request: Request,
@@ -1748,6 +1797,7 @@ def create_app(
                 if completed is not None:
                     tr = await treasury_inst.on_payment_completed(completed, provider="cryptobot")
                     await _notify_referral_reward_http(completed)
+                    await _notify_buyer_payment_http(completed, provider="cryptobot")
                     log.info(
                         "Оплата CryptoBot %s подтверждена: tg=%s plan=%s key=%s split=%s",
                         invoice_id,
@@ -1777,10 +1827,15 @@ def create_app(
             raise HTTPException(status_code=503, detail="PLATEGA_MERCHANT_ID / PLATEGA_SECRET_KEY не заданы.")
         if not gw_inst.platega.verify_webhook_headers(x_merchant_id, x_secret):
             raise HTTPException(status_code=403, detail="Неверные заголовки X-MerchantId / X-Secret.")
+        raw_body = await _read_body_limited(request, 2 * 1024 * 1024)
+        if not raw_body.strip():
+            return {"ok": True, "processed": False}
         try:
-            data = await request.json()
+            data = json.loads(raw_body.decode("utf-8"))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Некорректный JSON.") from exc
+        if not isinstance(data, dict):
+            return {"ok": True, "processed": False}
 
         status = str(data.get("status") or "").upper()
         invoice_id = str(data.get("id") or data.get("transactionId") or "")
@@ -1789,6 +1844,7 @@ def create_app(
             if completed is not None:
                 tr = await treasury_inst.on_payment_completed(completed, provider="platega")
                 await _notify_referral_reward_http(completed)
+                await _notify_buyer_payment_http(completed, provider="platega")
                 log.info(
                     "Оплата Platega %s подтверждена: tg=%s plan=%s key=%s split=%s",
                     invoice_id,
