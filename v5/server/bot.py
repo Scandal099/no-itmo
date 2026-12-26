@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote
@@ -2036,6 +2037,22 @@ async def run_bot(
                 log.info("Установлена кнопка Mini App: %s", webapp_url)
             except Exception as exc:
                 log.warning("Не удалось установить MenuButtonWebApp: %s", exc)
+        # Автоочистка временной метки plategatest из описания/about бота в Telegram (если осталась после модерации)
+        try:
+            for lang in ("", "ru"):
+                kw_lang = {"language_code": lang} if lang else {}
+                cur_desc = str(getattr(await bot.get_my_description(**kw_lang), "description", "") or "")
+                if "plategatest" in cur_desc.lower():
+                    cleaned_desc = re.sub(r"[\s·|—–-]*\(?\bplategatest\b\)?", "", cur_desc, flags=re.IGNORECASE).strip()
+                    await bot.set_my_description(description=cleaned_desc, **kw_lang)
+                    log.info("Очищена метка plategatest из description бота (lang=%r).", lang)
+                cur_short = str(getattr(await bot.get_my_short_description(**kw_lang), "short_description", "") or "")
+                if "plategatest" in cur_short.lower():
+                    cleaned_short = re.sub(r"[\s·|—–-]*\(?\bplategatest\b\)?", "", cur_short, flags=re.IGNORECASE).strip()
+                    await bot.set_my_short_description(short_description=cleaned_short, **kw_lang)
+                    log.info("Очищена метка plategatest из short_description бота (lang=%r).", lang)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Не удалось проверить/очистить описание бота: %s", exc)
         # Автопроверка при старте: если бот был удалён из привязанного канала (например, старого),
         # очищаем зависший req_channel_id и уведомляем владельца; если канал живой — подтягиваем актуальную ссылку.
         try:
