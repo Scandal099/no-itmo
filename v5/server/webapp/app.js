@@ -176,13 +176,23 @@
     const dt = bgLastTs ? Math.min(80, now - bgLastTs) : 0;
     bgLastTs = now;
     const animate = !REDUCED_MOTION() && !PREVIEW_MODE;
+    const isWinterSale = !!(state.data && state.data.seasonal_sale && state.data.seasonal_sale.active);
     for (let i = 0; i < bgParticles.length; i++) {
       const pt = bgParticles[i];
       if (animate && dt > 0) {
-        pt.y -= pt.vy * dt * 0.25;
-        if (pt.y < -4) {
-          pt.y = ch + 4;
-          pt.x = Math.random() * cw;
+        if (isWinterSale) {
+          pt.y += pt.vy * dt * 0.28;
+          pt.x += Math.sin(now * 0.001 + pt.phase) * 0.04;
+          if (pt.y > ch + 4) {
+            pt.y = -4;
+            pt.x = Math.random() * cw;
+          }
+        } else {
+          pt.y -= pt.vy * dt * 0.25;
+          if (pt.y < -4) {
+            pt.y = ch + 4;
+            pt.x = Math.random() * cw;
+          }
         }
       }
       const pulse = 0.5 + 0.5 * Math.sin(now * 0.0014 + pt.phase);
@@ -380,6 +390,18 @@
       ],
       cryptobot_enabled: true,
       stars_enabled: true,
+      byok_plan_enabled: false,
+      sbp_live: true,
+      platega_enabled: true,
+      seasonal_sale: {
+        active: true,
+        pct: 50,
+        code: "NY2027",
+        title: "НОВОГОДНИЕ СКИДКИ",
+        until_label: "до 7 января",
+        starts_at: Math.floor(Date.UTC(2026, 11, 27, 21, 0, 0) / 1000),
+        ends_at: Math.floor(Date.UTC(2027, 0, 7, 20, 59, 59) / 1000),
+      },
       referral: {
         link: "https://t.me/no_itmo_bot?start=ref_6590068857",
         invited_count: 3,
@@ -422,14 +444,13 @@
             is_lifetime: byokPreview,
           },
       plans: {
-        starter: { code: "starter", category: "sub", title: "Старт · 100 решений", price_rub: 250, price_usdt: 3, price_stars: 150, days: 30, credits: 90, pro_credits: 10, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: false, is_lifetime: false },
-        standard: { code: "standard", category: "sub", title: "Оптимум · 220 решений", price_rub: 500, price_usdt: 6, price_stars: 300, days: 30, credits: 195, pro_credits: 25, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: false, is_lifetime: false },
-        pro: { code: "pro", category: "sub", title: "Pro Ultra · 500 решений", price_rub: 1500, price_usdt: 18, price_stars: 900, days: 30, credits: 440, pro_credits: 45, ultra_credits: 15, max_devices: 2, pro_tier: "argon", allow_byok: false, is_pack: false, is_lifetime: false },
-        pack50: { code: "pack50", category: "pack", title: "Пакет 50 решений", price_rub: 199, price_usdt: 2.5, price_stars: 120, days: 180, credits: 45, pro_credits: 5, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: true, is_lifetime: false },
-        pack100: { code: "pack100", category: "pack", title: "Пакет 100 решений", price_rub: 349, price_usdt: 4.2, price_stars: 210, days: 180, credits: 90, pro_credits: 10, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: true, is_lifetime: false },
-        pack250: { code: "pack250", category: "pack", title: "Пакет 250 решений", price_rub: 749, price_usdt: 9, price_stars: 450, days: 180, credits: 225, pro_credits: 25, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: true, is_lifetime: false },
-        pack_ultra: { code: "pack_ultra", category: "pack", title: "Пакет 10 Ultra (Carbon)", price_rub: 390, price_usdt: 4.7, price_stars: 235, days: 180, credits: 0, pro_credits: 0, ultra_credits: 10, max_devices: 2, pro_tier: "argon", allow_byok: false, is_pack: true, is_lifetime: false },
-        byok: { code: "byok", category: "byok", title: "Свой API · Навсегда", price_rub: 2500, price_usdt: 30, price_stars: 1500, days: 36500, credits: 15, pro_credits: 3, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: true, is_pack: false, is_lifetime: true },
+        starter: { code: "starter", category: "sub", title: "Старт · 100 решений", price_rub: 125, orig_price_rub: 250, price_usdt: 1.5, orig_price_usdt: 3, price_stars: 75, orig_price_stars: 150, discount_pct: 50, promo_pct: 50, seasonal_sale_applied: true, seasonal_sale_until: "до 7 января", total_saved_rub: 125, days: 30, credits: 90, pro_credits: 10, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: false, is_lifetime: false },
+        standard: { code: "standard", category: "sub", title: "Оптимум · 220 решений", price_rub: 250, orig_price_rub: 500, price_usdt: 3, orig_price_usdt: 6, price_stars: 150, orig_price_stars: 300, discount_pct: 50, promo_pct: 50, seasonal_sale_applied: true, seasonal_sale_until: "до 7 января", total_saved_rub: 250, days: 30, credits: 195, pro_credits: 25, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: false, is_lifetime: false },
+        pro: { code: "pro", category: "sub", title: "Pro Ultra · 500 решений", price_rub: 750, orig_price_rub: 1500, price_usdt: 9, orig_price_usdt: 18, price_stars: 450, orig_price_stars: 900, discount_pct: 50, promo_pct: 50, seasonal_sale_applied: true, seasonal_sale_until: "до 7 января", total_saved_rub: 750, days: 30, credits: 440, pro_credits: 45, ultra_credits: 15, max_devices: 2, pro_tier: "argon", allow_byok: false, is_pack: false, is_lifetime: false },
+        pack50: { code: "pack50", category: "pack", title: "Пакет 50 решений", price_rub: 100, orig_price_rub: 199, price_usdt: 1.26, orig_price_usdt: 2.5, price_stars: 60, orig_price_stars: 120, discount_pct: 50, promo_pct: 50, seasonal_sale_applied: true, seasonal_sale_until: "до 7 января", total_saved_rub: 99, days: 180, credits: 45, pro_credits: 5, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: true, is_lifetime: false },
+        pack100: { code: "pack100", category: "pack", title: "Пакет 100 решений", price_rub: 174, orig_price_rub: 349, price_usdt: 2.09, orig_price_usdt: 4.2, price_stars: 105, orig_price_stars: 210, discount_pct: 50, promo_pct: 50, seasonal_sale_applied: true, seasonal_sale_until: "до 7 января", total_saved_rub: 175, days: 180, credits: 90, pro_credits: 10, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: true, is_lifetime: false },
+        pack250: { code: "pack250", category: "pack", title: "Пакет 250 решений", price_rub: 374, orig_price_rub: 749, price_usdt: 4.49, orig_price_usdt: 9, price_stars: 225, orig_price_stars: 450, discount_pct: 50, promo_pct: 50, seasonal_sale_applied: true, seasonal_sale_until: "до 7 января", total_saved_rub: 375, days: 180, credits: 225, pro_credits: 25, ultra_credits: 0, max_devices: 2, pro_tier: "hydrogen", allow_byok: false, is_pack: true, is_lifetime: false },
+        pack_ultra: { code: "pack_ultra", category: "pack", title: "Пакет 10 Ultra (Carbon)", price_rub: 195, orig_price_rub: 390, price_usdt: 2.35, orig_price_usdt: 4.7, price_stars: 118, orig_price_stars: 235, discount_pct: 50, promo_pct: 50, seasonal_sale_applied: true, seasonal_sale_until: "до 7 января", total_saved_rub: 195, days: 180, credits: 0, pro_credits: 0, ultra_credits: 10, max_devices: 2, pro_tier: "argon", allow_byok: false, is_pack: true, is_lifetime: false },
       },
     };
   }
@@ -727,9 +748,59 @@
       }
     }
 
+    renderSeasonalSale();
     renderPlans();
     renderTicketsList();
     scrambleVisibleView(document.getElementById("view-" + state.activeTab));
+  }
+
+  let saleCountdownTimer = null;
+  function formatSaleCountdown(endsAtSec) {
+    const left = Math.max(0, Math.floor(Number(endsAtSec || 0) - Date.now() / 1000));
+    if (left <= 0) return "ДО 7 ЯНВАРЯ";
+    const d = Math.floor(left / 86400);
+    const h = Math.floor((left % 86400) / 3600);
+    const m = Math.floor((left % 3600) / 60);
+    const s = left % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return (d > 0 ? d + "Д " : "") + pad(h) + ":" + pad(m) + ":" + pad(s);
+  }
+
+  function renderSeasonalSale() {
+    const banner = document.getElementById("ny-sale-banner");
+    if (!banner) return;
+    if (saleCountdownTimer) {
+      clearInterval(saleCountdownTimer);
+      saleCountdownTimer = null;
+    }
+    const sale = state.data && state.data.seasonal_sale && state.data.seasonal_sale.active ? state.data.seasonal_sale : null;
+    if (!sale) {
+      banner.hidden = true;
+      return;
+    }
+    banner.hidden = false;
+    const titleEl = document.getElementById("ny-sale-title");
+    const subEl = document.getElementById("ny-sale-sub");
+    const stampEl = document.getElementById("ny-sale-stamp");
+    const timerEl = document.getElementById("ny-sale-timer");
+    const pct = Number(sale.pct || 50);
+    const until = String(sale.until_label || "до 7 января");
+    if (titleEl) {
+      const t = String(sale.title || "НОВОГОДНИЕ СКИДКИ");
+      titleEl.textContent = t;
+      titleEl.setAttribute("data-scramble", t);
+    }
+    if (subEl) subEl.textContent = "Половина цены на все подписки и пакеты " + until;
+    if (stampEl) stampEl.textContent = "-" + pct + "%";
+    if (timerEl && sale.ends_at) {
+      const updateTimer = () => {
+        timerEl.textContent = formatSaleCountdown(sale.ends_at);
+      };
+      updateTimer();
+      if (!PREVIEW_MODE) {
+        saleCountdownTimer = setInterval(updateTimer, 1000);
+      }
+    }
   }
 
   const CAT_CAPTIONS = {
@@ -808,9 +879,20 @@
       }
 
       const hasDisc = Number(p.discount_pct || 0) > 0 && Number(p.orig_price_rub || 0) > Number(p.price_rub || 0);
+      const savedRub = hasDisc ? Math.max(0, Number(p.orig_price_rub) - Number(p.price_rub)) : 0;
+      const kickerTxt =
+        code === "standard"
+          ? (hasDisc ? "ХИТ · ВЫГОДНЫЙ ВЫБОР" : "ХИТ")
+          : code === "pro"
+          ? (hasDisc ? "ФЛАГМАН · ULTRA" : "PRO ULTRA")
+          : "";
+      const kickerHtml = kickerTxt ? '<span class="plan-kicker">' + kickerTxt + "</span>" : "";
       const rubHtml = hasDisc
-        ? '<span class="plan-rub"><s class="plan-rub-old">' + p.orig_price_rub + " ₽</s>" + p.price_rub + ' ₽<span class="plan-disc-tag">-' + p.discount_pct + "%</span></span>"
+        ? '<div class="plan-price-old-row"><s class="plan-rub-old">' + p.orig_price_rub + ' ₽</s><span class="plan-disc-tag">-' + p.discount_pct + '%</span></div>' +
+          '<span class="plan-rub plan-rub-sale">' + p.price_rub + " ₽</span>"
         : '<span class="plan-rub">' + p.price_rub + " ₽</span>";
+      const altHtml = '<span class="plan-alt">$' + p.price_usdt + " · " + p.price_stars + "★</span>";
+      const saveFootHtml = savedRub > 0 ? '<span class="plan-save-pill">ЭКОНОМИЯ ' + savedRub + " ₽</span>" : "";
       const artStem = PLAN_ART[code] || "art_jester";
       const card = document.createElement("button");
       card.type = "button";
@@ -820,15 +902,18 @@
         '<img class="card-art art-dark" src="/app/assets/' + artStem + '_dark.png" alt="" aria-hidden="true">' +
         '<img class="card-art art-light" src="/app/assets/' + artStem + '_light.png" alt="" aria-hidden="true">' +
         '<div class="plan-top">' +
-          '<div class="plan-name">' + escapeHtml(p.title) + "</div>" +
+          '<div class="plan-title-col">' +
+            kickerHtml +
+            '<div class="plan-name">' + escapeHtml(p.title) + "</div>" +
+          "</div>" +
           '<div class="plan-price-col">' +
             rubHtml +
-            '<span class="plan-alt">$' + p.price_usdt + " · " + p.price_stars + "★</span>" +
+            altHtml +
           "</div>" +
         "</div>" +
         '<div class="plan-desc">' + escapeHtml(desc) + "</div>" +
         '<div class="plan-foot">' +
-          "<span>" + (p.is_lifetime ? "НАВСЕГДА · 2 ПК" : p.days + " ДН · " + p.max_devices + " ПК") + "</span>" +
+          '<span class="plan-foot-meta"><span>' + (p.is_lifetime ? "НАВСЕГДА · 2 ПК" : p.days + " ДН · " + p.max_devices + " ПК") + "</span>" + saveFootHtml + "</span>" +
           '<span class="plan-cta">ВЫБРАТЬ →</span>' +
         "</div>";
       card.addEventListener("click", () => openCheckout(code));
@@ -1065,13 +1150,30 @@
     if (sDark) sDark.src = "/app/assets/" + artStem + "_dark.png";
     if (sLight) sLight.src = "/app/assets/" + artStem + "_light.png";
 
-    document.getElementById("sheet-eyebrow").textContent =
-      p.category === "byok" ? "БЕССРОЧНЫЙ ДОСТУП" : p.is_pack ? "ПОШТУЧНЫЙ ПАКЕТ" : "ПОДПИСКА 30 ДНЕЙ";
+    const isSale = !!(p.seasonal_sale_applied && Number(p.discount_pct || 0) > 0);
+    document.getElementById("sheet-eyebrow").textContent = isSale
+      ? "НОВОГОДНЯЯ СКИДКА -" + p.discount_pct + "% · " + String(p.seasonal_sale_until || "ДО 7 ЯНВАРЯ").toUpperCase()
+      : p.category === "byok"
+      ? "БЕССРОЧНЫЙ ДОСТУП"
+      : p.is_pack
+      ? "ПОШТУЧНЫЙ ПАКЕТ"
+      : "ПОДПИСКА 30 ДНЕЙ";
     document.getElementById("sheet-title").textContent = p.title;
     const hasDisc = Number(p.discount_pct || 0) > 0 && Number(p.orig_price_rub || 0) > Number(p.price_rub || 0);
-    document.getElementById("sheet-rub").textContent = p.price_rub + " ₽" + (hasDisc ? " (-" + p.discount_pct + "%)" : "");
+    const savedRub = hasDisc ? Math.max(0, Number(p.orig_price_rub) - Number(p.price_rub)) : 0;
+    const oldEl = document.getElementById("sheet-rub-old");
+    const badgeEl = document.getElementById("sheet-disc-badge");
+    if (oldEl) {
+      oldEl.textContent = p.orig_price_rub + " ₽";
+      oldEl.hidden = !hasDisc;
+    }
+    if (badgeEl) {
+      badgeEl.textContent = "-" + p.discount_pct + "%";
+      badgeEl.hidden = !hasDisc;
+    }
+    document.getElementById("sheet-rub").textContent = p.price_rub + " ₽";
     document.getElementById("sheet-alt").textContent =
-      (hasDisc ? "было " + p.orig_price_rub + " ₽ · " : "") + "$" + p.price_usdt + " USDT/TON · " + p.price_stars + "★ Stars";
+      (savedRub > 0 ? "Экономия " + savedRub + " ₽ · " : "") + "$" + p.price_usdt + " USDT/TON · " + p.price_stars + "★ Stars";
 
     const perksEl = document.getElementById("sheet-perks");
     perksEl.textContent = "";

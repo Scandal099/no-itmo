@@ -54,6 +54,7 @@ from .db import (
     SUBSCRIPTION_PLAN_CODES,
     Database,
     apply_discount_to_plan,
+    get_active_seasonal_sale,
     get_admin_tg_ids,
     get_admin_usernames,
     is_admin_user,
@@ -114,12 +115,14 @@ def _main_menu(
     sup = get_support_config()
     t_url = terms_url or sup["terms_url"]
     p_url = privacy_url or sup["privacy_url"]
+    sale = get_active_seasonal_sale()
+    sale_badge = f" · -{sale['pct']}%" if sale else ""
     rows = []
     if webapp_url.startswith("https://"):
-        rows.append([InlineKeyboardButton(text="⚡ Открыть NO ITMO App", web_app=WebAppInfo(url=webapp_url))])
+        rows.append([InlineKeyboardButton(text=f"⚡ Открыть NO ITMO App{sale_badge}", web_app=WebAppInfo(url=webapp_url))])
     rows.append(
         [
-            InlineKeyboardButton(text="🛒 Шоп", callback_data="shop_menu"),
+            InlineKeyboardButton(text=f"🛒 Шоп{sale_badge}", callback_data="shop_menu"),
             InlineKeyboardButton(text="👤 ЛК", callback_data="cabinet_menu"),
         ]
     )
@@ -154,18 +157,22 @@ def _apply_ctx_pricing(code: str, pricing_ctx: dict | None = None) -> dict[str, 
 
 
 def _format_discount_banner(pricing_ctx: dict[str, Any] | None) -> str:
-    if not pricing_ctx:
-        return ""
     lines: list[str] = []
-    disc = pricing_ctx.get("discount")
-    if disc:
-        scope = f" на «{PLANS[disc['plan_code']]['title']}»" if disc.get("plan_code") in PLANS else " на любой тариф"
-        lines.append(f"🎟 <b>Промокод -{disc['discount_pct']}%</b> (<code>{html.escape(disc['code'])}</code>{scope})")
-    if int(pricing_ctx.get("ref_welcome_pct", 0) or 0) > 0:
-        lines.append(f"🤝 <b>Скидка от друга -{int(pricing_ctx['ref_welcome_pct'])}%</b> на первую покупку")
-    ref_rub = int(pricing_ctx.get("ref_bonus_rub", 0) or 0)
-    if ref_rub > 0:
-        lines.append(f"💰 <b>Реферальная скидка: -{ref_rub} ₽</b> (применится автоматически)")
+    sale = get_active_seasonal_sale()
+    if sale:
+        lines.append(
+            f"❄️ <b>Новогодние скидки -{sale['pct']}% ({sale['until_label']})</b> — цены уже снижены на все тарифы и пакеты!"
+        )
+    if pricing_ctx:
+        disc = pricing_ctx.get("discount")
+        if disc:
+            scope = f" на «{PLANS[disc['plan_code']]['title']}»" if disc.get("plan_code") in PLANS else " на любой тариф"
+            lines.append(f"🎟 <b>Промокод -{disc['discount_pct']}%</b> (<code>{html.escape(disc['code'])}</code>{scope})")
+        if int(pricing_ctx.get("ref_welcome_pct", 0) or 0) > 0 and not sale:
+            lines.append(f"🤝 <b>Скидка от друга -{int(pricing_ctx['ref_welcome_pct'])}%</b> на первую покупку")
+        ref_rub = int(pricing_ctx.get("ref_bonus_rub", 0) or 0)
+        if ref_rub > 0:
+            lines.append(f"💰 <b>Реферальная скидка: -{ref_rub} ₽</b> (применится автоматически)")
     return ("\n" + "\n".join(lines) + "\n") if lines else ""
 
 
@@ -176,9 +183,10 @@ def _cat_keyboard(codes: tuple[str, ...], pricing_ctx: dict | None = None) -> In
         eff = _apply_ctx_pricing(code, pricing_ctx)
         if eff.get("free_by_ref_bonus"):
             btn_txt = f"{p['title']} — 0 ₽ (🎁 реф. скидка -{eff['ref_bonus_applied_rub']} ₽)"
+        elif eff["total_saved_rub"] > 0:
+            btn_txt = f"{p['title']} — {eff['price_rub']} ₽ (-{eff['discount_pct']}% · было {eff['orig_price_rub']} ₽)"
         else:
-            tag = f" (-{eff['discount_pct']}%)" if eff["discount_pct"] > 0 else ""
-            btn_txt = f"{p['title']} — {eff['price_rub']} ₽{tag} (${eff['price_usdt']:g} / {eff['price_stars']}⭐)"
+            btn_txt = f"{p['title']} — {eff['price_rub']} ₽ (${eff['price_usdt']:g} / {eff['price_stars']}⭐)"
         rows.append([InlineKeyboardButton(text=btn_txt, callback_data=f"plan:{code}")])
     rows.append([InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo:enter")])
     rows.append([InlineKeyboardButton(text="← В Шоп", callback_data="shop_menu")])
@@ -198,8 +206,13 @@ def _plan_spec_lines(code: str, pricing_ctx: dict | None = None) -> list[str]:
     elif eff["total_saved_rub"] > 0:
         parts_lbl: list[str] = []
         if eff.get("promo_pct", 0) > 0:
-            code_lbl = "от друга" if eff.get("ref_welcome_applied") else f"по <code>{html.escape(eff['discount_code'])}</code>"
-            parts_lbl.append(f"-{eff['promo_pct']}% {code_lbl}")
+            if eff.get("seasonal_sale_applied"):
+                until = eff.get("seasonal_sale_until") or "до 7 января"
+                parts_lbl.append(f"❄️ -{eff['promo_pct']}% {until}")
+            elif eff.get("ref_welcome_applied"):
+                parts_lbl.append(f"-{eff['promo_pct']}% от друга")
+            else:
+                parts_lbl.append(f"-{eff['promo_pct']}% по <code>{html.escape(eff['discount_code'])}</code>")
         if eff.get("ref_bonus_applied_rub", 0) > 0:
             parts_lbl.append(f"реф. скидка -{eff['ref_bonus_applied_rub']} ₽")
         why = " + ".join(parts_lbl) or f"-{eff['discount_pct']}%"
@@ -1207,11 +1220,23 @@ async def run_bot(
     @dp.message(Command("tariffs"))
     async def cmd_tariffs(msg: Message) -> None:
         uid = _remember_user(msg.from_user)
-        lines = ["💰 <b>Актуальные тарифы и цены NO ITMO:</b>\n"]
+        pctx = db.get_user_pricing_context(uid)
+        sale = get_active_seasonal_sale()
+        head = (
+            f"💰 <b>Актуальные тарифы NO ITMO · ❄️ Скидки -{sale['pct']}% ({sale['until_label']}):</b>\n"
+            if sale
+            else "💰 <b>Актуальные тарифы и цены NO ITMO:</b>\n"
+        )
+        lines = [head]
         tariff_codes = (*SUBSCRIPTION_PLAN_CODES, *PACK_PLAN_CODES, "byok") if BYOK_PLAN_ENABLED else (*SUBSCRIPTION_PLAN_CODES, *PACK_PLAN_CODES)
         for code in tariff_codes:
             p = PLANS[code]
-            lines.append(f"• <b>{p['title']}</b> — <b>{p['price_rub']} ₽</b> (${p['price_usdt']:g} / {p['price_stars']}⭐)")
+            eff = _apply_ctx_pricing(code, pctx)
+            if eff["total_saved_rub"] > 0:
+                p_str = f"<s>{eff['orig_price_rub']} ₽</s> → <b>{eff['price_rub']} ₽</b> (-{eff['discount_pct']}%)"
+            else:
+                p_str = f"<b>{eff['price_rub']} ₽</b>"
+            lines.append(f"• <b>{p['title']}</b> — {p_str} (${eff['price_usdt']:g} / {eff['price_stars']}⭐)")
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🌐 Страница тарифов на сайте", url=tariffs_url)],
@@ -1336,13 +1361,28 @@ async def run_bot(
         awaiting_promo_users.discard(uid)
         pctx = db.get_user_pricing_context(uid)
         disc_banner = _format_discount_banner(pctx)
+        sale = get_active_seasonal_sale()
+        sub_effs = [_apply_ctx_pricing(c, pctx) for c in SUBSCRIPTION_PLAN_CODES]
+        pack_effs = [_apply_ctx_pricing(c, pctx) for c in PACK_PLAN_CODES]
+        sub_btn_prices = " / ".join(str(e["price_rub"]) for e in sub_effs)
+        pack_btn_prices = " / ".join(str(e["price_rub"]) for e in pack_effs)
+        sub_txt_prices = " · ".join(
+            (f"<s>{e['orig_price_rub']}</s> <b>{e['price_rub']} ₽</b>" if e["total_saved_rub"] > 0 else f"<b>{e['price_rub']} ₽</b>")
+            for e in sub_effs
+        )
+        pack_txt_prices = " · ".join(
+            (f"<s>{e['orig_price_rub']}</s> <b>{e['price_rub']} ₽</b>" if e["total_saved_rub"] > 0 else f"<b>{e['price_rub']} ₽</b>")
+            for e in pack_effs
+        )
+        sale_tag = f" (-{sale['pct']}%)" if sale else ""
         rows = []
         if not db.has_used_trial(uid):
             rows.append([InlineKeyboardButton(text="🎁 Бесплатный тест (12 решений)", callback_data="trial")])
-        rows.append([InlineKeyboardButton(text="📅 Подписки на 30 дней · 250 / 500 / 1500 ₽", callback_data="cat:subs")])
-        rows.append([InlineKeyboardButton(text="📦 Пакеты по штукам · 199 / 349 / 749 / 390 ₽", callback_data="cat:packs")])
+        rows.append([InlineKeyboardButton(text=f"📅 Подписки 30 дн.{sale_tag} · {sub_btn_prices} ₽", callback_data="cat:subs")])
+        rows.append([InlineKeyboardButton(text=f"📦 Пакеты{sale_tag} · {pack_btn_prices} ₽", callback_data="cat:packs")])
         if BYOK_PLAN_ENABLED:
-            rows.append([InlineKeyboardButton(text="🔓 Свой API навсегда — 2500 ₽ (+ РФ-хост)", callback_data="plan:byok")])
+            byok_eff = _apply_ctx_pricing("byok", pctx)
+            rows.append([InlineKeyboardButton(text=f"🔓 Свой API навсегда — {byok_eff['price_rub']} ₽ (+ РФ-хост)", callback_data="plan:byok")])
         rows.append(
             [
                 InlineKeyboardButton(text="🎟 Промокод", callback_data="promo:enter"),
@@ -1353,11 +1393,11 @@ async def run_bot(
         byok_shop_line = "• <b>Свой API навсегда:</b> 2500 ₽ (+ РФ-хост без VPN + гайд 0 ₽ Gemini)\n" if BYOK_PLAN_ENABLED else ""
         await _edit_or_clean(
             cb,
-            "🛒 <b>Шоп NO ITMO</b>\n\n"
-            "• <b>Подписки на 30 дней:</b> 100 / 220 / 500 решений (250 / 500 / 1500 ₽)\n"
-            "• <b>Пакеты по штукам:</b> 50 / 100 / 250 / 10 Ultra (199 / 349 / 749 / 390 ₽)\n"
-            f"{byok_shop_line}"
+            "🛒 <b>Шоп NO ITMO</b>\n"
             f"{disc_banner}\n"
+            f"• <b>Подписки на 30 дней</b> (100 / 220 / 500 реш.):\n  {sub_txt_prices}\n"
+            f"• <b>Пакеты по штукам</b> (50 / 100 / 250 / 10 Ultra):\n  {pack_txt_prices}\n"
+            f"{byok_shop_line}\n"
             "Выберите категорию или введите промокод:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
@@ -1522,7 +1562,11 @@ async def run_bot(
     async def cb_cat_subs(cb: CallbackQuery) -> None:
         uid = _remember_user(cb.from_user)
         pctx = db.get_user_pricing_context(uid)
-        lines = ["<b>📅 Подписки на 30 дней (без VPN в РФ):</b>\n"]
+        sale = get_active_seasonal_sale()
+        lines = ["<b>📅 Подписки на 30 дней (без VPN в РФ):</b>"]
+        if sale:
+            lines.append(f"❄️ <i>Новогодняя скидка -{sale['pct']}% ({sale['until_label']}) уже применена!</i>")
+        lines.append("")
         for code in SUBSCRIPTION_PLAN_CODES:
             p = PLANS[code]
             eff = _apply_ctx_pricing(code, pctx)
@@ -1546,7 +1590,11 @@ async def run_bot(
     async def cb_cat_packs(cb: CallbackQuery) -> None:
         uid = _remember_user(cb.from_user)
         pctx = db.get_user_pricing_context(uid)
-        lines = ["<b>📦 Пакеты по штукам (срок 180 дн., добавляются на ваш ключ):</b>\n"]
+        sale = get_active_seasonal_sale()
+        lines = ["<b>📦 Пакеты по штукам (срок 180 дн., добавляются на ваш ключ):</b>"]
+        if sale:
+            lines.append(f"❄️ <i>Новогодняя скидка -{sale['pct']}% ({sale['until_label']}) уже применена!</i>")
+        lines.append("")
         for code in PACK_PLAN_CODES:
             p = PLANS[code]
             eff = _apply_ctx_pricing(code, pctx)

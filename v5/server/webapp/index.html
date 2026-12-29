@@ -22,7 +22,7 @@
   </script>
   <title>NO ITMO // 1-BIT ACCESS</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23050505'/%3E%3Crect x='2' y='2' width='12' height='12' fill='none' stroke='%23f5f5f5' stroke-width='2'/%3E%3Crect x='6' y='6' width='4' height='4' fill='%23f5f5f5'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/app/assets/styles.css?v=4.8">
+  <link rel="stylesheet" href="/app/assets/styles.css?v=5.4">
 </head>
 <body>
   <canvas id="bg-canvas" class="bg-canvas" aria-hidden="true"></canvas>
@@ -103,6 +103,44 @@
     <main id="app-main" class="app-main" hidden>
       <!-- VIEW 1: SHOP / TARIFFS -->
       <section class="view is-active" id="view-shop" role="tabpanel">
+        <!-- Seasonal New Year -50% Drop Banner -->
+        <div class="ny-sale-banner" id="ny-sale-banner" hidden>
+          <svg class="ny-sale-flake-bg" viewBox="0 0 15 15" fill="currentColor" aria-hidden="true">
+            <rect x="7" y="0" width="1" height="15"/>
+            <rect x="0" y="7" width="15" height="1"/>
+            <rect x="2" y="2" width="1" height="1"/><rect x="3" y="3" width="1" height="1"/><rect x="4" y="4" width="1" height="1"/><rect x="5" y="5" width="1" height="1"/>
+            <rect x="12" y="2" width="1" height="1"/><rect x="11" y="3" width="1" height="1"/><rect x="10" y="4" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/>
+            <rect x="2" y="12" width="1" height="1"/><rect x="3" y="11" width="1" height="1"/><rect x="4" y="10" width="1" height="1"/><rect x="5" y="9" width="1" height="1"/>
+            <rect x="12" y="12" width="1" height="1"/><rect x="11" y="11" width="1" height="1"/><rect x="10" y="10" width="1" height="1"/><rect x="9" y="9" width="1" height="1"/>
+            <rect x="5" y="1" width="1" height="1"/><rect x="9" y="1" width="1" height="1"/>
+            <rect x="5" y="13" width="1" height="1"/><rect x="9" y="13" width="1" height="1"/>
+            <rect x="1" y="5" width="1" height="1"/><rect x="1" y="9" width="1" height="1"/>
+            <rect x="13" y="5" width="1" height="1"/><rect x="13" y="9" width="1" height="1"/>
+          </svg>
+          <div class="ny-sale-meta">
+            <span class="ny-sale-eyebrow">
+              <svg class="ny-sale-flake" viewBox="0 0 9 9" fill="currentColor" aria-hidden="true">
+                <rect x="4" y="0" width="1" height="9"/>
+                <rect x="0" y="4" width="9" height="1"/>
+                <rect x="1" y="1" width="1" height="1"/><rect x="2" y="2" width="1" height="1"/>
+                <rect x="7" y="1" width="1" height="1"/><rect x="6" y="2" width="1" height="1"/>
+                <rect x="1" y="7" width="1" height="1"/><rect x="2" y="6" width="1" height="1"/>
+                <rect x="7" y="7" width="1" height="1"/><rect x="6" y="6" width="1" height="1"/>
+              </svg>
+              NEW YEAR DROP // 28.12 — 07.01
+            </span>
+            <span class="ny-sale-timer" id="ny-sale-timer">ДО 7 ЯНВАРЯ</span>
+          </div>
+          <div class="ny-sale-body">
+            <div class="ny-sale-copy">
+              <div class="ny-sale-title" id="ny-sale-title" data-scramble="НОВОГОДНИЕ СКИДКИ">НОВОГОДНИЕ СКИДКИ</div>
+              <div class="ny-sale-sub" id="ny-sale-sub">Половина цены на все подписки и пакеты до 7 января</div>
+            </div>
+            <div class="ny-sale-stamp" id="ny-sale-stamp">-50%</div>
+          </div>
+          <div class="ny-sale-hatch" aria-hidden="true"></div>
+        </div>
+
         <div class="byok-strip trial-banner" id="shop-trial-banner" hidden>
           <span class="byok-strip-text">БЕСПЛАТНЫЙ ТЕСТ · 12 РЕШЕНИЙ (24Ч)</span>
           <button type="button" class="btn btn-ghost btn-xs" id="shop-trial-btn">ПОЛУЧИТЬ →</button>
@@ -495,9 +533,13 @@
         <button type="button" class="icon-btn icon-btn-sm" id="sheet-close-btn" aria-label="Закрыть">×</button>
       </div>
       <h1 class="sheet-title" id="sheet-title">—</h1>
-      <div class="sheet-price-row">
-        <strong class="sheet-rub" id="sheet-rub">0 ₽</strong>
-        <span class="sheet-alt" id="sheet-alt">$0 · 0★</span>
+      <div class="sheet-price-block">
+        <div class="sheet-price-row">
+          <s class="sheet-rub-old" id="sheet-rub-old" hidden>0 ₽</s>
+          <strong class="sheet-rub" id="sheet-rub">0 ₽</strong>
+          <span class="sheet-disc-badge" id="sheet-disc-badge" hidden>-50%</span>
+        </div>
+        <div class="sheet-alt" id="sheet-alt">$0 · 0★</div>
       </div>
       <ul class="sheet-perks" id="sheet-perks"></ul>
 
@@ -562,6 +604,6 @@
     </div>
   </dialog>
 
-  <script src="/app/assets/app.js?v=5.2"></script>
+  <script src="/app/assets/app.js?v=5.4"></script>
 </body>
 </html>

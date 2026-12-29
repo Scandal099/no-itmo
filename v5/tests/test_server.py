@@ -365,6 +365,7 @@ class ServerTests(unittest.TestCase):
             "ADMIN_SECRET", "CRYSTALPAY_AUTO_PAYOUT", "API_RESERVE_WALLET",
             "OWNER_WALLET", "TREASURY_MIN_PAYOUT_USD", "TREASURY_RUB_PER_USD",
             "TREASURY_API_SHARE_PCT", "TREASURY_BYOK_API_SHARE_PCT", "TELEGRAM_BOT_TOKEN",
+            "SEASONAL_SALE_ENABLED",
         )}
         os.environ["ADMIN_SECRET"] = "secret-admin-xyz"
         os.environ["CRYSTALPAY_AUTO_PAYOUT"] = "true"
@@ -375,6 +376,7 @@ class ServerTests(unittest.TestCase):
         os.environ["TREASURY_API_SHARE_PCT"] = "20.0"
         os.environ["TREASURY_BYOK_API_SHARE_PCT"] = "2.0"
         os.environ["TELEGRAM_BOT_TOKEN"] = ""
+        os.environ["SEASONAL_SALE_ENABLED"] = "0"
 
         router = LLMRouter(api_key="sk-or-test", base_url="http://127.0.0.1:9")
         app = create_app(db=self.db, router=router, gateways=gw)
@@ -970,6 +972,14 @@ class ServerTests(unittest.TestCase):
         import time as _time
         from urllib.parse import urlencode
         from server.db import compute_referral_credit_reward
+
+        prev_sale_env = os.environ.get("SEASONAL_SALE_ENABLED")
+        os.environ["SEASONAL_SALE_ENABLED"] = "0"
+        self.addCleanup(
+            lambda: os.environ.__setitem__("SEASONAL_SALE_ENABLED", prev_sale_env)
+            if prev_sale_env is not None
+            else os.environ.pop("SEASONAL_SALE_ENABLED", None)
+        )
 
         # 0. Проверка точной математики +10% запросов по каждому тарифу
         self.assertEqual(compute_referral_credit_reward("starter"), {"fast": 9, "pro": 1, "ultra": 0, "total": 10})
@@ -1787,6 +1797,100 @@ class ServerTests(unittest.TestCase):
         lic_revived = self.db.get_user_license(inviter)
         self.assertFalse(lic_revived["expired"])
         self.assertEqual(lic_revived["credits_left"], 13)
+
+    def test_new_year_50_pct_seasonal_sale_window_and_pricing(self) -> None:
+        """Новогодняя акция -50% (28.12.2026 — 07.01.2027 МСК): точные цены, приоритет промокодов, авто-отключение 8 января."""
+        import datetime as _dt
+        import time as _time
+        from urllib.parse import urlencode
+        from server.db import PLANS, apply_discount_to_plan, get_active_seasonal_sale
+
+        msk = _dt.timezone(_dt.timedelta(hours=3))
+        ts_active_start = _dt.datetime(2026, 12, 28, 0, 0, 1, tzinfo=msk).timestamp()
+        ts_active_end = _dt.datetime(2027, 1, 7, 23, 59, 58, tzinfo=msk).timestamp()
+        ts_expired = _dt.datetime(2027, 1, 8, 0, 0, 1, tzinfo=msk).timestamp()
+
+        prev_sale = os.environ.pop("SEASONAL_SALE_ENABLED", None)
+        self.addCleanup(
+            lambda: os.environ.__setitem__("SEASONAL_SALE_ENABLED", prev_sale)
+            if prev_sale is not None
+            else os.environ.pop("SEASONAL_SALE_ENABLED", None)
+        )
+
+        sale_start = get_active_seasonal_sale(now=ts_active_start)
+        sale_end = get_active_seasonal_sale(now=ts_active_end)
+        sale_after = get_active_seasonal_sale(now=ts_expired)
+        self.assertIsNotNone(sale_start)
+        self.assertEqual(sale_start["pct"], 50)
+        self.assertEqual(sale_start["until_label"], "до 7 января")
+        self.assertIsNotNone(sale_end)
+        self.assertIsNone(sale_after)
+
+        # Точные цены -50% (RUB / USDT / Stars)
+        eff_st = apply_discount_to_plan("starter", PLANS["starter"], None, seasonal_sale=sale_start)
+        self.assertEqual(eff_st["orig_price_rub"], 250)
+        self.assertEqual(eff_st["price_rub"], 125)
+        self.assertEqual(eff_st["price_usdt"], 1.5)
+        self.assertEqual(eff_st["price_stars"], 75)
+        self.assertEqual(eff_st["discount_pct"], 50)
+        self.assertTrue(eff_st["seasonal_sale_applied"])
+
+        eff_std = apply_discount_to_plan("standard", PLANS["standard"], None, seasonal_sale=sale_start)
+        self.assertEqual(eff_std["price_rub"], 250)
+        self.assertEqual(eff_std["price_usdt"], 3.0)
+        self.assertEqual(eff_std["price_stars"], 150)
+
+        eff_pro = apply_discount_to_plan("pro", PLANS["pro"], None, seasonal_sale=sale_start)
+        self.assertEqual(eff_pro["price_rub"], 750)
+        self.assertEqual(eff_pro["price_usdt"], 9.0)
+        self.assertEqual(eff_pro["price_stars"], 450)
+
+        # Более крупный промокод (-70%) перекрывает -50%, а меньший (-10% от друга) НЕ снижает -50%
+        eff_big = apply_discount_to_plan(
+            "standard", PLANS["standard"], {"code": "VIP70", "discount_pct": 70, "plan_code": ""}, seasonal_sale=sale_start
+        )
+        self.assertEqual(eff_big["price_rub"], 150)
+        self.assertFalse(eff_big["seasonal_sale_applied"])
+
+        eff_ref10 = apply_discount_to_plan("standard", PLANS["standard"], None, ref_welcome_pct=10, seasonal_sale=sale_start)
+        self.assertEqual(eff_ref10["price_rub"], 250)
+        self.assertTrue(eff_ref10["seasonal_sale_applied"])
+
+        # После 7 января цены автоматически возвращаются к полным
+        eff_after = apply_discount_to_plan("standard", PLANS["standard"], None, seasonal_sale=sale_after, include_seasonal=False)
+        self.assertEqual(eff_after["price_rub"], 500)
+        self.assertFalse(eff_after["seasonal_sale_applied"])
+
+        # Bootstrap Mini App + /tariffs отдают акцию -50%
+        self.db.set_setting("req_channel_enabled", "0")
+        prev_tok = os.environ.get("TELEGRAM_BOT_TOKEN")
+        os.environ["TELEGRAM_BOT_TOKEN"] = "987654:TEST_NY_SALE_TOKEN"
+        try:
+            app = create_app(db=self.db, router=LLMRouter(api_key="sk-or-test"))
+            u_json = json.dumps({"id": 960001, "username": "ny_buyer", "first_name": "NY"}, separators=(",", ":"))
+            flds = {"auth_date": str(int(_time.time())), "query_id": "NY1", "user": u_json}
+            dcs = "\n".join(f"{k}={v}" for k, v in sorted(flds.items()))
+            sec = hmac.new(b"WebAppData", os.environ["TELEGRAM_BOT_TOKEN"].encode(), hashlib.sha256).digest()
+            flds["hash"] = hmac.new(sec, dcs.encode(), hashlib.sha256).hexdigest()
+            hdrs = {"X-Telegram-Init-Data": urlencode(flds)}
+            with TestClient(app) as client:
+                rb = client.get("/v1/webapp/bootstrap", headers=hdrs)
+                self.assertEqual(rb.status_code, 200)
+                body = rb.json()
+                self.assertIsNotNone(body["seasonal_sale"])
+                self.assertEqual(body["seasonal_sale"]["pct"], 50)
+                self.assertEqual(body["plans"]["standard"]["orig_price_rub"], 500)
+                self.assertEqual(body["plans"]["standard"]["price_rub"], 250)
+                self.assertEqual(body["plans"]["pro"]["price_rub"], 750)
+                rt = client.get("/tariffs")
+                self.assertEqual(rt.status_code, 200)
+                self.assertIn("-50%", rt.text)
+                self.assertIn("500 ₽</s>", rt.text)
+        finally:
+            if prev_tok is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = prev_tok
 
 
 if __name__ == "__main__":

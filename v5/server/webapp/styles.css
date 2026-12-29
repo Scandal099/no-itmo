@@ -362,13 +362,13 @@ body {
 
 .card-art {
   position: absolute;
-  right: 8px;
-  bottom: 30px;
-  width: 68px;
+  right: 10px;
+  bottom: 33px;
+  width: 58px;
   height: auto;
   pointer-events: none;
   image-rendering: pixelated;
-  opacity: 0.18;
+  opacity: 0.16;
   z-index: 0;
   transition: opacity 140ms ease, transform 160ms ease;
 }
@@ -808,40 +808,85 @@ body {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
+}
+
+.plan-title-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.plan-kicker {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.9px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-ground);
+  color: var(--ink-primary);
+  text-transform: uppercase;
 }
 
 .plan-name {
   font-family: var(--font-pixel);
-  font-size: 17px;
+  font-size: 16.5px;
   font-weight: 500;
-  letter-spacing: 0.6px;
-  line-height: 1.15;
+  letter-spacing: 0.5px;
+  line-height: 1.18;
 }
 
 .plan-price-col {
   text-align: right;
   white-space: nowrap;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+.plan-price-old-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  line-height: 1;
 }
 .plan-rub {
   display: block;
   font-family: var(--font-mono);
-  font-size: 19px;
+  font-size: 20px;
   font-weight: 700;
-  letter-spacing: -0.4px;
+  letter-spacing: -0.5px;
   line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+}
+.plan-rub.plan-rub-sale {
+  font-size: 22px;
+  font-weight: 800;
 }
 .plan-alt {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.plan-alt-old {
+  text-decoration: line-through;
+  opacity: 0.55;
+  margin-right: 3px;
 }
 
 .plan-desc {
   font-size: 12.5px;
   color: var(--ink-secondary);
   line-height: 1.45;
-  padding-right: 68px;
+  padding-right: 74px;
 }
 
 .plan-foot {
@@ -852,12 +897,29 @@ body {
   padding-top: 8px;
   border-top: 1px dashed var(--border-subtle);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--ink-muted);
+}
+.plan-foot-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.plan-save-pill {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-ground);
+  color: var(--ink-primary);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
 }
 .plan-cta {
   color: var(--ink-primary);
   font-weight: 700;
+  white-space: nowrap;
 }
 
 /* Guide Models & Hotkeys */
@@ -1007,23 +1069,58 @@ dialog.sheet::backdrop {
   letter-spacing: 0.6px;
 }
 
+.sheet-price-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .sheet-price-row {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sheet-rub-old {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
 }
 
 .sheet-rub {
   font-family: var(--font-mono);
-  font-size: 24px;
-  font-weight: 700;
-  letter-spacing: -0.5px;
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: -0.6px;
+  line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+}
+
+.sheet-disc-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  background: var(--inv-bg);
+  color: var(--inv-ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+  border-radius: 1px;
+  align-self: center;
 }
 
 .sheet-alt {
   font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--ink-muted);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .sheet-perks {
@@ -1282,24 +1379,164 @@ dialog.sheet::backdrop {
   color: var(--ink-primary);
 }
 
+/* Seasonal New Year -50% Editorial Drop Banner (Strict 1-Bit Void / Invert) */
+.ny-sale-banner {
+  position: relative;
+  overflow: hidden;
+  background: var(--inv-bg);
+  color: var(--inv-ink);
+  border: 2px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 11px 12px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.ny-sale-banner::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.11;
+  background-image: radial-gradient(currentColor 1px, transparent 1px);
+  background-size: 8px 8px;
+}
+.ny-sale-banner > *:not(.ny-sale-flake-bg) {
+  position: relative;
+  z-index: 1;
+}
+.ny-sale-flake-bg {
+  position: absolute;
+  right: 76px;
+  top: 24px;
+  width: 66px;
+  height: 66px;
+  opacity: 0.08;
+  pointer-events: none;
+  shape-rendering: crispEdges;
+  z-index: 0;
+}
+.ny-sale-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px dashed color-mix(in srgb, currentColor 32%, transparent);
+}
+.ny-sale-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  opacity: 0.92;
+}
+.ny-sale-flake {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  shape-rendering: crispEdges;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ny-sale-flake {
+    animation: ny-blink 1.8s steps(2, start) infinite;
+  }
+}
+@keyframes ny-blink {
+  50% {
+    opacity: 0.4;
+  }
+}
+.ny-sale-timer {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+  padding: 2px 6px;
+  border: 1px solid currentColor;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ny-sale-body {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 10px;
+}
+.ny-sale-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ny-sale-title {
+  font-family: var(--font-pixel);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.9px;
+  line-height: 1.1;
+}
+.ny-sale-sub {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.35;
+  opacity: 0.82;
+}
+.ny-sale-stamp {
+  font-family: var(--font-mono);
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: -1px;
+  line-height: 1;
+  padding: 8px 11px;
+  background: var(--bg-ground);
+  color: var(--ink-primary);
+  border: 2px solid var(--inv-ink);
+  outline: 1px solid var(--inv-ink);
+  outline-offset: 2px;
+  box-shadow: 4px 4px 0 0 color-mix(in srgb, var(--inv-ink) 32%, transparent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  margin-right: 3px;
+}
+.ny-sale-hatch {
+  height: 5px;
+  margin: 0 -12px;
+  border-top: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    currentColor 0 3px,
+    transparent 3px 6px
+  );
+  opacity: 0.45;
+}
+
 .plan-rub-old {
   font-family: var(--font-mono);
   font-size: 12px;
+  font-weight: 600;
   color: var(--ink-muted);
-  margin-right: 5px;
   text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
 }
 
 .plan-disc-tag {
   display: inline-block;
-  margin-left: 5px;
-  padding: 1px 4px;
+  padding: 1px 5px;
   background: var(--inv-bg);
   color: var(--inv-ink);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 700;
-  vertical-align: middle;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  border-radius: 1px;
 }
 
 @media (max-width: 360px) {

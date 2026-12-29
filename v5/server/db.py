@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import secrets
@@ -472,6 +473,34 @@ REFERRAL_INVITEE_DISCOUNT_PCT = 10  # Скидка -10% приглашённом
 REFERRAL_INVITER_REWARD_PCT = 10    # Бонус +10% запросов от каждой покупки друга прямо на баланс пригласившего
 REFERRAL_ACTIVATION_FAST_BONUS = 1  # Бонус +1 Fast-решение за каждую активацию бота новым другом по реф-ссылке
 
+# Новогодняя акция -50%: с 28.12.2026 00:00 МСК по 07.01.2027 23:59:59 МСК
+_MSK_TZ = dt.timezone(dt.timedelta(hours=3))
+SEASONAL_SALE_PCT = 50
+SEASONAL_SALE_CODE = "NY2027"
+SEASONAL_SALE_TITLE = "НОВОГОДНИЕ СКИДКИ"
+SEASONAL_SALE_UNTIL_LABEL = "до 7 января"
+SEASONAL_SALE_START_TS = dt.datetime(2026, 12, 28, 0, 0, 0, tzinfo=_MSK_TZ).timestamp()
+SEASONAL_SALE_END_TS = dt.datetime(2027, 1, 7, 23, 59, 59, tzinfo=_MSK_TZ).timestamp()
+
+
+def get_active_seasonal_sale(now: float | None = None) -> dict[str, Any] | None:
+    """Вернуть параметры активной сезонной акции (-50% до 7 января) либо None, если акция не активна."""
+    raw_en = os.getenv("SEASONAL_SALE_ENABLED", "1").strip().lower()
+    if raw_en in ("0", "false", "off", "no"):
+        return None
+    ts = float(time.time() if now is None else now)
+    if SEASONAL_SALE_START_TS <= ts <= SEASONAL_SALE_END_TS:
+        return {
+            "active": True,
+            "pct": int(SEASONAL_SALE_PCT),
+            "code": SEASONAL_SALE_CODE,
+            "title": SEASONAL_SALE_TITLE,
+            "until_label": SEASONAL_SALE_UNTIL_LABEL,
+            "starts_at": SEASONAL_SALE_START_TS,
+            "ends_at": SEASONAL_SALE_END_TS,
+        }
+    return None
+
 
 def compute_referral_credit_reward(plan_code: str, *, pct: int = REFERRAL_INVITER_REWARD_PCT) -> dict[str, int]:
     """Посчитать награду +10% запросов (Fast / Pro / Ultra) пригласившему за покупку тарифа/пакета."""
@@ -505,14 +534,21 @@ def apply_discount_to_plan(
     *,
     ref_welcome_pct: int = 0,
     ref_bonus_rub: int = 0,
+    seasonal_sale: dict[str, Any] | None = None,
+    include_seasonal: bool = True,
 ) -> dict[str, Any]:
-    """Посчитать итоговую цену тарифа с учётом промокода, реф.-скидки -10% другу и накопленной реф.-скидки в ₽."""
+    """Посчитать итоговую цену тарифа с учётом сезонной акции (-50%), промокода, реф.-скидки -10% и реф.-баланса."""
     base_rub = int(spec["price_rub"])
     base_usdt = float(spec["price_usdt"])
     base_stars = int(spec["price_stars"])
     pct = 0
     d_code = ""
     ref_welcome_applied = False
+    seasonal_sale_applied = False
+    sale = seasonal_sale if seasonal_sale is not None else (get_active_seasonal_sale() if include_seasonal else None)
+    sale_pct = max(0, min(99, int((sale or {}).get("pct") or 0))) if (sale and sale.get("active", True)) else 0
+    sale_until = str((sale or {}).get("until_label") or "")
+
     if discount and base_rub > 0:
         target = str(discount.get("plan_code") or "").strip()
         cand_pct = int(discount.get("discount_pct") or 0)
@@ -520,12 +556,19 @@ def apply_discount_to_plan(
             pct = cand_pct
             d_code = str(discount.get("code") or "").strip().upper()
 
-    # Реферальная приветственная скидка -10% применяется, если не перекрыта более крупным промокодом
+    # Сезонная новогодняя скидка (-50% до 7 января) применяется автоматически, если не перекрыта большим промокодом
+    if base_rub > 0 and plan_code != "trial" and sale_pct > pct:
+        pct = sale_pct
+        d_code = str((sale or {}).get("code") or SEASONAL_SALE_CODE)
+        seasonal_sale_applied = True
+
+    # Реферальная приветственная скидка -10% применяется, если не перекрыта более крупной скидкой/акцией
     rw_pct = max(0, min(99, int(ref_welcome_pct or 0)))
     if base_rub > 0 and rw_pct > pct:
         pct = rw_pct
         d_code = "REF10"
         ref_welcome_applied = True
+        seasonal_sale_applied = False
 
     if pct > 0:
         factor = (100 - pct) / 100.0
@@ -565,6 +608,9 @@ def apply_discount_to_plan(
         "promo_pct": pct,
         "discount_code": d_code,
         "ref_welcome_applied": ref_welcome_applied,
+        "seasonal_sale_applied": seasonal_sale_applied,
+        "seasonal_sale_pct": sale_pct if seasonal_sale_applied else 0,
+        "seasonal_sale_until": sale_until if seasonal_sale_applied else "",
         "ref_bonus_applied_rub": bonus_applied,
         "free_by_ref_bonus": free_by_ref_bonus,
         "total_saved_rub": total_saved_rub,

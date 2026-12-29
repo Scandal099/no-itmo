@@ -38,6 +38,7 @@ from .db import (
     PLANS,
     Database,
     apply_discount_to_plan,
+    get_active_seasonal_sale,
     get_admin_usernames,
     is_member_status_subscribed,
     is_plan_purchasable,
@@ -748,6 +749,7 @@ def create_app(
                 "ping": f"{pub_base}/v1/byok/ping",
             },
             "plans": public_plans,
+            "seasonal_sale": get_active_seasonal_sale(),
             "byok_plan_enabled": BYOK_PLAN_ENABLED,
             "macos_download_enabled": MACOS_DOWNLOAD_ENABLED,
             "active_discount": active_disc,
@@ -1202,10 +1204,13 @@ def create_app(
             tg_uid = int(u_row["tg_user_id"])
             if db_inst.is_user_banned(tg_uid):
                 raise HTTPException(status_code=403, detail="Аккаунт заблокирован. Обратитесь в поддержку.")
+            eff_pub = db_inst.price_plan_for_user(tg_uid, code)
+            pub_rub = int(eff_pub["price_rub"])
+            pub_tag = f" (-{eff_pub['discount_pct']}%)" if eff_pub["discount_pct"] > 0 else ""
             try:
                 inv = await gw_inst.platega.create_invoice(
-                    float(p["price_rub"]),
-                    f"NO ITMO — {p['title']}",
+                    float(pub_rub),
+                    f"NO ITMO — {p['title']}{pub_tag}",
                     payload=f"{tg_uid}:{code}",
                     payment_method=2,
                 )
@@ -1214,7 +1219,7 @@ def create_app(
                 raise HTTPException(status_code=502, detail="Не удалось создать счёт СБП. Попробуйте позже.") from exc
             inv_id = str(inv["invoice_id"])
             pay_url = str(inv["pay_url"])
-            db_inst.create_payment(inv_id, "platega", tg_uid, code, float(p["price_rub"]), "RUB", paid_rub_equiv=int(p["price_rub"]))
+            db_inst.create_payment(inv_id, "platega", tg_uid, code, float(pub_rub), "RUB", paid_rub_equiv=pub_rub)
             return {
                 "ok": True,
                 "stub": False,

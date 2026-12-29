@@ -6,7 +6,14 @@ import html
 import os
 from typing import Any
 
-from .db import BYOK_PLAN_ENABLED, PACK_PLAN_CODES, PLANS, SUBSCRIPTION_PLAN_CODES
+from .db import (
+    BYOK_PLAN_ENABLED,
+    PACK_PLAN_CODES,
+    PLANS,
+    SUBSCRIPTION_PLAN_CODES,
+    apply_discount_to_plan,
+    get_active_seasonal_sale,
+)
 
 EFFECTIVE_DATE = "19.12.2026"
 
@@ -541,13 +548,21 @@ def _plan_card_html(code: str, spec: dict[str, Any]) -> str:
     else:
         u_txt = f" + {ultra} Ultra" if ultra > 0 else ""
         desc = f"{total} AI-разборов ({spec['credits']} Fast + {spec['pro_credits']} Pro{u_txt}), срок {spec['days']} дн., до {spec['max_devices']} ПК."
-    price_rub = int(spec["price_rub"])
+    eff = apply_discount_to_plan(code, spec, None)
+    price_rub = int(eff["price_rub"])
+    has_sale = int(eff["total_saved_rub"]) > 0
+    price_html = (
+        f'<span class="plan-price"><s style="opacity:.52;font-size:.78em;margin-right:6px;">{int(eff["orig_price_rub"])} ₽</s>'
+        f'{price_rub} ₽ <span style="display:inline-block;padding:1px 6px;font-size:11px;background:#080808;color:#fafafa;vertical-align:middle;">-{int(eff["discount_pct"])}%</span></span>'
+        if has_sale
+        else f'<span class="plan-price">{price_rub} ₽</span>'
+    )
     return (
         '<div class="plan-card">'
         f'<div class="plan-head"><span class="plan-title">{html.escape(spec["title"])}</span>'
-        f'<span class="plan-price">{price_rub} ₽</span></div>'
+        f'{price_html}</div>'
         f'<div class="plan-meta">{html.escape(desc)}</div>'
-        f'<div class="plan-meta">Способы оплаты: СБП ({price_rub} ₽) · ${spec["price_usdt"]:g} USDT · {int(spec["price_stars"])} ★ Stars</div>'
+        f'<div class="plan-meta">Способы оплаты: СБП ({price_rub} ₽) · ${eff["price_usdt"]:g} USDT · {int(eff["price_stars"])} ★ Stars</div>'
         f'<button type="button" class="btn plan-buy-btn" '
         f'data-buy-plan="{html.escape(code)}" '
         f'data-buy-title="{html.escape(spec["title"])}" '
@@ -568,9 +583,18 @@ def render_tariffs_html(cfg: dict[str, str] | None = None) -> str:
         if BYOK_PLAN_ENABLED
         else ""
     )
+    sale = get_active_seasonal_sale()
+    sale_banner = (
+        f'<div style="border:2px solid #080808;background:#080808;color:#fafafa;padding:12px 14px;margin:14px 0 18px;'
+        f'font-family:JetBrains Mono,Consolas,monospace;font-size:13px;font-weight:700;letter-spacing:.6px;">'
+        f'НОВОГОДНИЕ СКИДКИ -{sale["pct"]}% ({html.escape(sale["until_label"].upper())}) · ЦЕНЫ УЖЕ СНИЖЕНЫ НА ВСЕ ТАРИФЫ</div>'
+        if sale
+        else ""
+    )
     body = f"""
       <h1>NO ITMO — AI-ассистент для обучения и анализа материалов</h1>
       <div class="date-tag">Актуальные тарифы на {html.escape(c['date'])}</div>
+      {sale_banner}
       <p>
         <strong>NO ITMO</strong> — настольное приложение и Telegram-сервис с AI-разбором учебных задач,
         кода, формул и проверкой по ГОСТам. Выберите тариф ниже для оформления через <strong>СБП</strong> — после оплаты доступ
