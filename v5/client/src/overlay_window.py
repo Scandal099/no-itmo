@@ -24,9 +24,13 @@ from .api_client import APIError, fetch_profile, stream_solve, warmup_connection
 from .art_backdrop import BackdropAnimator, draw_brand_mark, draw_hud_reticle
 from .audio_capture import AudioCaptureError, AudioRecorder, MAX_RECORD_SECONDS
 from .capture import (
+    ScreenCaptureBlockedError,
     ScreenCapturePermissionError,
     close_thread_mss,
+    grab_gdi_srccopy,
+    grab_print_window,
     grab_screen_scoped,
+    is_frame_black,
     make_signature,
     prepare_capture,
     signature_diff,
@@ -104,6 +108,7 @@ class _Bridge(QtCore.QObject):
     auto_probe = QtCore.Signal(object, object, object)
     profile_loaded = QtCore.Signal(dict)
     auth_invalid = QtCore.Signal(str)
+    ui_capture_req = QtCore.Signal(tuple, object)
 
 
 class _BrandMarkWidget(QtWidgets.QWidget):
@@ -916,6 +921,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._bridge.auto_probe.connect(self._on_auto_probe)
         self._bridge.profile_loaded.connect(self._on_profile_loaded)
         self._bridge.auth_invalid.connect(self._on_auth_invalid)
+        self._bridge.ui_capture_req.connect(self._on_ui_capture_req)
 
         self._anchors = AnchoredAnswersManager(
             enabled=bool(self.cfg.get("anchors_enabled", True)),
@@ -977,6 +983,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._desktop_child_target = ""
         self._desktop_last_spawn = 0.0
         self._desktop_missing_since = 0.0
+        self._desktop_migrating = False
         self._native_pressed_btn = None
         self._native_text_target: QtWidgets.QWidget | None = None
         self._desktop_timer = QtCore.QTimer(self)
@@ -1729,6 +1736,11 @@ class OverlayWindow(QtWidgets.QWidget):
             return
         if self._desktop_child:
             self._ensure_overlay_stealth()
+            # Запуск сразу на чужом desktop (SEB уже был открыт): родительского
+            # watcher-процесса нет, поэтому сами следим за сменой активного desktop
+            # (например, SEB упал/перезапустился) и переезжаем на новый.
+            if self._desktop_watcher_pid == 0:
+                self._migrate_to_active_desktop_if_needed()
             return
         try:
             foreign, active = foreign_input_desktop_active()
@@ -1747,11 +1759,46 @@ class OverlayWindow(QtWidgets.QWidget):
         if proc is not None and proc.poll() is None and self._desktop_child_target == active:
             return
         if proc is not None:
+            if proc.poll() is not None:
+                log.warning("Дочерний оверлей завершился (код %s) — перезапускаю", proc.returncode)
             self._stop_desktop_child(restart_hotkeys=False)
+        # Пока дочерний оверлей отсутствует/упал, возвращаем хоткеи родителю,
+        # чтобы F9 не переставала работать в этот промежуток.
+        if self._hotkey_thread is None and not self._closing:
+            try:
+                self._restart_hotkeys()
+            except Exception:
+                pass
         now = time.monotonic()
         if now - self._desktop_last_spawn < 1.0:
             return
         self._spawn_desktop_child(active)
+
+    def _migrate_to_active_desktop_if_needed(self) -> None:
+        if self._closing or self._desktop_migrating:
+            return
+        try:
+            foreign, active = foreign_input_desktop_active()
+        except Exception:
+            return
+        if not foreign or not active:
+            return
+        self._desktop_migrating = True
+        env = dict(os.environ)
+        env["NOITMO_DESKTOP_CHILD"] = "1"
+        env.pop("NOITMO_WATCHER_PID", None)
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable]
+        else:
+            cmd = [sys.executable, os.path.abspath(sys.argv[0])]
+        try:
+            subprocess.Popen(cmd, cwd=os.getcwd(), env=env, close_fds=True)
+            log.info("Активный desktop изменился (%s) — перезапускаю оверлей на нём", active)
+        except Exception:
+            log.exception("Не удалось перезапустить оверлей на активном desktop")
+            self._desktop_migrating = False
+            return
+        self.quit_app()
 
     def _spawn_desktop_child(self, active_desktop: str) -> None:
         if self._closing:
@@ -1773,6 +1820,11 @@ class OverlayWindow(QtWidgets.QWidget):
         except Exception:
             log.exception("Не удалось запустить оверлей для активного desktop")
             self._desktop_last_spawn = time.monotonic()
+            if self._hotkey_thread is None and not self._closing:
+                try:
+                    self._restart_hotkeys()
+                except Exception:
+                    pass
             return
         self._desktop_child_proc = proc
         self._desktop_child_target = active_desktop
@@ -1781,11 +1833,13 @@ class OverlayWindow(QtWidgets.QWidget):
         log.info("Активный desktop обнаружен (%s): запущен оверлей pid=%s", active_desktop, proc.pid)
         # Родительские хоткеи временно освобождаем — их регистрирует оверлей.
         if self._hotkey_thread is not None:
+            thread = self._hotkey_thread
+            self._hotkey_thread = None
             try:
-                self._hotkey_thread.stop()
+                thread.stop()
+                thread.join(0.6)
             except Exception:
                 pass
-            self._hotkey_thread = None
 
     def _ensure_overlay_stealth(self) -> None:
         """Держать окно на активном desktop с WDA и без активации/захвата мыши.
@@ -2889,6 +2943,54 @@ class OverlayWindow(QtWidgets.QWidget):
             daemon=True,
         ).start()
 
+    def _capture_from_ui_thread(self, rect: tuple[int, int, int, int]) -> Image.Image | None:
+        """Фолбэк-захват через главный UI-поток (уже привязанный к активному desktop)."""
+        if self._closing:
+            return None
+        if threading.current_thread() is threading.main_thread():
+            return self._do_ui_thread_capture(rect)
+        ev = threading.Event()
+        box: dict[str, Any] = {"event": ev, "image": None}
+        self._bridge.ui_capture_req.emit(rect, box)
+        ev.wait(timeout=1.5)
+        return box.get("image")
+
+    def _on_ui_capture_req(self, rect: tuple[int, int, int, int], box: dict[str, Any]) -> None:
+        try:
+            if not self._closing:
+                box["image"] = self._do_ui_thread_capture(rect)
+        except Exception:
+            box["image"] = None
+        finally:
+            ev = box.get("event")
+            if ev is not None:
+                ev.set()
+
+    def _do_ui_thread_capture(self, rect: tuple[int, int, int, int]) -> Image.Image | None:
+        """Выполнить захват прямо в главном UI-потоке (Qt grabWindow + GDI/PrintWindow)."""
+        try:
+            screen = QtGui.QGuiApplication.primaryScreen()
+            if screen is not None:
+                ll, lt, lr, lb = physical_to_logical_rect(rect)
+                lw, lh = max(1, lr - ll), max(1, lb - lt)
+                pm = screen.grabWindow(0, ll, lt, lw, lh)
+                if not pm.isNull():
+                    qimg = pm.toImage().convertToFormat(QtGui.QImage.Format.Format_RGB888)
+                    w, h = qimg.width(), qimg.height()
+                    if w > 0 and h > 0:
+                        bpl = qimg.bytesPerLine()
+                        ptr = qimg.constBits()
+                        buf = bytes(ptr[: bpl * h])
+                        img = Image.frombytes("RGB", (w, h), buf, "raw", "RGB", bpl, 1)
+                        if not is_frame_black(img):
+                            return img
+        except Exception:
+            pass
+        gdi_img = grab_gdi_srccopy(rect)
+        if gdi_img is not None and not is_frame_black(gdi_img):
+            return gdi_img
+        return grab_print_window(rect)
+
     def _solve_worker(
         self,
         *,
@@ -2917,10 +3019,20 @@ class OverlayWindow(QtWidgets.QWidget):
             else:
                 if pre_image is not None and pre_bounds is not None:
                     raw_img, bounds = pre_image, pre_bounds
+                    if not audio_wav and is_frame_black(raw_img):
+                        raise ScreenCaptureBlockedError(
+                            "Активное окно вернуло полностью чёрный кадр во всех способах захвата.\n"
+                            "Решение НЕ списано — баланс остался прежним.\n\n"
+                            "Причина: окно защищено от захвата экрана системой Windows (например, Safe Exam Browser 3.10+ "
+                            "с запретом захвата экрана в .seb-конфиге или DRM-плеер). "
+                            "Для аудио-заданий можно использовать «Слушать» (Alt+A), либо ввести вопрос текстом в поле ниже."
+                        )
                 else:
                     raw_img, bounds = grab_screen_scoped(
                         scope=cfg.get("capture_scope", "active_window"),
                         bounds=region_bounds,
+                        ui_fallback=self._capture_from_ui_thread,
+                        allow_black=bool(audio_wav),
                     )
                 if cancel.is_set():
                     return
@@ -2965,6 +3077,9 @@ class OverlayWindow(QtWidgets.QWidget):
         except ScreenCapturePermissionError as exc:
             if not cancel.is_set() and not self._closing:
                 self._bridge.solve_error.emit(gen, "__screen_perm__", str(exc))
+        except ScreenCaptureBlockedError as exc:
+            if not cancel.is_set() and not self._closing:
+                self._bridge.solve_error.emit(gen, "__screen_blocked__", str(exc))
         except APIError as exc:
             if not cancel.is_set() and not self._closing:
                 self._bridge.solve_error.emit(gen, solve_mode, str(exc))
@@ -3147,6 +3262,10 @@ class OverlayWindow(QtWidgets.QWidget):
             self._last_error = ("Нет доступа «Запись экрана» (macOS)", message)
             self._scrambler.cancel("idle_title")
             self._set_status("Включите «Запись экрана» в настройках macOS", "error", animate=True)
+        elif kind == "__screen_blocked__":
+            self._last_error = ("Экран защищён от захвата (чёрный кадр)", message)
+            self._scrambler.cancel("idle_title")
+            self._set_status("Чёрный кадр — решение не списано", "error", animate=True)
         else:
             self._last_error = ("Не удалось получить ответ", message)
             self._scrambler.cancel("idle_title")
@@ -3321,7 +3440,15 @@ class OverlayWindow(QtWidgets.QWidget):
 
     def _auto_probe_worker(self, scope: str) -> None:
         try:
-            img, bounds = grab_screen_scoped(scope=scope)
+            img, bounds = grab_screen_scoped(
+                scope=scope,
+                ui_fallback=self._capture_from_ui_thread,
+                allow_black=True,
+            )
+            if is_frame_black(img):
+                if not self._closing:
+                    self._bridge.auto_probe.emit(None, None, None)
+                return
             sig = make_signature(img)
             if not self._closing:
                 self._bridge.auto_probe.emit(sig, img, bounds)
@@ -3653,6 +3780,95 @@ class OverlayWindow(QtWidgets.QWidget):
                 self._auto_ui_timer.start()
             self._sync_click_timer()
 
+    def _drag_handle_offset(self) -> tuple[int, int]:
+        """Точка внутри верхней полосы перетаскивания (левее кнопок, ниже зоны ресайза)."""
+        drag_y = max(CORNER_MARGIN + 6, PILL_HEIGHT // 2)
+        drag_x = min(130, max(CORNER_MARGIN + 12, self.width() // 4))
+        brand = getattr(self, "brand_lbl", None)
+        mode_seg = getattr(self, "mode_seg", None)
+        if brand is not None and mode_seg is not None:
+            b_geo = brand.geometry()
+            m_geo = mode_seg.geometry()
+            if b_geo.width() > 0 and m_geo.left() > b_geo.left() + 24:
+                if m_geo.left() - b_geo.right() >= 20:
+                    drag_x = (b_geo.right() + m_geo.left()) // 2
+                else:
+                    drag_x = (b_geo.left() + m_geo.left()) // 2
+                drag_x = max(CORNER_MARGIN + 8, min(drag_x, m_geo.left() - 8))
+        return int(drag_x), int(drag_y)
+
+    def teleport_to_cursor(self, cursor_pos: QtCore.QPoint | None = None) -> None:
+        """Телепортировать окно так, чтобы верхняя полоса перетаскивания оказалась прямо под курсором."""
+        if self._closing:
+            return
+        if cursor_pos is not None:
+            cx, cy = int(cursor_pos.x()), int(cursor_pos.y())
+        else:
+            raw_pos = get_cursor_pos()
+            if raw_pos is not None:
+                cx, cy = physical_to_logical_point(raw_pos[0], raw_pos[1])
+            else:
+                qp = QtGui.QCursor.pos()
+                cx, cy = int(qp.x()), int(qp.y())
+
+        self._hide_subject_menu()
+        self._drag_offset = None
+        self._resize_origin = None
+        drag_x, drag_y = self._drag_handle_offset()
+        w = max(MIN_EXPANDED_W, int(self.width()))
+        h = PILL_HEIGHT if self._collapsed else max(MIN_EXPANDED_H, int(self.height()))
+
+        cur_pt = QtCore.QPoint(cx, cy)
+        screen = QtGui.QGuiApplication.screenAt(cur_pt) or self.screen() or QtGui.QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            l, t = avail.left(), avail.top()
+            r, b = l + avail.width(), t + avail.height()
+        else:
+            l, t, r, b = physical_to_logical_rect(virtual_screen_bounds())
+
+        x = max(l, min(cx - drag_x, max(l, r - w)))
+        y = max(t, min(cy - drag_y, max(t, b - h)))
+
+        was_hidden = not self.isVisible()
+        if not was_hidden and sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                if hwnd and not is_window_visible(hwnd):
+                    was_hidden = True
+            except Exception:
+                pass
+
+        self.move(x, y)
+        if was_hidden:
+            self.show()
+            self.raise_()
+            if sys.platform == "win32":
+                try:
+                    hwnd = int(self.winId())
+                    if hwnd:
+                        show_window_no_activate(hwnd)
+                        bring_to_top(hwnd)
+                except Exception:
+                    pass
+            self._anchors.set_visible(True)
+            if self._auto_enabled and not self._auto_timer.isActive():
+                self._auto_timer.start()
+                self._auto_ui_timer.start()
+            self._sync_click_timer()
+        else:
+            self.raise_()
+            if sys.platform == "win32":
+                try:
+                    hwnd = int(self.winId())
+                    if hwnd:
+                        bring_to_top(hwnd)
+                except Exception:
+                    pass
+
+        self._remember_geometry()
+        self._update_avoid_rect()
+
     def _position_settings_dialog(self, dlg: SettingsDialog) -> None:
         """Разместить окно настроек рядом с главным окном, чтобы оба окна сразу были видны и свободно двигались."""
         screen = self.screen() or QtGui.QGuiApplication.primaryScreen()
@@ -3782,8 +3998,13 @@ class OverlayWindow(QtWidgets.QWidget):
 
     def _restart_hotkeys(self) -> None:
         if self._hotkey_thread is not None:
-            self._hotkey_thread.stop()
+            thread = self._hotkey_thread
             self._hotkey_thread = None
+            try:
+                thread.stop()
+                thread.join(0.6)
+            except Exception:
+                pass
         bindings, _errs = build_bindings(self.cfg.get("hotkeys", DEFAULT_HOTKEYS))
         if bindings:
             self._hotkey_thread = HotkeyThread(bindings, lambda act: self._bridge.hotkey.emit(act))
@@ -3793,6 +4014,18 @@ class OverlayWindow(QtWidgets.QWidget):
     def _on_hotkey(self, action: str) -> None:
         if self._closing or self._settings_dlg is not None:
             return
+        if action in ("toggle", "solve") and not self._desktop_child:
+            # Если активен чужой desktop, а дочерний оверлей ещё не запущен/упал,
+            # F9/F8 от родителя должны поднять оверлей, а не невидимое окно на Default.
+            try:
+                foreign, active = foreign_input_desktop_active()
+            except Exception:
+                foreign, active = False, ""
+            if foreign:
+                proc = self._desktop_child_proc
+                if proc is None or proc.poll() is not None:
+                    self._spawn_desktop_child(active)
+                return
         if action == "solve":
             self.solve_now()
         elif action == "snip":
@@ -3807,6 +4040,8 @@ class OverlayWindow(QtWidgets.QWidget):
             self.toggle_click_through()
         elif action == "toggle":
             self.toggle_visible()
+        elif action == "teleport":
+            self.teleport_to_cursor()
         elif action == "clear":
             self.clear_answer()
         elif action == "quit":

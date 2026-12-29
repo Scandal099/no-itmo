@@ -1696,6 +1696,106 @@ class ClientCoreTests(unittest.TestCase):
             win.deleteLater()
             self._app.processEvents()
 
+    def test_capture_black_frame_detection_fallbacks_and_credit_protection(self) -> None:
+        """Проверка: детектор чёрного кадра, каскад фолбэков (GDI -> PrintWindow -> UI) и защита баланса."""
+        from unittest import mock
+
+        import src.capture as cap_mod
+
+        # 1. Детектор чёрного кадра: чистый чёрный и чёрный с мелким курсором -> True; тёмная тема с текстом -> False
+        pure_black = Image.new("RGB", (640, 360), (0, 0, 0))
+        self.assertTrue(cap_mod.is_frame_black(pure_black))
+
+        black_with_cursor = Image.new("RGB", (1920, 1080), (0, 0, 0))
+        ImageDraw.Draw(black_with_cursor).rectangle((500, 500, 508, 512), fill=(255, 255, 255))
+        self.assertTrue(cap_mod.is_frame_black(black_with_cursor))
+
+        dark_ide = Image.new("RGB", (640, 360), (22, 24, 28))
+        ImageDraw.Draw(dark_ide).text((40, 40), "Question 1: 2 + 2 = ?", fill=(230, 230, 230))
+        self.assertFalse(cap_mod.is_frame_black(dark_ide))
+
+        oled_text = Image.new("RGB", (640, 360), (0, 0, 0))
+        d_oled = ImageDraw.Draw(oled_text)
+        for y in range(40, 220, 24):
+            d_oled.rectangle((40, y, 560, y + 10), fill=(240, 240, 240))
+        self.assertFalse(cap_mod.is_frame_black(oled_text))
+
+        # 2. Каскад фолбэков: mss -> чёрный, GDI -> чёрный, PrintWindow -> валидный кадр!
+        good_img = Image.new("RGB", (400, 300), (245, 245, 245))
+        with (
+            mock.patch.object(cap_mod, "_ensure_capture_desktop"),
+            mock.patch.object(cap_mod, "_clamp_to_virtual", side_effect=lambda r: r),
+            mock.patch.object(cap_mod, "_grab_mss_rect", return_value=pure_black),
+            mock.patch.object(cap_mod, "grab_gdi_srccopy", return_value=pure_black),
+            mock.patch.object(cap_mod, "grab_print_window", return_value=good_img) as m_pw,
+        ):
+            img, rect = cap_mod.grab_screen_scoped(bounds=(0, 0, 400, 300), allow_black=False)
+            self.assertEqual(rect, (0, 0, 400, 300))
+            self.assertFalse(cap_mod.is_frame_black(img))
+            m_pw.assert_called_once()
+
+        # 2b. Если mss упал с исключением (например, BitBlt err=6 на вторичном desktop) -> фолбэк PrintWindow спасает!
+        with (
+            mock.patch.object(cap_mod, "_ensure_capture_desktop"),
+            mock.patch.object(cap_mod, "_clamp_to_virtual", side_effect=lambda r: r),
+            mock.patch.object(cap_mod, "_grab_mss_rect", side_effect=RuntimeError("BitBlt failed")),
+            mock.patch.object(cap_mod, "grab_gdi_srccopy", return_value=None),
+            mock.patch.object(cap_mod, "grab_print_window", return_value=good_img) as m_pw2,
+        ):
+            img_exc, _ = cap_mod.grab_screen_scoped(bounds=(0, 0, 400, 300), allow_black=False)
+            self.assertFalse(cap_mod.is_frame_black(img_exc))
+            m_pw2.assert_called_once()
+
+        # 3. Если PrintWindow тоже чёрный, срабатывает UI-фолбэк (главный поток Qt)
+        ui_called = []
+
+        def _ui_fb(r):
+            ui_called.append(r)
+            return good_img
+
+        with (
+            mock.patch.object(cap_mod, "_ensure_capture_desktop"),
+            mock.patch.object(cap_mod, "_clamp_to_virtual", side_effect=lambda r: r),
+            mock.patch.object(cap_mod, "_grab_mss_rect", return_value=pure_black),
+            mock.patch.object(cap_mod, "grab_gdi_srccopy", return_value=pure_black),
+            mock.patch.object(cap_mod, "grab_print_window", return_value=None),
+        ):
+            img2, _ = cap_mod.grab_screen_scoped(bounds=(10, 20, 410, 320), ui_fallback=_ui_fb, allow_black=False)
+            self.assertEqual(ui_called, [(10, 20, 410, 320)])
+            self.assertFalse(cap_mod.is_frame_black(img2))
+
+        # 4. Если ВСЕ способы вернули чёрный кадр -> ScreenCaptureBlockedError (решение НЕ списывается!)
+        with (
+            mock.patch.object(cap_mod, "_ensure_capture_desktop"),
+            mock.patch.object(cap_mod, "_clamp_to_virtual", side_effect=lambda r: r),
+            mock.patch.object(cap_mod, "_grab_mss_rect", return_value=pure_black),
+            mock.patch.object(cap_mod, "grab_gdi_srccopy", return_value=pure_black),
+            mock.patch.object(cap_mod, "grab_print_window", return_value=None),
+        ):
+            with self.assertRaises(cap_mod.ScreenCaptureBlockedError) as ctx:
+                cap_mod.grab_screen_scoped(
+                    bounds=(0, 0, 400, 300),
+                    ui_fallback=lambda _r: pure_black,
+                    allow_black=False,
+                )
+            self.assertIn("НЕ списано", str(ctx.exception))
+
+        # 5. UI корректно отображает ошибку __screen_blocked__ и сбрасывает busy
+        cfg = normalize_config({"ui": {"collapsed": False}})
+        win = OverlayWindow(cfg)
+        try:
+            win._gen = 7
+            win._busy = True
+            win._on_solve_error(7, "__screen_blocked__", "Решение НЕ списано.")
+            self.assertFalse(win._busy)
+            self.assertIsNotNone(win._last_error)
+            self.assertIn("защищён от захвата", win._last_error[0])
+            self.assertIn("не списано", win._last_status_text.lower())
+        finally:
+            win.hide()
+            win.deleteLater()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

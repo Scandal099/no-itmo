@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sys
 import time
 from ctypes import wintypes
+
+log = logging.getLogger("v4.winapi")
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -127,6 +130,12 @@ if IS_WINDOWS:
     _user32.IsWindowVisible.restype = wintypes.BOOL
     _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.GetDC.argtypes = [wintypes.HWND]
+    _user32.GetDC.restype = wintypes.HDC
+    _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _user32.ReleaseDC.restype = ctypes.c_int
+    _user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    _user32.PrintWindow.restype = wintypes.BOOL
 else:  # pragma: no cover
     _user32 = None
     _dwmapi = None
@@ -248,6 +257,98 @@ def get_cursor_pos() -> tuple[int, int] | None:
     if _user32.GetCursorPos(ctypes.byref(pt)):
         return int(pt.x), int(pt.y)
     return None
+
+
+def get_window_class_name(hwnd: int) -> str:
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(128)
+        n = int(_user32.GetClassNameW(hwnd, buf, 128))
+        return buf.value[:n] if n > 0 else ""
+    except Exception:
+        return ""
+
+
+def get_window_rect_raw(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Точный GetWindowRect (включая рамку) — нужен для PrintWindow."""
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return None
+    try:
+        rect = wintypes.RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            return None
+        return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        return None
+
+
+def get_foreground_target_window() -> int:
+    """Вернуть HWND видимого активного окна другого процесса (или 0)."""
+    if not IS_WINDOWS or _user32 is None:
+        return 0
+    try:
+        fg = int(_user32.GetForegroundWindow() or 0)
+        if not fg or _user32.IsIconic(fg) or not _user32.IsWindowVisible(fg):
+            return 0
+        pid = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if int(pid.value) == _CURRENT_PID:
+            return 0
+        return fg
+    except Exception:
+        return 0
+
+
+def find_top_windows_in_rect(rect: tuple[int, int, int, int], limit: int = 3) -> list[int]:
+    """Найти до limit крупнейших видимых окон других процессов на текущем desktop, пересекающих rect."""
+    if not IS_WINDOWS or _user32 is None:
+        return []
+    rl, rt, rr, rb = rect
+    found: list[tuple[int, int]] = []
+    ignore_classes = {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", "dv2controlhost"}
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, _lparam):
+        try:
+            if not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) == _CURRENT_PID:
+                return True
+            cls = get_window_class_name(int(hwnd)).lower()
+            if cls in ignore_classes:
+                return True
+            wr = get_window_rect_raw(int(hwnd))
+            if wr is None:
+                return True
+            wl, wt, wr_r, wb = wr
+            if (wr_r - wl) < 320 or (wb - wt) < 220:
+                return True
+            ix = max(0, min(rr, wr_r) - max(rl, wl))
+            iy = max(0, min(rb, wb) - max(rt, wt))
+            area = ix * iy
+            if area > 0:
+                found.append((area, int(hwnd)))
+        except Exception:
+            pass
+        return True
+
+    try:
+        _user32.EnumWindows(_cb, 0)
+    except Exception:
+        pass
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [hwnd for _area, hwnd in found[: max(1, int(limit))]]
+
+
+def find_largest_window_in_rect(rect: tuple[int, int, int, int]) -> int:
+    """Найти крупнейшее видимое окно другого процесса на текущем desktop, пересекающее rect."""
+    top = find_top_windows_in_rect(rect, limit=1)
+    return top[0] if top else 0
 
 
 def get_active_window_rect() -> tuple[int, int, int, int] | None:
@@ -661,16 +762,26 @@ def current_desktop_name() -> str:
         return ""
 
 
-def _open_input_desktop():
+def _open_input_desktop(*, for_capture: bool = False):
     if not IS_WINDOWS or _user32 is None:
         return None
     # Если приложение работает на отдельном desktop, его можно открыть как
-    # input desktop. Для SetThreadDesktop нужен DESKTOP_CREATEWINDOW.
-    for access in (
+    # input desktop. Для UI-потока нужен DESKTOP_CREATEWINDOW; для потока захвата
+    # дополнительно пробуем минимальные права чтения/привязки.
+    masks: list[int] = [
         DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS,
         DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP,
         0x10000000,  # GENERIC_ALL
-    ):
+    ]
+    if for_capture:
+        masks.extend(
+            [
+                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE,
+                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
+                DESKTOP_READOBJECTS,
+            ]
+        )
+    for access in masks:
         try:
             handle = _user32.OpenInputDesktop(0, False, access)
         except Exception:
@@ -684,7 +795,7 @@ def active_input_desktop_name() -> str:
     """Имя desktop, который сейчас видит пользователь (input desktop)."""
     if not IS_WINDOWS or _user32 is None:
         return ""
-    handle = _open_input_desktop()
+    handle = _open_input_desktop(for_capture=True)
     if not handle:
         return ""
     try:
@@ -696,19 +807,36 @@ def active_input_desktop_name() -> str:
             pass
 
 
-def attach_to_active_input_desktop() -> bool:
+def attach_to_active_input_desktop(*, for_capture: bool = False) -> bool:
     """Перепривязать текущий поток к активному input desktop (до создания окон!)."""
     if not IS_WINDOWS or _user32 is None:
         return False
     try:
         active_name = active_input_desktop_name()
-        if active_name and active_name == current_desktop_name():
+        cur_name = current_desktop_name()
+        if active_name and active_name == cur_name:
             return True
-        handle = _open_input_desktop()
+        handle = _open_input_desktop(for_capture=for_capture)
         if not handle:
+            err = ctypes.get_last_error()
+            log.warning(
+                "OpenInputDesktop не удалось (cur=%s, active=%s, err=%s)",
+                cur_name or "?",
+                active_name or "?",
+                err,
+            )
             return False
         try:
-            return bool(_user32.SetThreadDesktop(handle))
+            ok = bool(_user32.SetThreadDesktop(handle))
+            if not ok:
+                err = ctypes.get_last_error()
+                log.warning(
+                    "SetThreadDesktop не удалось (cur=%s -> active=%s, err=%s)",
+                    cur_name or "?",
+                    active_name or "?",
+                    err,
+                )
+            return ok
         finally:
             try:
                 _user32.CloseDesktop(handle)
@@ -718,7 +846,7 @@ def attach_to_active_input_desktop() -> bool:
         return False
 
 
-def ensure_thread_on_active_desktop() -> bool:
+def ensure_thread_on_active_desktop(*, for_capture: bool = False) -> bool:
     """Привязать текущий поток к активному input desktop, если он на другом."""
     if not IS_WINDOWS or _user32 is None:
         return False
@@ -727,7 +855,7 @@ def ensure_thread_on_active_desktop() -> bool:
         current = current_desktop_name()
         if not active or not current or active == current:
             return False
-        return attach_to_active_input_desktop()
+        return attach_to_active_input_desktop(for_capture=for_capture)
     except Exception:
         return False
 
