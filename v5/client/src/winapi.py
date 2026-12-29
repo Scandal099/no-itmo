@@ -795,7 +795,7 @@ def active_input_desktop_name() -> str:
     """Имя desktop, который сейчас видит пользователь (input desktop)."""
     if not IS_WINDOWS or _user32 is None:
         return ""
-    handle = _open_input_desktop(for_capture=True)
+    handle = _open_input_desktop()
     if not handle:
         return ""
     try:
@@ -830,12 +830,13 @@ def attach_to_active_input_desktop(*, for_capture: bool = False) -> bool:
             ok = bool(_user32.SetThreadDesktop(handle))
             if not ok:
                 err = ctypes.get_last_error()
-                log.warning(
-                    "SetThreadDesktop не удалось (cur=%s -> active=%s, err=%s)",
-                    cur_name or "?",
-                    active_name or "?",
-                    err,
-                )
+                if err != 170:
+                    log.warning(
+                        "SetThreadDesktop не удалось (cur=%s -> active=%s, err=%s)",
+                        cur_name or "?",
+                        active_name or "?",
+                        err,
+                    )
             return ok
         finally:
             try:

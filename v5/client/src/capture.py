@@ -408,7 +408,11 @@ def _grab_print_window_hwnd(hwnd: int, rect: tuple[int, int, int, int], flags: i
 
 
 def grab_print_window(rect: tuple[int, int, int, int]) -> Image.Image | None:
-    """Фолбэк-захват активного/крупнейших окон через документированный Win32 PrintWindow."""
+    """Фолбэк-захват активного/крупнейших окон через DWM PrintWindow(PW_RENDERFULLCONTENT).
+
+    Используется ТОЛЬКО PW_RENDERFULLCONTENT (чтение поверхности DWM без синхронного WM_PRINT),
+    чтобы не блокировать и не затрагивать цикл сообщений чужого окна (SEB и др.).
+    """
     if not IS_WINDOWS or _user32 is None:
         return None
     candidates: list[int] = []
@@ -419,16 +423,14 @@ def grab_print_window(rect: tuple[int, int, int, int]) -> Image.Image | None:
         if hwnd and hwnd not in candidates:
             candidates.append(hwnd)
     for hwnd in candidates:
-        for flags in (_PW_RENDERFULLCONTENT, 0):
-            img = _grab_print_window_hwnd(hwnd, rect, flags)
-            if img is not None and not is_frame_black(img):
-                log.info(
-                    "Захват восстановлен через PrintWindow(flags=%s, class=%s, %s)",
-                    flags,
-                    get_window_class_name(hwnd) or "?",
-                    frame_luma_summary(img),
-                )
-                return img
+        img = _grab_print_window_hwnd(hwnd, rect, _PW_RENDERFULLCONTENT)
+        if img is not None and not is_frame_black(img):
+            log.info(
+                "Захват восстановлен через PrintWindow(PW_RENDERFULLCONTENT, class=%s, %s)",
+                get_window_class_name(hwnd) or "?",
+                frame_luma_summary(img),
+            )
+            return img
     return None
 
 

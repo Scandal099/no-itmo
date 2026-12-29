@@ -27,8 +27,6 @@ from .capture import (
     ScreenCaptureBlockedError,
     ScreenCapturePermissionError,
     close_thread_mss,
-    grab_gdi_srccopy,
-    grab_print_window,
     grab_screen_scoped,
     is_frame_black,
     make_signature,
@@ -108,7 +106,6 @@ class _Bridge(QtCore.QObject):
     auto_probe = QtCore.Signal(object, object, object)
     profile_loaded = QtCore.Signal(dict)
     auth_invalid = QtCore.Signal(str)
-    ui_capture_req = QtCore.Signal(tuple, object)
 
 
 class _BrandMarkWidget(QtWidgets.QWidget):
@@ -921,7 +918,6 @@ class OverlayWindow(QtWidgets.QWidget):
         self._bridge.auto_probe.connect(self._on_auto_probe)
         self._bridge.profile_loaded.connect(self._on_profile_loaded)
         self._bridge.auth_invalid.connect(self._on_auth_invalid)
-        self._bridge.ui_capture_req.connect(self._on_ui_capture_req)
 
         self._anchors = AnchoredAnswersManager(
             enabled=bool(self.cfg.get("anchors_enabled", True)),
@@ -1969,6 +1965,8 @@ class OverlayWindow(QtWidgets.QWidget):
             try:
                 if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
                     msg = ctypes.wintypes.MSG.from_address(int(message))
+                    if msg.message == 0x0021:  # WM_MOUSEACTIVATE -> MA_NOACTIVATE
+                        return True, 3
                     if msg.message in (0x0200, 0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0207, 0x0208):
                         # lParam — физические клиентские координаты; берём логические
                         # координаты Qt из курсора, чтобы не было сдвига при масштабировании.
@@ -1980,7 +1978,7 @@ class OverlayWindow(QtWidgets.QWidget):
                             if self._apply_pointer_move(global_pt):
                                 return True, 0
                             return super().nativeEvent(eventType, message)
-                        if msg.message == 0x0201:
+                        if msg.message in (0x0201, 0x0203):
                             btn = self._button_at(pt)
                             self._native_pressed_btn = btn
                             if btn is not None:
@@ -2943,54 +2941,6 @@ class OverlayWindow(QtWidgets.QWidget):
             daemon=True,
         ).start()
 
-    def _capture_from_ui_thread(self, rect: tuple[int, int, int, int]) -> Image.Image | None:
-        """Фолбэк-захват через главный UI-поток (уже привязанный к активному desktop)."""
-        if self._closing:
-            return None
-        if threading.current_thread() is threading.main_thread():
-            return self._do_ui_thread_capture(rect)
-        ev = threading.Event()
-        box: dict[str, Any] = {"event": ev, "image": None}
-        self._bridge.ui_capture_req.emit(rect, box)
-        ev.wait(timeout=1.5)
-        return box.get("image")
-
-    def _on_ui_capture_req(self, rect: tuple[int, int, int, int], box: dict[str, Any]) -> None:
-        try:
-            if not self._closing:
-                box["image"] = self._do_ui_thread_capture(rect)
-        except Exception:
-            box["image"] = None
-        finally:
-            ev = box.get("event")
-            if ev is not None:
-                ev.set()
-
-    def _do_ui_thread_capture(self, rect: tuple[int, int, int, int]) -> Image.Image | None:
-        """Выполнить захват прямо в главном UI-потоке (Qt grabWindow + GDI/PrintWindow)."""
-        try:
-            screen = QtGui.QGuiApplication.primaryScreen()
-            if screen is not None:
-                ll, lt, lr, lb = physical_to_logical_rect(rect)
-                lw, lh = max(1, lr - ll), max(1, lb - lt)
-                pm = screen.grabWindow(0, ll, lt, lw, lh)
-                if not pm.isNull():
-                    qimg = pm.toImage().convertToFormat(QtGui.QImage.Format.Format_RGB888)
-                    w, h = qimg.width(), qimg.height()
-                    if w > 0 and h > 0:
-                        bpl = qimg.bytesPerLine()
-                        ptr = qimg.constBits()
-                        buf = bytes(ptr[: bpl * h])
-                        img = Image.frombytes("RGB", (w, h), buf, "raw", "RGB", bpl, 1)
-                        if not is_frame_black(img):
-                            return img
-        except Exception:
-            pass
-        gdi_img = grab_gdi_srccopy(rect)
-        if gdi_img is not None and not is_frame_black(gdi_img):
-            return gdi_img
-        return grab_print_window(rect)
-
     def _solve_worker(
         self,
         *,
@@ -3031,7 +2981,6 @@ class OverlayWindow(QtWidgets.QWidget):
                     raw_img, bounds = grab_screen_scoped(
                         scope=cfg.get("capture_scope", "active_window"),
                         bounds=region_bounds,
-                        ui_fallback=self._capture_from_ui_thread,
                         allow_black=bool(audio_wav),
                     )
                 if cancel.is_set():
@@ -3440,11 +3389,7 @@ class OverlayWindow(QtWidgets.QWidget):
 
     def _auto_probe_worker(self, scope: str) -> None:
         try:
-            img, bounds = grab_screen_scoped(
-                scope=scope,
-                ui_fallback=self._capture_from_ui_thread,
-                allow_black=True,
-            )
+            img, bounds = grab_screen_scoped(scope=scope, allow_black=True)
             if is_frame_black(img):
                 if not self._closing:
                     self._bridge.auto_probe.emit(None, None, None)
